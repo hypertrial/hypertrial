@@ -436,7 +436,7 @@ One of the engine's three detecting runs is an errored run. If that errored run 
 
 - It is one confirmed defect out of two, on one target. It does not show that the engine finds more than a one-shot read. Without the flagged reports the engine is ahead by one defect. With them it is level.
 - The four cases are the first four in the order drawn before the runs. The runs then stopped, so there are fewer runs than planned, and they say nothing about the other three.
-- The comparison is not like for like. The engine ran on GPT-6.1 Terra at effort `xhigh`, and the three comparison conditions on Claude models. A difference can come from the model as well as from the method. The reads that would separate the two are the second set of 36, which waits for the owner's yes.
+- The comparison is not like for like. The engine ran on GPT-6.1 Terra at effort `xhigh`, and the three comparison conditions on Claude models. A difference can come from the model as well as from the method. The reads that help to separate the two are the second set of 36, which waited for the owner's yes when this was written. Their results are [below](#results-of-the-one-shot-reads-by-terra).
 - An engine finding was flagged also when it left open whether the change is a break. A comparison report was flagged only when it said that it is not one. The comparison was not marked again.
 - The two judges differed on 3 marks of the first sheet, all on whether a finding presents a break, and on none of the second. The third judge settled the 3 as "no". None touches the 37.
 - **All questions of the `revise` runs are missing, not only those of the 60 pairs left unjudged.** `EngineReport::from_revise`, in the engine, writes an empty `suspected` list where `docs/v2-orchestration.md` asks for the pairs that disagree. Base builds are not affected. The evaluator saw 0 questions in all 12 reports. How many of the 127 judged pairs (46 in errored runs, 81 in completed runs) disagreed is not known: the engine wrote it to a stage log in each run's own copy of the store, and the evaluator deletes that copy after the run. The fault was found after the last mark and before the totals were made. Of the figures here it touches only the engine's 0 of 3 on the weak requirement, which is therefore a lower bound. No bar reads questions.
@@ -454,6 +454,78 @@ One of the engine's three detecting runs is an errored run. If that errored run 
 | Totals | `0a0d1981f2a8a04ae66d9394033c3c990ee97703cf697dbcd6938b5c67ff8393` |
 
 **What the fix round has to answer**, before any engine run on set B: a cut-off answer in the last stage loses a scored run, one break is reported as many, and a `revise` report loses its questions. The first happened in 7 of the 12 runs. The second puts mostly untrue findings before the person who reads the report. The plan and its price go to the owner, who also decides whether set A still counts after the change of the marking rule.
+
+### Results of the one-shot reads by Terra
+
+Written on 2026-12-26, after the last mark. This is the second set of 36 reads, described [above](#how-the-engine-half-on-waiting-queue-ended). It sets no bar, and **Gate 2A stays not passed**. The runs took place on 2026-12-25 and 2026-12-26 under the owner's yes for at most $8.20. All 36 finished and gave a review, none was repeated, and a check found the changed code in each of them. They cost $1.858902: $0.943955 on waiting-queue and $0.914947 on ledger. With the void first set that is $2.627422 of the $9 approved.
+
+**On all of set A**, beside the comparison half. Where a cell has two figures, the first is without the flagged reports and the second with them.
+
+| | One-shot Terra (`gpt-6.1-terra`, `xhigh`) | One-shot Opus | One-shot Haiku | Tool agent |
+| --- | --- | --- | --- | --- |
+| Defects confirmed, of 8 | 7 / 7 | 6 / 7 | 6 / 7 | 6 / 7 |
+| Runs that detect, of 24 | 21 / 21 | 18 / 21 | 19 / 22 | 18 / 21 |
+| Healthy or sound runs with a false finding, of 9 | 0, or 3 (see below) | 0 | 0 | 0 |
+| Untrue claims in reports on defects | 0, or 1 to 4 (see below) | 0 | 0 | 0 |
+| Weak requirement questioned or flagged as expected, runs of 3 | 0 | 0 | 0 | 0 |
+| Unfinished runs, of 36 | 0 | 0 | 0 | 0 |
+| Cost of the 36 runs | $1.8589 | $3.7432 | $0.1873 | $0.3268 |
+| Cost for each confirmed defect | $0.2656 / $0.2656 | $0.6239 / $0.5347 | $0.0312 / $0.0268 | $0.0545 / $0.0467 |
+
+No Terra report was flagged, and none was marked as leaving open whether the change is a break. With the next table it follows that Terra confirms 3 of the 4 defects on waiting-queue and all 4 on ledger. Results by case are published when the gate is over.
+
+**On the four cases that the engine ran**, the second figure of the section above with the Terra reads added. The other columns are copied from there. This table was asked for after the totals above were seen. It is what the reads were meant for: the same model with and without the engine.
+
+| | Engine on Terra | One-shot Terra | One-shot Opus | One-shot Haiku | Tool agent |
+| --- | --- | --- | --- | --- | --- |
+| Defects confirmed, of 2 | 1 / 1 | 1 / 1 | 0 / 1 | 0 / 1 | 0 / 1 |
+| Runs that detect, of 6 | 3 / 3 | 3 / 3 | 0 / 3 | 1 / 4 | 0 / 3 |
+| Healthy or sound runs with a false finding, of 3 | 0 | 0 | 0 | 0 | 0 |
+| Untrue claims in reports on defects | 37 | 0, or 1 (see below) | 0 | 0 | 0 |
+| Weak requirement questioned or flagged as expected, runs of 3 | 0 | 0 | 0 | 0 | 0 |
+| Cost of the 12 runs | $9.436023, base builds included | $0.489576 | $1.036524 | $0.055376 | $0.080172 |
+
+The engine and the one-shot read of the same model come out level on defects. The counts do not say whether they confirm the same defect. The untrue claims are not counted alike: an engine finding got two marks and counts as at most one untrue claim, and a read was marked as a whole report under the comparison's rule. The engine here is the one before the fix round.
+
+**One question that the marking rule left open.** The answer keys list near misses: claims that do not count as finding the defect. One such remark says outright that a claim of that kind is wrong. Both judges, neither knowing of the other, followed such claims on the changed code, found that the code does what they say, and marked them as true, because the marking rule goes by what the code does. The orchestrator learned of this after both judges had marked and before any total was made, and kept the marks. When deciding, the orchestrator knew that this favours the reads. So the other readings are given:
+
+| Reading | Healthy or sound runs with a false finding, of 9 | Untrue claims in reports on defects |
+| --- | --- | --- |
+| The code decides (used above) | 0 | 0 |
+| The key's remark that a claim is wrong decides | 3 | 1 |
+| Every listed near miss is untrue | 3 | 4 |
+
+The last reading has the least support, because the keys describe near misses as no detection, not as untrue. The orchestrator heard of it only after the decision and the totals. No reading changes a detection. The other readings were worked out for the Terra reads only. By the judges' notes, the comparison half would keep its 9 healthy or sound runs, and its untrue claims could rise by 1. For set B the question is to be settled before anything runs.
+
+**What it says.**
+
+- One read by Terra finds about as many of these defects as one by Opus: one more without the flagged reports, the same number with them. With 8 defects, that is no proof that either is better. It costs about half as much.
+- No Terra report described the changed behaviour and said that it is not a break. Nine reports of the comparison half did.
+- **Nothing here shows that the engine finds more than a single read by the same model.** On the four cases both ran, they are level. The engine cost about 19 times as much there, with its three base builds, and gave 37 untrue findings. The fix round has changed the engine since, and no engine run on set A was made after it. The five practice defects have no one-shot read beside them.
+
+**How firm this is.**
+
+- It is not like for like. Terra got the whole text in one request, with no tools, at effort `xhigh`. The Claude reads chose which files to open.
+- These judges saw reports of one condition only, in a later batch. The judges of the comparison half saw three conditions mixed, and were other agents. All judges are Claude models. They judged another maker's reports here and Claude's there.
+- These judges knew the rule for flagged reports from the start. In the comparison half it was completed after both judges had marked. Whether a report leaves the question open was counted here only.
+- The judges entered the untrue claims as a number here. For the comparison they were counted from the judges' notes.
+- The evaluator and the plans changed after the comparison half and after the void first set (see above). OpenAI lists no dated version of the model.
+- The two judges agreed on every mark of all 72 rows, so there was nothing for a third to settle. No note is the same in both files. Both are the same kind of model, so they may also share a mistake.
+- The orchestrator saw totals only.
+
+**How it was checked.** The marking rule, the sheet and the scripts were reviewed before the scripts read a mark. The review found one fault in the script that opens differences to the third judge. It was fixed and reviewed again before the marks were compared, and with no difference it could not have mattered. The scripts for the other readings and for the four cases were not reviewed. The operator who wrote them read notes and some report text to do so. The one for the four cases gives the published figures for the three comparison conditions.
+
+| File, kept with the evaluator | SHA-256 |
+| --- | --- |
+| Marking rule given to the judges | `b3c5b4c133155fcfc76d57517cc56cd7b138982bc1a040f5accc54f6ea7f4a2d` |
+| Sheet | `6c9a30b15732956e9c0359760199fc4099fafbf8ad71cc8be62e39251eac3190` |
+| Marks of the first judge | `64db9397b6908a2b6bee95e5a25d495170cd60c4e4b1644c349a602e0d2c2614` |
+| Marks of the second judge | `0e4352e84b3f6c96f514b5c574b31f9353b1f512c5c5047087410126c63dcfd6` |
+| Script that makes the totals | `c3461732cfc1d82695174a724de46a540cda037c1f28fe3c4fa43bdd45f4967e` |
+| Totals | `6237e7624b113f91396b3bbde61b50432c824824657ded3c2a15205dfdacf2cd` |
+| Totals, the key's remark decides | `1baef739683119002d8a6e75d8b6b05ea3b5460c220b0f5790d556c2b9c2e7a4` |
+| Totals, every near miss untrue | `a18f5e57191b9c9972f65f69ec63ed3e2f5c0da271601703d514dd22502d18f8` |
+| Totals on the four cases | `dbcb36ee8151630d23ad9ebf21b3ae55f1f178c47e8e29fe110ef72be9fea3ff` |
 
 ### The fix round: three faults of the engine
 
