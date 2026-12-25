@@ -637,7 +637,8 @@ fn a_claim_with_a_direct_and_a_blocked_check_has_both_kinds() {
 
 #[test]
 fn a_group_shows_the_check_whose_first_mismatch_is_at_the_lowest_position() {
-    // Two blocked checks with one cause. The second one breaks later in its run, so the group's check is the first.
+    // Two blocked checks with one cause. The first check has the lower identifier, but the second one breaks earlier in its
+    // run, so the group's check is the second: the position decides before the identifier does.
     let previous = with_second_check();
     let report = carried(&previous, &[(CHECK, failing()), (CHECK_B, failing())]);
     let constructor = |position: usize| {
@@ -655,12 +656,49 @@ fn a_group_shows_the_check_whose_first_mismatch_is_at_the_lowest_position() {
             ),
         )
     };
-    let trails = BTreeMap::from([(id(CHECK), constructor(2)), (id(CHECK_B), constructor(4))]);
+    let trails = BTreeMap::from([(id(CHECK), constructor(4)), (id(CHECK_B), constructor(2))]);
     let blocked = blocked_findings(&network_of(&previous), &report, &trails).expect("findings");
     let [Finding::StepChanged { check, claims, .. }] = blocked.findings.as_slice() else {
         panic!("one step_changed finding, got {:?}", blocked.findings);
     };
-    assert_eq!(check, &id(CHECK), "the lowest position is shown");
+    assert_eq!(
+        check,
+        &id(CHECK_B),
+        "the lowest position is shown, and not the lowest identifier"
+    );
+    assert_eq!(claims, &vec![id(FULL)]);
+}
+
+#[test]
+fn a_tie_at_one_position_shows_the_check_with_the_lowest_identifier() {
+    // Two blocked checks with one cause that break at the same position: the identifier decides.
+    let previous = with_second_check();
+    let report = carried(&previous, &[(CHECK, failing()), (CHECK_B, failing())]);
+    let constructor = || {
+        trail(
+            &[(ENQUEUE, 5)],
+            &[],
+            6,
+            mismatch(
+                2,
+                "WaitingQueue.__init__",
+                returns(true),
+                0,
+                raised("ValueError", &[]),
+                Observed::Clean,
+            ),
+        )
+    };
+    let trails = BTreeMap::from([(id(CHECK_B), constructor()), (id(CHECK), constructor())]);
+    let blocked = blocked_findings(&network_of(&previous), &report, &trails).expect("findings");
+    let [Finding::StepChanged { check, claims, .. }] = blocked.findings.as_slice() else {
+        panic!("one step_changed finding, got {:?}", blocked.findings);
+    };
+    assert_eq!(
+        check,
+        &id(CHECK),
+        "the lowest identifier is shown when the positions tie"
+    );
     assert_eq!(claims, &vec![id(FULL)]);
 }
 
