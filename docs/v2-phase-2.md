@@ -502,6 +502,13 @@ What the runs do not show:
 - **They say nothing new about detection.** It is the same single practice defect as before. In the engine half above, the engine confirmed one of the two defects that had runs, and gave no finding in any of the three runs on the other. The fixes let more runs finish, which the Detection bar counts. They add no new check, so a defect that no check shows stays unseen.
 - The lower cost is not credited to the fixes: the answers of the model vary from run to run.
 
+**Five more practice defects**, planned 2026-12-25, before any of them was written. The owner approved them, for at most $3.79, which is what is left of the $5.00. They show, before set B is opened, how many kinds of defects `revise` finds.
+
+- *The defects.* An agent that knows neither the engine nor a sealed set writes them for the practice code of waiting-queue, together with what each one breaks and what it leaves true. Each breaks documented behaviour. The five are of different kinds and do not repeat an earlier practice change. At least one openly breaks a step that other checks need first. None is dropped or changed because of what the engine does with it.
+- *The runs.* One `revise` for each, with the engine at `84a69b11`, on `gpt-6.1-terra` at `xhigh`, each on its own copy of the base used above. The cap of each run is $1.50 or what is left, whichever is less. The order is that of the digests of the changed files. Beforehand, each defect also runs without a model, on the stored checks alone, and that result is given beside it.
+- *Marking.* A defect is detected when its run ends with exit 0 and reports at least one true finding that the defect causes. A finding is untrue by the rule of the engine half above. A `step_changed` finding is counted apart: the totals are given without and with it. A run that stops is not repeated and detects nothing.
+- *What follows.* With 4 or 5 of 5 detected, the recommendation is to prepare set B. With 3 or fewer, it is to look into the misses first. Untrue findings are counted and set no bar here. One run for each defect is few, so the result is a guide and no measurement of the Detection bar.
+
 **To settle with the owner before any run on set B**, and to freeze then: whether a run with a pair in `sources_cut_off` counts as finished; whether `step_changed` can detect a defect, and that it is a false finding on a healthy change; that `unchecked` counts as neither; how questions count on a healthy change; what the Gaps bar asks, since `revise` cannot meet it; and the price.
 
 ## Phase 2B: slim lifecycle and review page
