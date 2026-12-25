@@ -248,8 +248,9 @@ pub fn cause_of(trail: &Trail) -> Cause {
 /// The findings and the blocked checks of a carry-over, given the trails of its changed checks (O108). A check with no trail
 /// is direct. A claim the V2-004 gate holds back is listed nowhere. Fails as [`carry_findings`](crate::carry_findings) does.
 ///
-/// A check that is direct for some claim already has a `behavior_changed` finding, so it gives no `step_changed`: the claims
-/// it blocks still list it as unchecked. A `step_changed` group is made of the blocked checks that no claim has directly.
+/// Every blocked pair of a claim that passes the gate and a check is in the group of its cause, so each `unchecked` entry has a
+/// `step_changed` finding with the same cause (O108). A check that is direct for another claim does not change this: that
+/// claim's `behavior_changed` finding is separate.
 pub fn blocked_findings(
     previous: &Network,
     report: &CarryoverReport,
@@ -266,8 +267,6 @@ pub fn blocked_findings(
             (claim, direct, held)
         })
         .collect();
-    let direct_somewhere: BTreeSet<&RecordId> =
-        claims.iter().flat_map(|(_, direct, _)| direct).collect();
     let mut findings = Vec::new();
     let mut unchecked = Vec::new();
     // Each cause, with the position, the check and the claim of each blocked check that has it.
@@ -282,13 +281,11 @@ pub fn blocked_findings(
         }
         for (cause, members) in held {
             for (position, check) in members {
-                if !direct_somewhere.contains(check) {
-                    groups.entry(cause.clone()).or_default().push((
-                        *position,
-                        check.clone(),
-                        claim.claim.clone(),
-                    ));
-                }
+                groups.entry(cause.clone()).or_default().push((
+                    *position,
+                    check.clone(),
+                    claim.claim.clone(),
+                ));
             }
             let ids: Vec<RecordId> = members.iter().map(|(_, check)| check.clone()).collect();
             unchecked.push(Unchecked {

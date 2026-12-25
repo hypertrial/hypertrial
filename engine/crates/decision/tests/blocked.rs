@@ -828,7 +828,7 @@ fn the_same_break_of_a_claim_the_gate_does_not_hold_back_is_reported() {
 }
 
 #[test]
-fn one_check_blocked_for_one_claim_and_direct_for_another_is_not_a_step_changed() {
+fn one_check_blocked_for_one_claim_and_direct_for_another_gives_one_of_each_kind() {
     // The check discharges an obligation of a claim about the dequeue as well as of FULL, about the enqueue. Its break is
     // direct for the dequeue claim, whose subject the base entered before the mismatch, and blocked for FULL, whose subject
     // the base entered after it. A check that is direct for some claim gives no step_changed.
@@ -874,15 +874,33 @@ fn one_check_blocked_for_one_claim_and_direct_for_another_is_not_a_step_changed(
     let blocked = blocked_findings(&network_of(&previous), &report, &trails).expect("findings");
     assert_eq!(
         blocked.findings,
-        vec![Finding::BehaviorChanged {
-            claim: id(DEQUEUE_CLAIM),
-            checks: vec![ChangedCheck {
+        vec![
+            Finding::BehaviorChanged {
+                claim: id(DEQUEUE_CLAIM),
+                checks: vec![ChangedCheck {
+                    check: id(CHECK),
+                    obligation: id(DEQUEUE_OBLIGATION),
+                }],
+            },
+            Finding::StepChanged {
+                cause: Cause {
+                    operation: "WaitingQueue.enqueue".to_owned(),
+                    change: Change::Raised,
+                    exception: Some("ValueError".to_owned()),
+                },
                 check: id(CHECK),
-                obligation: id(DEQUEUE_OBLIGATION),
-            }],
-        }]
+                claims: vec![id(FULL)],
+            },
+        ]
     );
     assert_eq!(blocked.unchecked.len(), 1);
     assert_eq!(blocked.unchecked[0].claim, id(FULL));
     assert_eq!(blocked.unchecked[0].checks[0].check, id(CHECK));
+    let Finding::StepChanged { cause, .. } = &blocked.findings[1] else {
+        panic!("a step_changed finding is second");
+    };
+    assert_eq!(
+        cause, &blocked.unchecked[0].cause,
+        "each unchecked entry has its step_changed"
+    );
 }

@@ -4,10 +4,9 @@
 //! A check gets no trail when a log is missing or does not parse, when a log has another number of steps than the trace, or
 //! when the changed log has no mismatched step that the trace places. Such a check is direct.
 
-use super::ledger::Ledger;
 use crate::validate::contract::resolve_call;
 use hypertrial_contracts::{
-    AssignStep, CallStep, CheckResult, Expectation, Network, Observation, Record, RecordId,
+    AssignStep, CallStep, CheckResult, Digest, Expectation, Network, Observation, Record, RecordId,
     RepeatItem, Scalar, Step, Trace, Value as Literal,
 };
 use hypertrial_decision::{
@@ -39,9 +38,10 @@ pub(super) struct Readings {
 
 /// Reads the logs of each check that `carry` says changed. A check takes the package of the first claim, in the order of the
 /// carry-over, that holds it: the first dotted part of that claim's subject. `base_runs` and `changed_runs` give each check's
-/// result at the base and at the changed revision, and `base_index` is the symbol index of the base snapshot.
+/// result at the base and at the changed revision, and `base_index` is the symbol index of the base snapshot. `log` gives the
+/// bytes of a log by its digest, or `None` when it cannot be read: such a check is direct.
 pub(super) fn read(
-    ledger: &dyn Ledger,
+    log: &dyn Fn(&Digest) -> Option<Vec<u8>>,
     base_network: &Network,
     base_index: &SymbolIndex,
     carry: &CarryoverReport,
@@ -63,10 +63,9 @@ pub(super) fn read(
             ) else {
                 continue;
             };
-            let (Ok(base_log), Ok(changed_log)) = (
-                ledger.log(&base_run.log_digest),
-                ledger.log(&changed_run.log_digest),
-            ) else {
+            let (Some(base_log), Some(changed_log)) =
+                (log(&base_run.log_digest), log(&changed_run.log_digest))
+            else {
                 continue;
             };
             let resolve = |operation: &str| resolved(base_index, package, operation);
@@ -347,11 +346,12 @@ fn strings(value: &Value) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{claim_subjects, runs_of};
+    use super::super::ledger::Ledger;
+    use super::super::{claim_subjects, network_of, runs_of};
     use super::*;
     use crate::store::Store;
     use hypertrial_contracts::Record;
-    use hypertrial_contracts::{CheckResult, Symbol};
+    use hypertrial_contracts::Symbol;
     use hypertrial_decision::{
         Blocker, Change, Finding, RevisionFacts, blocked_findings, blocker, carry_findings,
         carry_over,
@@ -570,8 +570,10 @@ mod tests {
         );
     }
 
-    /// Prints what the blocked-check rule decides for one practice store (O108). Reads only: the store is opened read-only, and
-    /// the base source is indexed, never run. `HYPERTRIAL_PRACTICE_STORE` is the state folder (a copy of it), and
+    /// Prints what the blocked-check rule decides for one practice store (O108), on the judged base that the revise judged:
+    /// the base records, and the records the run's index names at the base revision (the new checks, their discharges, their
+    /// base results and their evidence edges). Reads only: the store is opened read-only, the index and the objects are read as
+    /// files, and the base source is indexed, never run. `HYPERTRIAL_PRACTICE_STORE` is a copy of a state folder,
     /// `HYPERTRIAL_PRACTICE_BASE_SOURCE` the base's source folder. Run by hand with `--ignored --nocapture`.
     #[test]
     #[ignore = "reads a practice store named by HYPERTRIAL_PRACTICE_STORE; run by hand"]
@@ -579,6 +581,7 @@ mod tests {
         let state = std::env::var("HYPERTRIAL_PRACTICE_STORE").expect("HYPERTRIAL_PRACTICE_STORE");
         let source = std::env::var("HYPERTRIAL_PRACTICE_BASE_SOURCE")
             .expect("HYPERTRIAL_PRACTICE_BASE_SOURCE");
+        let target = Path::new(&state).join("targets").join("waiting-queue");
         let store = Store::open_read_only(Path::new(&state), "waiting-queue").expect("the store");
         // The changed revision is the one whose network names a previous revision, and the base is that revision.
         let mut pair = None;
@@ -592,29 +595,91 @@ mod tests {
         let (base_network, _) = store.load_network(&base).expect("the base network");
         let (changed_network, _) = store.load_network(&changed).expect("the changed network");
         let base_records: Vec<Record> = base_network.records().cloned().collect();
-        let changed_records: Vec<Record> = changed_network.records().cloned().collect();
-        let base_runs = runs_of(&base_records);
-        // Only the runs of checks the base has are judged: carry_over takes a run of a check of the base network alone. A
-        // check that is new at the changed revision discharges no obligation of a base claim, so no base claim changes by it.
-        let base_checks: BTreeSet<RecordId> = base_records
+        let base_ids: BTreeSet<String> = base_records
             .iter()
-            .filter_map(|record| match record {
-                Record::Check(check) => Some(check.common.id.clone()),
-                _ => None,
+            .map(|record| {
+                serde_json::to_value(record).expect("a record")["id"]
+                    .as_str()
+                    .expect("an id")
+                    .to_owned()
             })
             .collect();
-        let all_runs = runs_of(&changed_records);
-        let set_aside = all_runs
-            .keys()
-            .filter(|check| !base_checks.contains(*check))
-            .count();
-        println!("runs of checks new at the changed revision, set aside: {set_aside}");
-        let changed_runs: BTreeMap<RecordId, CheckResult> = all_runs
-            .into_iter()
-            .filter(|(check, _)| base_checks.contains(check))
+        // The new records: every digest that an index line of a run names in a `records` list, read as an object.
+        let mut digests = BTreeSet::new();
+        for run in std::fs::read_dir(target.join("runs")).expect("the runs") {
+            let index = run.expect("a run").path().join("index.jsonl");
+            let Ok(text) = std::fs::read_to_string(&index) else {
+                continue;
+            };
+            for line in text.lines() {
+                let value: Value = serde_json::from_str(line).expect("an index line");
+                for digest in value
+                    .get("records")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    digests.insert(digest.as_str().expect("a digest").to_owned());
+                }
+            }
+        }
+        // The new checks are the base-revision checks that the base network does not hold. Each comes with its discharge
+        // edge, its result (the evidence edge names the result and the check) and that evidence edge. The base network
+        // (the head at the base revision, which the changed network names as its previous) keeps its own results.
+        let mut objects = Vec::new();
+        for digest in &digests {
+            let path = target
+                .join("objects")
+                .join(&digest[..2])
+                .join(format!("{digest}.json"));
+            let value: Value =
+                serde_json::from_slice(&std::fs::read(&path).expect("an object")).expect("JSON");
+            if value["revision"] == base.as_str() {
+                objects.push(value);
+            }
+        }
+        let new_checks: BTreeSet<String> = objects
+            .iter()
+            .filter(|value| value["type"] == "check")
+            .map(|value| value["id"].as_str().expect("an id").to_owned())
+            .filter(|id| !base_ids.contains(id))
             .collect();
-        // Every claim subject resolves: the orphan reasons do not change which checks are behavior changed.
-        let subjects: BTreeSet<Symbol> = claim_subjects(&base_records).into_iter().collect();
+        let mut new_results = BTreeSet::new();
+        for value in &objects {
+            if value["type"] == "evidences"
+                && new_checks.contains(value["to"].as_str().expect("a target"))
+            {
+                new_results.insert(value["from"].as_str().expect("a source").to_owned());
+            }
+        }
+        let mut judged = base_records.clone();
+        let mut added = Vec::new();
+        for value in &objects {
+            let id = value["id"].as_str().expect("an id");
+            let keep = match value["type"].as_str().expect("a type") {
+                "check" => new_checks.contains(id),
+                "result" => new_results.contains(id),
+                "discharges" => new_checks.contains(value["from"].as_str().expect("a source")),
+                "evidences" => new_checks.contains(value["to"].as_str().expect("a target")),
+                _ => false,
+            };
+            if keep {
+                added.push(id.to_owned());
+                judged.push(Record::from_value(value).expect("a record"));
+            }
+        }
+        println!("base {base} changed {changed}");
+        println!(
+            "new checks at the base: {}; records of them added to the judged base: {} of {} named",
+            new_checks.len(),
+            added.len(),
+            digests.len()
+        );
+        let judged_base = network_of(&judged).expect("the judged base");
+        let base_runs = runs_of(&judged);
+        let changed_records: Vec<Record> = changed_network.records().cloned().collect();
+        let changed_runs = runs_of(&changed_records);
+        let subjects: BTreeSet<Symbol> = claim_subjects(&judged).into_iter().collect();
         let states = subjects
             .iter()
             .map(|subject| (subject.clone(), SymbolChange::Same))
@@ -626,44 +691,22 @@ mod tests {
             subjects,
             changed_runs.clone(),
         );
-        let carry = carry_over(&base_network, &changed_network, &symbols, &facts).expect("carried");
+        let carry = carry_over(&judged_base, &changed_network, &symbols, &facts).expect("carried");
         let scratch = tempfile::tempdir().expect("a temporary directory");
         let snapshot = Snapshot::copy_directory(Path::new(&source), &scratch.path().join("base"))
             .expect("the base source");
         let index = SymbolIndex::build(&snapshot, &[&Python]).expect("the index");
         let ledger: &dyn Ledger = &store;
         let readings = read(
-            ledger,
-            &base_network,
+            &|digest| ledger.log(digest).ok(),
+            &judged_base,
             &index,
             &carry,
             &base_runs,
             &changed_runs,
         );
-        let before = carry_findings(&base_network, &carry).expect("the findings before");
-        let after =
-            blocked_findings(&base_network, &carry, &readings.trails).expect("the findings");
-        println!("base {base} changed {changed}");
-        println!(
-            "claims {} checks in base {} runs judged {}",
-            carry.claims().len(),
-            base_checks.len(),
-            changed_runs.len()
-        );
-        for claim in carry.claims() {
-            let verdicts: Vec<String> = claim
-                .checks
-                .iter()
-                .map(|verdict| format!("{}:{:?}->{:?}", verdict.check, verdict.before, verdict.now))
-                .collect();
-            println!(
-                "claim {} {:?} {:?} {}",
-                claim.claim,
-                claim.class,
-                claim.basis,
-                verdicts.join(" ")
-            );
-        }
+        let before = carry_findings(&judged_base, &carry).expect("the findings before");
+        let after = blocked_findings(&judged_base, &carry, &readings.trails).expect("the findings");
         for claim in carry.claims() {
             for check in &claim.behavior_changed {
                 let verdict = match readings.trails.get(check) {
@@ -678,31 +721,12 @@ mod tests {
             }
         }
         println!("before: {} findings", before.len());
-        let behavior = after
-            .findings
-            .iter()
-            .filter(|finding| matches!(finding, Finding::BehaviorChanged { .. }))
-            .count();
-        println!(
-            "after: {} findings ({behavior} behavior_changed, {} step_changed)",
-            after.findings.len(),
-            after.findings.len() - behavior
-        );
+        for finding in &before {
+            println!("  before {finding:?}");
+        }
+        println!("after: {} findings", after.findings.len());
         for finding in &after.findings {
-            if let Finding::StepChanged {
-                cause,
-                check,
-                claims,
-            } = finding
-            {
-                println!(
-                    "group {} {} {:?} check {check} claims {}",
-                    cause.operation,
-                    cause.change.name(),
-                    cause.exception,
-                    claims.len()
-                );
-            }
+            println!("  after {finding:?}");
         }
         let direct: BTreeSet<&RecordId> = after
             .findings
@@ -718,7 +742,10 @@ mod tests {
             .map(|entry| &entry.claim)
             .filter(|claim| !direct.contains(claim))
             .collect();
-        println!("claims that move to unchecked only: {}", moved.len());
+        println!(
+            "claims that move to unchecked only: {} {moved:?}",
+            moved.len()
+        );
         println!("claims with a behavior_changed finding: {}", direct.len());
     }
 }

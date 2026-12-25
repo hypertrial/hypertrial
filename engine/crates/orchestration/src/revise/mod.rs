@@ -910,7 +910,7 @@ fn assemble(
 
     let base_runs = runs_of(&base_records);
     let readings = blocked::read(
-        change.ledger,
+        &|digest| change.ledger.log(digest).ok(),
         change.base_network,
         change.base_index,
         &carry,

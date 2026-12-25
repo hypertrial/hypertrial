@@ -267,6 +267,122 @@ fn shaped(check: &Check, inputs: &CheckInputs, outcome: RunOutcome, shape: Shape
     }
 }
 
+/// A check outcome whose log is `log`, which is what the harness writes for a run of the body (O108).
+fn with_log(mut outcome: CheckOutcome, log: Vec<u8>) -> CheckOutcome {
+    outcome.result.log_digest = Digest::of_bytes(&log);
+    outcome.log = log;
+    outcome
+}
+
+/// A harness log with one run, the body's, holding `steps`.
+fn harness_log(entered: Value, steps: Vec<Value>) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "runs": [{"role": "body", "report": {"entered": entered, "steps": steps}}]
+    }))
+    .expect("a log")
+}
+
+/// One step of a harness log, in its order in the body.
+fn harness_step(
+    index: usize,
+    status: &str,
+    last_mismatch: Value,
+    call: Value,
+    observations: Value,
+) -> Value {
+    json!({
+        "index": index, "rounds": 1, "round": null, "status": status, "call": call,
+        "observations": observations, "reached": [], "mismatch_reached": [], "last_mismatch": last_mismatch
+    })
+}
+
+/// The log of the enqueue check's body when every step matches, as the base run writes it.
+fn matched_log() -> Vec<u8> {
+    let observed = json!([{"status": "matched", "outcome": {"status": "value", "value": 1}}]);
+    harness_log(
+        json!({
+            "waiting_queue.queue.WaitingQueue.__init__": 0,
+            "waiting_queue.queue.WaitingQueue.enqueue": 1
+        }),
+        vec![
+            harness_step(
+                0,
+                "matched",
+                Value::Null,
+                json!({"status": "returned"}),
+                observed.clone(),
+            ),
+            harness_step(
+                1,
+                "matched",
+                Value::Null,
+                json!({"status": "returned"}),
+                observed.clone(),
+            ),
+            harness_step(
+                2,
+                "matched",
+                Value::Null,
+                json!({"status": "raised", "name": "waiting_queue.queue.QueueFull", "matches": ["waiting_queue.queue.QueueFull"], "message": ""}),
+                observed,
+            ),
+        ],
+    )
+}
+
+/// The log of the enqueue check's body when the constructor raises: the subject is never entered, and the two steps after
+/// the raise are skipped.
+fn constructor_raises_log() -> Vec<u8> {
+    let skipped = |index: usize| {
+        harness_step(
+            index,
+            "skipped",
+            Value::Null,
+            json!({"status": "missing"}),
+            json!([{"status": "skipped", "reason": "the step did not run"}]),
+        )
+    };
+    harness_log(
+        json!({"waiting_queue.queue.WaitingQueue.__init__": 0}),
+        vec![
+            harness_step(
+                0,
+                "mismatched",
+                json!(0),
+                json!({"status": "raised", "name": "ValueError", "matches": [], "message": "capacity must not be one"}),
+                json!([{"status": "skipped", "reason": "the call raised"}]),
+            ),
+            skipped(1),
+            skipped(2),
+        ],
+    )
+}
+
+/// A check runner that writes the harness's logs for the enqueue check: the constructor raises when the source raises a
+/// `ValueError` (the `init_raises` change), and every other run matches. The other checks write plain logs.
+fn harness_logs() -> Scripted {
+    harness_logs_with(matched_log, constructor_raises_log)
+}
+
+/// The harness runner, with `passing` as the log of a run that matches and `raising` as the log of a run whose constructor
+/// raises.
+fn harness_logs_with(passing: fn() -> Vec<u8>, raising: fn() -> Vec<u8>) -> Scripted {
+    Scripted::new(move |snapshot, check, inputs| {
+        if check.common.id.as_str() != CHECK_ENQUEUE {
+            return Ok(ran(check, inputs, RunOutcome::Passed));
+        }
+        let text = snapshot
+            .read_source("waiting_queue/queue.py", None)
+            .expect("queue.py")
+            .text;
+        if text.contains("raise ValueError") {
+            Ok(with_log(ran(check, inputs, RunOutcome::Failed), raising()))
+        } else {
+            Ok(with_log(ran(check, inputs, RunOutcome::Passed), passing()))
+        }
+    })
+}
+
 /// Every check passes.
 fn all_pass() -> Scripted {
     Scripted::new(|_, check, inputs| Ok(ran(check, inputs, RunOutcome::Passed)))
@@ -514,14 +630,18 @@ fn commit(store: &Store, revision: &Revision, snapshot: &Snapshot, records: &[Re
 /// Builds revision 1: the base records committed, then the check loop run once with every check passing. Returns the
 /// revision and the snapshot it was made from.
 fn bootstrap(ws: &Workspace) -> (Revision, Snapshot) {
+    bootstrap_with(ws, &all_pass())
+}
+
+/// The base network with its checks run by `runner`.
+fn bootstrap_with(ws: &Workspace, runner: &dyn CheckRunner) -> (Revision, Snapshot) {
     let base = base_snapshot(ws);
     let revision = directory_revision(&base);
     commit(&ws.store, &revision, &base, &base_records(&revision, &base));
     let nonces = CounterNonce::default();
     let languages = languages();
-    let runner = all_pass();
     let ports = Ports {
-        runner: &runner,
+        runner,
         nonces: &nonces,
         languages: &languages,
     };
@@ -538,6 +658,19 @@ fn run_revise(
     change: &Path,
     runner: &dyn CheckRunner,
 ) -> Result<ReviseReport, ReviseError> {
+    let out = ws.scratch(&format!("out-{}", listing_key(change)));
+    run_revise_into(ws, base_revision, base, change, runner, &out)
+}
+
+/// A revise whose output folder is `out`, which must not exist yet.
+fn run_revise_into(
+    ws: &Workspace,
+    base_revision: &Revision,
+    base: &Snapshot,
+    change: &Path,
+    runner: &dyn CheckRunner,
+    out: &Path,
+) -> Result<ReviseReport, ReviseError> {
     let nonces = CounterNonce::default();
     let languages = languages();
     let ports = Ports {
@@ -545,13 +678,12 @@ fn run_revise(
         nonces: &nonces,
         languages: &languages,
     };
-    let out = ws.scratch(&format!("out-{}", listing_key(change)));
     revise(
         &ws.store,
         base_revision,
         base,
         ChangeSource::Directory(change),
-        &out,
+        out,
         &ports,
         None,
     )
@@ -805,6 +937,167 @@ fn regressed_check_raises_behavior_changed_and_keeps_the_claim_observed() {
     let network = load(&ws, &report.revision);
     assert_eq!(status_of(&network, CLAIM_ENQUEUE), ClaimStatus::Observed);
     assert_eq!(status_of(&network, CLAIM_SIZE), ClaimStatus::Corroborated);
+}
+
+#[test]
+fn a_break_before_the_subject_is_a_step_changed_and_its_claim_is_unchecked() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap_with(&ws, &harness_logs());
+    let change = change_tree(&ws.scratch("change"), "init_raises");
+    let report = run_revise(&ws, &base_revision, &base, &change, &harness_logs()).expect("revise");
+
+    let [
+        FindingEntry::StepChanged {
+            operation,
+            change,
+            exception,
+            check,
+            added_claim,
+            ..
+        },
+    ] = report.findings.as_slice()
+    else {
+        panic!("one step_changed finding, got {:?}", report.findings);
+    };
+    assert_eq!(operation, "WaitingQueue.__init__");
+    assert_eq!(change, "raised");
+    assert_eq!(exception.as_deref(), Some("ValueError"));
+    assert_eq!(check, &id(CHECK_ENQUEUE));
+    assert!(!added_claim);
+
+    let [entry] = report.unchecked.as_slice() else {
+        panic!("one unchecked entry, got {:?}", report.unchecked);
+    };
+    assert_eq!(entry.claim, id(CLAIM_ENQUEUE));
+    assert_eq!(entry.sentence, ENQUEUE_SENTENCE);
+    assert_eq!(entry.checks, vec![id(CHECK_ENQUEUE)]);
+    assert_eq!(
+        entry.obligations,
+        vec![ENQUEUE_OBLIGATION_SENTENCE.to_owned()]
+    );
+    assert_eq!(entry.operation, "WaitingQueue.__init__");
+    assert_eq!(entry.change, "raised");
+    assert_eq!(entry.exception.as_deref(), Some("ValueError"));
+    assert_eq!(
+        report.identity.carried,
+        claim_ids(),
+        "the claim still carries over"
+    );
+}
+
+#[test]
+fn a_repeat_of_the_revise_gives_the_same_step_changed_and_unchecked_entries() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap_with(&ws, &harness_logs());
+    let change = change_tree(&ws.scratch("change"), "init_raises");
+    let first = run_revise(&ws, &base_revision, &base, &change, &harness_logs()).expect("revise");
+    assert!(
+        !first.unchecked.is_empty(),
+        "the first run leaves a claim unchecked"
+    );
+
+    let again = run_revise_into(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &harness_logs(),
+        &ws.scratch("out-again"),
+    )
+    .expect("the repeat");
+    assert!(again.already_applied);
+    assert_eq!(again.findings, first.findings);
+    assert_eq!(again.unchecked, first.unchecked);
+}
+
+#[test]
+fn an_unreadable_changed_log_leaves_the_check_direct() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap_with(&ws, &harness_logs());
+    let change = change_tree(&ws.scratch("change"), "init_raises");
+    let runner = harness_logs_with(matched_log, || b"the enqueue check ran\n".to_vec());
+    let report = run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+    assert_eq!(
+        report.findings,
+        vec![FindingEntry::BehaviorChanged {
+            added_claim: false,
+            claim: id(CLAIM_ENQUEUE),
+            sentence: ENQUEUE_SENTENCE.to_owned(),
+            checks: vec![id(CHECK_ENQUEUE)],
+            obligations: vec![ENQUEUE_OBLIGATION_SENTENCE.to_owned()],
+        }]
+    );
+    assert!(report.unchecked.is_empty());
+}
+
+#[test]
+fn a_base_log_that_the_reader_cannot_get_leaves_the_check_direct() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap_with(&ws, &harness_logs());
+    let network = load(&ws, &base_revision);
+    let targets = evidence_targets(&network);
+    let base_log = results_of(&network)
+        .into_iter()
+        .find(|result| targets.get(&result.common.id) == Some(&id(CHECK_ENQUEUE)))
+        .expect("the base result of the enqueue check")
+        .log_digest;
+    let change = change_tree(&ws.scratch("change"), "init_raises");
+    let ledger = Unreadable {
+        inner: &ws.store,
+        network: None,
+        log: Some(base_log),
+    };
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let runner = harness_logs();
+    let ports = Ports {
+        runner: &runner,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    let report = revise(
+        &ledger,
+        &base_revision,
+        &base,
+        ChangeSource::Directory(&change),
+        &ws.scratch("out-missing"),
+        &ports,
+        None,
+    )
+    .map(made)
+    .expect("revise");
+    assert_eq!(
+        report.findings,
+        vec![FindingEntry::BehaviorChanged {
+            added_claim: false,
+            claim: id(CLAIM_ENQUEUE),
+            sentence: ENQUEUE_SENTENCE.to_owned(),
+            checks: vec![id(CHECK_ENQUEUE)],
+            obligations: vec![ENQUEUE_OBLIGATION_SENTENCE.to_owned()],
+        }]
+    );
+    assert!(report.unchecked.is_empty());
+}
+
+#[test]
+fn an_unreadable_base_log_leaves_the_check_direct() {
+    let ws = Workspace::new();
+    let unreadable = || b"the enqueue check ran\n".to_vec();
+    let (base_revision, base) =
+        bootstrap_with(&ws, &harness_logs_with(unreadable, constructor_raises_log));
+    let change = change_tree(&ws.scratch("change"), "init_raises");
+    let report = run_revise(&ws, &base_revision, &base, &change, &harness_logs()).expect("revise");
+    assert_eq!(
+        report.findings,
+        vec![FindingEntry::BehaviorChanged {
+            added_claim: false,
+            claim: id(CLAIM_ENQUEUE),
+            sentence: ENQUEUE_SENTENCE.to_owned(),
+            checks: vec![id(CHECK_ENQUEUE)],
+            obligations: vec![ENQUEUE_OBLIGATION_SENTENCE.to_owned()],
+        }]
+    );
+    assert!(report.unchecked.is_empty());
 }
 
 #[test]
@@ -1806,10 +2099,12 @@ fn a_missing_attribute_at_the_changed_revision_leaves_the_claim_uncorroborated_t
     assert_eq!(recorder.purposes(), vec![Purpose::Changed; 6]);
 }
 
-/// A ledger that reads every network manifest as the store does, except `network`, whose manifest it cannot read.
+/// A ledger that reads every network manifest and log as the store does, except `network`, whose manifest it cannot read,
+/// and `log`, whose bytes it cannot read.
 struct Unreadable<'a> {
     inner: &'a Store,
-    network: Digest,
+    network: Option<Digest>,
+    log: Option<Digest>,
 }
 
 impl IdSource for Unreadable<'_> {
@@ -1824,6 +2119,9 @@ impl Ledger for Unreadable<'_> {
     }
 
     fn log(&self, digest: &Digest) -> Result<Vec<u8>, StoreError> {
+        if self.log.as_ref() == Some(digest) {
+            return Err(injected());
+        }
         Ledger::log(self.inner, digest)
     }
 
@@ -1856,7 +2154,7 @@ impl Ledger for Unreadable<'_> {
     }
 
     fn network_manifest(&self, network: &Digest) -> Result<NetworkManifest, StoreError> {
-        if network == &self.network {
+        if self.network.as_ref() == Some(network) {
             return Err(injected());
         }
         self.inner.network_manifest(network)
@@ -1903,7 +2201,8 @@ fn a_check_whose_base_link_cannot_be_read_fails_before_any_check_runs_and_moves_
     let languages = languages();
     let ledger = Unreadable {
         inner: &ws.store,
-        network: revised.network,
+        network: Some(revised.network),
+        log: None,
     };
     let error = check(
         &ledger,
