@@ -192,7 +192,7 @@ A `revise` run on ledger is not measured. The second run of each pair used the e
 
 1. **Comparison half.** Set A, both targets, three runs a case: the Opus read, the Haiku read and the tool-using agent, 108 runs. These are the gate's own runs. They are not repeated later, apart from the one retry for an outside cause and the re-run of a VM error that the rules already allow. They are judged when they are done.
 2. **Owner's decision** on the engine half, with the Opus count in hand.
-3. **Engine half**, if approved: waiting-queue first. Its reports are judged, and then ledger runs, unless the gate stops early.
+3. **Engine half**, if approved: waiting-queue first. Its reports are judged, and then ledger runs, unless the gate stops early. It ended early on 2026-12-25: see [how it ended](#how-the-engine-half-on-waiting-queue-ended).
 
 **The Opus count.** A defect counts for the Opus read when its detections plus its unfinished runs reach 2 of 3, so an unfinished read never helps the engine. This one count is used for the Detection bar ("no fewer than the one-shot read"), in step 2 and for the early stop. The number that the read confirmed outright is reported beside it.
 
@@ -339,6 +339,36 @@ A run starts only when its whole budget still fits in the pool. For an engine ru
 - **Judging.** The waiting-queue engine reports are judged when all 21 `revise` runs are recorded. Two judges mark every row separately, so each mark that decides a bar is made twice, and a third settles what they differ on. None of them has seen a report or mark of the comparison half, and none is told the Opus count. The early stop is then applied, before any ledger engine run. The reads are judged by the same rule. No result is used to change a run that is still to come.
 
 **What is expected.** At about $0.69 a review, 21 waiting-queue reviews cost about $14.50. That is already above the $4.28 that all 36 runs could cost to meet the Recheck cost bar, so the engine is expected to miss that bar on Terra too. It triggers no fix round. A result on waiting-queue alone gives no verdict, unless it stops the gate early.
+
+### How the engine half on waiting-queue ended
+
+Written on 2026-12-25, after the last engine run and before any engine report was opened for judging.
+
+**The runs ended at 12 of 21.** Seven of the 12 recorded `revise` runs ended in an error, all for one cause: in `sources-disagree`, an answer ran to the output limit of 32,768 tokens, and the engine then ends the whole run. Under the rules above each was accepted as an error, with no retry. Five runs completed. Four of the seven waiting-queue cases have all their runs recorded, and three cases have none. The three base builds were completed, with 0, 1 and 2 resumes after the same kind of stop. The engine half has cost $9.436023 of its $25.00, base builds and lost runs included.
+
+**The early stop was then certain without judging.** Three cases had each lost two of their three runs. A lost run detects nothing and is not clean. Waiting-queue has 4 defects, 2 healthy or sound changes and 1 weak requirement, so at most one of the three cases is the weak requirement. If either of the others is healthy, two healthy runs are not clean. If both are defects, at most 2 of 4 defects can be confirmed, fewer than the 3 needed. Every mix meets the early stop.
+
+The orchestrator paused the runs on this count alone. It had read no engine report and did not know the kind of any waiting-queue case. **Decided 2026-12-25** (owner's answer: "Stop here", to "Run the last 9 engine reviews anyway?"): the other nine runs are not made. This departs from the rule above that all 21 are recorded before judging. No result of a report was used, and the nine could not have changed the outcome of the gate.
+
+**What is recorded, and how the rest is judged:**
+
+- **Gate 2A is recorded as not passed.** It counts as a miss, so the plan's one fix round, on set B, applies. Any spend on it needs the owner's approval first.
+- **The five completed reports are judged** by the judging rule above: two judges who mark every row separately, a third for what they differ on, none of whom has seen a report or mark of the comparison half or is told the Opus count. They are told that some runs have no report.
+- **Detection** is given as "x of 4, ledger not run", with the number of the 4 defects that had runs. Only one case has two completed runs, so x is at most 1. This says how often the engine finishes a run, and little about how well it finds defects.
+- **False findings** are given as clean runs out of the healthy runs recorded, with lost runs not clean.
+- **Gaps** is given as measured if its case had runs, and as not measured if it had none. **Recheck cost** has no figure, so it is not met.
+- **Beside the bars, and setting none:** how many completed runs detect, out of the completed runs on defects, and the untrue claims in them. Runs that were not made are listed as not made. They are not counted as lost.
+
+**The first 36 reads by Terra are void.** They cost $0.768520. The operator's script put the evaluator's scratch folder inside a Git checkout. There `git apply` reported success and changed nothing, so in all 36 reads the model saw unchanged code and an empty diff. They are not judged and are in no total. The comparison half is not affected: none of its 108 runs has an empty diff. Nor are the engine runs: their scratch folder is not inside a checkout. The evaluator now refuses a case whose patch is not applied (`hypertrial-targets-eval` main `2ecee6221851462a90cbd938993eb0e8b5244012`).
+
+**A second set of 36 reads is prepared and not started. It waits for the owner's yes.** If it runs, only these things differ from the reads described above:
+
+| Item | Second set of reads |
+| --- | --- |
+| Evaluator | `2ecee6221851462a90cbd938993eb0e8b5244012` |
+| Plans, SHA-256 | waiting-queue `4d666d95aee27a5648aabbbd929cca6f1efe69e96ed72c3ae665289069d89e22`, ledger `3b0ca48be20cb4ed70f50cf2d08c239319de3143f4095fdb701f5db693321737` |
+| Budget of one read | $0.51 on waiting-queue, $0.61 on ledger, one cent more than before, so that the plans have digests of their own |
+| Pools | $4.15 and $4.05, so that both sets together stay within the $9 approved |
 
 ## Phase 2B: slim lifecycle and review page
 
