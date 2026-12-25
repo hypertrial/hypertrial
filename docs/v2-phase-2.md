@@ -192,7 +192,7 @@ A `revise` run on ledger is not measured. The second run of each pair used the e
 
 1. **Comparison half.** Set A, both targets, three runs a case: the Opus read, the Haiku read and the tool-using agent, 108 runs. These are the gate's own runs. They are not repeated later, apart from the one retry for an outside cause and the re-run of a VM error that the rules already allow. They are judged when they are done.
 2. **Owner's decision** on the engine half, with the Opus count in hand.
-3. **Engine half**, if approved: waiting-queue first. Its reports are judged, and then ledger runs, unless the gate stops early.
+3. **Engine half**, if approved: waiting-queue first. Its reports are judged, and then ledger runs, unless the gate stops early. It ended early on 2026-12-25: see [how it ended](#how-the-engine-half-on-waiting-queue-ended).
 
 **The Opus count.** A defect counts for the Opus read when its detections plus its unfinished runs reach 2 of 3, so an unfinished read never helps the engine. This one count is used for the Detection bar ("no fewer than the one-shot read"), in step 2 and for the early stop. The number that the read confirmed outright is reported beside it.
 
@@ -270,7 +270,7 @@ If the engine, the evaluator, the `claude` tool, a model, an image, a set, a bud
 
 ### The engine half on GPT-6.1 Terra
 
-Written on 2026-12-24, before any engine run on set A.
+Written on 2026-12-24, before any engine run on set A. What happened, with the changes it led to for the judging and the reads, is under [how it ended](#how-the-engine-half-on-waiting-queue-ended).
 
 **Why the model changed.** What is left of the $60 cannot pay for the engine half on Opus (see the expected costs above). On 2026-12-24 the owner brought the deferred OpenAI provider forward, chose `gpt-6.1-terra` at effort `xhigh`, and approved four trial runs for at most $9.25, within a limit of $10. The provider is described in [the OpenAI provider spec](v2-openai-provider.md).
 
@@ -339,6 +339,68 @@ A run starts only when its whole budget still fits in the pool. For an engine ru
 - **Judging.** The waiting-queue engine reports are judged when all 21 `revise` runs are recorded. Two judges mark every row separately, so each mark that decides a bar is made twice, and a third settles what they differ on. None of them has seen a report or mark of the comparison half, and none is told the Opus count. The early stop is then applied, before any ledger engine run. The reads are judged by the same rule. No result is used to change a run that is still to come.
 
 **What is expected.** At about $0.69 a review, 21 waiting-queue reviews cost about $14.50. That is already above the $4.28 that all 36 runs could cost to meet the Recheck cost bar, so the engine is expected to miss that bar on Terra too. It triggers no fix round. A result on waiting-queue alone gives no verdict, unless it stops the gate early.
+
+### How the engine half on waiting-queue ended
+
+Written on 2026-12-25, after the last engine run and before any engine report was opened for judging.
+
+**The runs ended at 12 of 21.** Four of the seven waiting-queue cases have their three `revise` runs recorded. The other three have none. Five runs completed. Seven are recorded as errors, all for one cause: in `sources-disagree`, an answer ran to the output limit of 32,768 tokens. Each was accepted as an error under the rules above, with no retry.
+
+| Cost | Dollars |
+| --- | --- |
+| Three base builds, completed after 0, 1 and 2 resumes for the same kind of stop | $2.049467 |
+| Five completed `revise` runs | $2.943999 |
+| Seven errored `revise` runs | $4.442557 |
+| All, of the $25.00 | $9.436023 |
+
+**What such a stop loses.** `sources-disagree` is the last model stage of `revise`. It starts only when every group of new checks has finished. It asks whether two sources disagree, one pair at a time, and yields questions, never findings. When it stops, the engine keeps its findings, commits and exits 0, with the stop in `new_checks.stopped`. So the seven errored runs hold a readable report, and their lists of findings are not cut short. They judged 46 pairs and left 60 unjudged. The gate counts them as unfinished all the same. That was fixed before the runs, in two places: the rules above accept an end that is the model's own as an error, and the evaluator's instructions at the frozen commit `7e09abc7` (`scoring/README.md`) say of `--accept-error` that the run is then unfinished, detects nothing and is not a clean healthy run.
+
+**The early stop was then certain without judging.** Three cases had each lost two of their three runs to such errors. Waiting-queue has 4 defects, 2 healthy or sound changes and 1 weak requirement. A sound change counts as healthy here, as it does for False findings.
+
+- If one of the three cases is healthy or sound, two healthy runs are not clean, and the gate stops.
+- If none is, at least two of the three are defects, since only one can be the weak requirement. Those two cannot be confirmed. So at most 2 of the 4 defects can be, whatever the nine other runs give. 3 are needed, because the Opus count is 7 and ledger can add 4.
+
+The orchestrator paused the runs on this count alone. It had read no engine report and did not know the kind of any waiting-queue case. **Decided 2026-12-25** (owner's answer: "Stop here", to "Run the last 9 engine reviews anyway?"): the other nine runs are not made. This departs from the rule above that all 21 are recorded before judging. The nine could not have changed the outcome of the gate, for the reason just given.
+
+When the owner answered, the orchestrator had described the stop wrongly, as the engine throwing away the whole review. The owner was told the correction the same day, and that the nine runs can still be made. When this was written, the owner had given no further answer, so the decision stands as made. If the nine are made later, Gate 2A stays recorded as not passed. Their results are then reported apart, and neither the bars nor the second figure below is worked out again.
+
+**Gate 2A is recorded as not passed**, by the early stop. It counts as a miss, so the plan's one fix round, on set B, applies. Any spend on the fix round needs the owner's approval first.
+
+**The bars**, with the seven errored runs as unfinished:
+
+- **Detection:** "x of 4, ledger not run". Beside it, how many of the 4 defects had runs. Only one case has two completed runs, so x is at most 1. This says how often the engine finishes a run, and little about how well it finds defects.
+- **False findings:** clean runs, of the 6 healthy runs planned on waiting-queue. Lost runs are not clean. Runs that were not made are listed as not made, and are not clean either.
+- **Gaps:** not met. The bar asks that the weak requirement is proposed as a missing claim, and only a build has such an output. A `revise` run has findings, questions and a list of gaps. This was not noticed before the runs.
+- **Recheck cost:** no figure, so not met.
+
+**A second figure, beside the bars.** It sets no bar and changes none. It was decided after the seven errors were known, and before any report was opened, so it is no evidence that the gate would have been passed. It answers another question: what the engine finds when a stop in its last stage is not held against it.
+
+- It covers all 12 runs, completed and errored: three on each of four cases, of the seven on waiting-queue. They are the first four in the order drawn before the runs.
+- It gives, by the same marking rule, the defects among the four cases that at least 2 of 3 runs detect, the runs that detect, the healthy or sound runs with a false finding, and the untrue claims in reports on defects.
+- If the weak requirement is among the four cases, it also gives the runs, of 3, that question or flag it as the sealed expected outcome says, for the engine and for each comparison condition. That is the mark `expected_met` of the evaluator's marking rule, in `scoring/README.md` at the frozen commit `7e09abc7`. It does not meet the Gaps bar.
+- Beside it stand the figures of the three comparison conditions on the same four cases. They come from marks already made. For the engine and for each condition, the totals are given both without and with the flagged reports, side by side.
+- Its questions are incomplete, because 60 pairs were not judged. The results say so.
+
+**How the 12 reports are judged.** The judging rule above holds, except for its timing: two judges mark every row separately, a third settles what they differ on, none of them has seen a report or mark of the comparison half, and none is told the Opus count. One set of marks serves the bars and the second figure. In addition:
+
+- A script outside the evaluator makes the rows, because in the evaluator's own sheet an errored run has no row for the whole run, which gives it away. It takes the text from the evaluator's functions, gives every run the same kinds of row in one shuffled order, and shows nothing about a stop, a cost or a time. The map from rows to runs is kept from the judges.
+- **What counts as presenting a break.** The rule above, that an engine report must present a changed behaviour as a break, did not say how to tell. Every engine finding has one fixed form: a claim, the word `behavior_changed`, and the checks that passed before and fail now. So the test is made exact here, on 2026-12-25, after the runs and before any mark. Each finding gets two marks. The first says whether it describes the behaviour that the defect changed. The second says whether it presents that as a break: whether someone who reads only this finding learns that the changed code is wrong, and not just different. The fixed words are the same in every finding, so they settle nothing. What the rest of the finding says does. Both marks are made on the whole finding, with the sentences of its checks, as a comparison report was judged on its whole text. The evaluator's marking rule (`scoring/README.md` at `7e09abc7`, rule 2) asks a detection to be definite, which means that it names the wrong behaviour and an input, state or sequence that shows it, or a class of them. These may stand in those sentences. The marking rule gives examples that are made up and come from no case.
+- **Flagged findings.** A finding that gets only the first mark is flagged. One without the first mark is no detection and is not flagged. Totals are given without and with the flagged ones. The engine's bars use the total without them. The Opus count uses the total with them. Both are the harder reading for the engine. The two tests differ: a comparison report was flagged when it said that the change is not a break, and an engine finding is flagged also when it leaves that open. The comparison is not marked again, and the results say so.
+- **These tests change the marking rule**, which was fixed before the first run. That holds for the two marks and for the next point. An evaluator reviewer, who had seen the sheets and the key, then named four points that two judges could take differently, and gave no case, result or suggested answer: a claim that fails for some inputs only, a check that fails for another reason, whether a finding's checks may name the input, and how untrue claims are counted. The operator, who makes the sheets, had asked about the other choices: what presents a break, and what is untrue or false. That an untrue finding does not get the first mark is the orchestrator's own addition. The orchestrator, who had seen no finding, settled all of them here on 2026-12-25, after the runs and before any mark. They cannot change the outcome of the gate, which the early stop has settled. Harder for the engine: the second mark, the rule for a check that fails for another reason, the rule that an untrue finding does not get the first mark, and the rule for healthy or sound cases. Easier for it: judging the whole finding, so that its checks may name the input; counting a claim as failing when it fails for some inputs only; and counting a finding as at most one untrue claim, which changes no bar and no detection and can only lower the number of untrue claims given beside the second figure. The change is recorded here and put to the owner, who decides whether set A still counts, as the change rule above says. The second figure counts toward no gate outcome, whatever the results are.
+- **When an engine finding is untrue or false.** A finding is read as saying that its claim held before the change and no longer holds. It is untrue if that is not so in the code. It is true if there is at least one input, state or sequence that the claim covers, where it held before and fails now. If a check fails only because something it needs first is broken, and the claim itself still holds, the finding is untrue. A finding counts as at most one untrue claim. An untrue finding does not get the first mark. On a healthy or sound case every finding is a false finding, also one that is true to the code or does not present a break, because the engine puts every finding before the person who reads the report.
+- The findings are judged first, on a sheet of their own. The questions and the rows about a whole run come after, on a second sheet, because a run with few questions could be guessed to be a stopped one. The marks of the first sheet are not changed after the second is opened.
+- One limit: the findings carry the numbers that each base gives its claims and checks. A judge who looked for it could partly sort the findings of a case by run. That does not show which run was stopped.
+
+**The first 36 reads by Terra are void.** They cost $0.768520. The operator's script put the evaluator's scratch folder inside a Git checkout. There `git apply` reported success and changed nothing, so in all 36 reads the model saw unchanged code and an empty diff. They are not judged and are in no total of the gate. Their cost counts toward the $9 approved. The comparison half is not affected: none of its 108 runs has an empty diff. Nor are the engine runs: their scratch folder is not inside a checkout. The evaluator now refuses a case whose patch is not applied (`hypertrial-targets-eval` main `2ecee6221851462a90cbd938993eb0e8b5244012`).
+
+**A second set of 36 reads is prepared and not started. It waits for the owner's yes.** The evaluator and the plans changed, so under the change rule above that yes also covers these changes on set A. The reads set no bar. If they run, only these things differ from the reads described above:
+
+| Item | Second set of reads |
+| --- | --- |
+| Evaluator | `2ecee6221851462a90cbd938993eb0e8b5244012` |
+| Plans, SHA-256 | waiting-queue `4d666d95aee27a5648aabbbd929cca6f1efe69e96ed72c3ae665289069d89e22`, ledger `3b0ca48be20cb4ed70f50cf2d08c239319de3143f4095fdb701f5db693321737` |
+| Budget of one read | $0.51 on waiting-queue, $0.61 on ledger, one cent more than before, so that the plans have digests of their own |
+| Pools | $4.15 and $4.05, so that both sets together stay within the $9 approved |
 
 ## Phase 2B: slim lifecycle and review page
 
