@@ -716,10 +716,8 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
             })
         }
         None => {
-            // A pair cut off twice is not judged, and the build goes on (O106). Its count is the pairs cut off, since the refused
-            // items are listed as rejected.
-            let mut stderr =
-                output::sources_lines(&report.sources_cut_off, report.sources_cut_off.len());
+            // A pair not judged, lost to cut-off answers or refused, is listed and counted by the output module (O106).
+            let mut stderr = output::build_sources_lines(&report);
             stderr.extend(notices);
             Ok(Finish {
                 code: 0,

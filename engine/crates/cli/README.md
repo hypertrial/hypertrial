@@ -146,8 +146,9 @@ Each object carries `"format": "hypertrial-cli/1"` and `"command"`, except `vers
   `run`, `revision`, `network` (`null` when stopped), `environment`, `spent_usd`, `findings`, `suspected`, `identity`,
   `search`, `missing_claims`, `sources_disagree`, `gaps`, `error` and `limits`. `sources_cut_off` is there only when a pair of
   Sources Disagree was lost to answers cut off at the output limit: each entry has its `claims` and its `sources`, and the pair
-  is neither a disagreement nor an agreement (O106). Its stderr lines are one for each such pair, and one with the count of the
-  pairs not judged.
+  is neither a disagreement nor an agreement (O106). Its stderr lines are one for each such pair, and, when any pair of the stage
+  was not judged, one with the count of those pairs: the pairs lost to cut-off answers and the pairs refused, each refused pair
+  counted once (`pairs of sources-disagree not judged: <n>`). A build stopped at the limit prints its stop line only.
   - `environment` is the environment the build's run recorded (`{harness_sha256, image_id}`), not the runner's, so a
     resume under another runner reports the one that made the results (O35). It is `null` only for a run that recorded
     none, which a build that ran does not have.
@@ -214,7 +215,7 @@ prints one line per fact, and a revise without the step prints none of them:
 - `not asked <n> obligations: ...` and `not filled <n> symbols with no claim`, when either is not zero
 - `malformed reply after repair: <stage>`, once for each stage
 - `not judged, claims <a> and <b>, in <path> and <path>: the answer reached the output limit`, for each pair lost to answers cut
-  off, and `pairs of sources-disagree not judged: <n>`, when any pair of the stage was not judged (O106)
+  off, and `pairs of sources-disagree not judged: <n>`, when any pair of the stage was not judged, cut off or refused (O106)
 - `cost of the new checks: <usd> dollars`
 - `finding behavior changed <claim>: <sentence>` for each finding of the revision, with ` (on a claim added by the new
   checks)` for a finding on an added claim. A finding is a result, and it exits 0, as it does without the step.

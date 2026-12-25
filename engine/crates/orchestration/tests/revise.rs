@@ -6528,6 +6528,66 @@ fn a_stage_of_two_pairs_both_lost_to_cut_off_answers_stops_the_step_with_none_un
     assert_eq!(requests_of(&models, "sources-disagree").len(), 4);
 }
 
+/// A step that lost a pair is resumed after a crash of the head write: the resume lists the pair again and asks nothing more
+/// (O106).
+#[test]
+fn a_resume_of_a_step_that_lost_a_pair_lists_it_and_asks_nothing_more() {
+    let ws = Workspace::new();
+    let (base_revision, base) = two_pairs_bootstrap(&ws);
+    let change = pair_tree(&ws.scratch("change"), CHANGED_SPEC_LINE, true);
+    let models = FakeModel::new();
+    for _ in 0..2 {
+        models.script("sources-disagree", cut());
+    }
+    models.script(
+        "sources-disagree",
+        model_reply(disagreement(
+            CHANGED_SPEC_LINE,
+            "def test_enqueue_rejects_when_full():",
+        )),
+    );
+    let error = revise_unheaded(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[], &[]),
+        &models,
+        None,
+    )
+    .expect_err("the head write fails");
+    assert!(matches!(error, ReviseError::Store(_)), "got {error}");
+    let paid = models.requests().len();
+    let run = RecordId::new("run-0001").expect("run");
+
+    let resumed = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[], &[]),
+        &models,
+        Some(&run),
+    ));
+
+    assert_eq!(
+        models.requests().len(),
+        paid,
+        "the resume asks nothing more"
+    );
+    let new_checks = resumed.new_checks.as_ref().expect("the step ran");
+    assert_eq!(
+        new_checks.sources_cut_off.len(),
+        1,
+        "{:?}",
+        new_checks.sources_cut_off
+    );
+    assert_eq!(new_checks.sources_judged, 1);
+    assert_eq!(new_checks.sources_not_judged, 1);
+    assert_eq!(resumed.suspected.len(), 1);
+    assert!(ws.store.verify().ok(), "{:?}", ws.store.verify());
+}
+
 /// A refused pair is not judged and the loop goes on; a stop keeps the pairs judged before it and counts the rest.
 #[test]
 fn a_step_judges_the_pairs_it_can_and_counts_what_a_stop_leaves() {

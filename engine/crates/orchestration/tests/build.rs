@@ -10288,6 +10288,9 @@ fn a_finished_build_is_returned_whatever_identity_its_resume_names() {
 // O106: a pair of Sources Disagree whose answer is cut off at the output limit.
 // ---------------------------------------------------------------------------------------------------------------------
 
+/// The sentence the second request of a cut-off pair adds (O106).
+const AFTER_CUT: &str = "reply with a short answer";
+
 /// The extra files of the four-claim fixture. Their third line is [`CHANGELOG_LINE`], which the claims cite.
 const NOTES: &str = "# Notes\n\nThe queue keeps the new item when it is full.\n";
 
@@ -10521,7 +10524,7 @@ fn a_pair_cut_off_once_is_judged_by_its_second_answer_which_alone_says_the_sente
     assert!(report.sources_cut_off.is_empty());
     let requests = judging.requests.borrow().clone();
     assert_eq!(requests.len(), 2, "the cut answer and its second request");
-    let sentence = "reply with a short answer";
+    let sentence = AFTER_CUT;
     assert!(
         !instructions(&requests[0]).contains(sentence),
         "the first request keeps its bytes"
@@ -10641,6 +10644,7 @@ fn the_only_pair_of_a_build_cut_off_twice_stops_it_and_a_resume_asks_it_again() 
     assert_eq!(stop.stage, "sources-disagree");
     assert_eq!(lost_in(&stop.reason), 1, "{}", stop.reason);
     assert_eq!(judging.asked(0), 2);
+    let sent = judging.requests.borrow().len();
     let resumed = run_on(
         &fixture,
         &judging,
@@ -10651,6 +10655,16 @@ fn the_only_pair_of_a_build_cut_off_twice_stops_it_and_a_resume_asks_it_again() 
     .expect("the resumed build");
     assert!(resumed.stopped.is_none(), "{:?}", resumed.stopped);
     assert_eq!(resumed.suspected.len(), 1);
+    let resumed_requests = judging.requests.borrow()[sent..].to_vec();
+    assert_eq!(
+        resumed_requests.len(),
+        1,
+        "the voided first request is asked again, and judged"
+    );
+    assert!(
+        !instructions(&resumed_requests[0]).contains(AFTER_CUT),
+        "the resume sends the first request, which keeps its bytes"
+    );
     assert_eq!(
         judging.asked(0),
         3,
@@ -10714,5 +10728,206 @@ fn four_pairs_skip_a_lost_pair_go_on_and_stop_at_the_third_lost_pair() {
         [0, 1, 2, 3, 4, 5].map(|k| judging.asked(k)),
         [3, 1, 3, 3, 1, 1],
         "a resume asks the voided pairs once more and makes no call for the judged pair"
+    );
+}
+
+/// Drops the last transfer of a run's journal, as a run killed after a cut-off answer was indexed and before its transfer was
+/// written would leave the journal.
+fn drop_last_transfer(fixture: &Fixture, run: &RecordId) {
+    let path = fixture
+        .state
+        .join("targets")
+        .join(TARGET)
+        .join("runs")
+        .join(run.as_str())
+        .join("journal.jsonl");
+    let text = fs::read_to_string(&path).expect("journal");
+    let mut lines: Vec<&str> = text.lines().collect();
+    let position = lines
+        .iter()
+        .rposition(|line| line.contains("\"kind\":\"transfer\""))
+        .expect("a transfer");
+    lines.remove(position);
+    fs::write(&path, lines.join("\n") + "\n").expect("rewrite the journal");
+}
+
+/// The voids of a run's index.
+fn voids(fixture: &Fixture, run: &RecordId) -> usize {
+    fs::read_to_string(index_path(fixture, run))
+        .expect("index")
+        .matches("\"kind\":\"void\"")
+        .count()
+}
+
+/// Removes the voids of a run's index, as a run killed after its stop was written and before its voids were would leave it.
+/// Returns how many lines it removed.
+fn drop_voids(fixture: &Fixture, run: &RecordId) -> usize {
+    let path = index_path(fixture, run);
+    let text = fs::read_to_string(&path).expect("index");
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.contains("\"kind\":\"void\""))
+        .collect();
+    let dropped = text.lines().count() - kept.len();
+    fs::write(&path, kept.join("\n") + "\n").expect("rewrite the index");
+    dropped
+}
+
+/// The build of one pair cut off twice, stopped at the limit of one: the stop every crash test below resumes.
+fn stopped_at_the_only_pair() -> (Fixture, FakeModel, BuildReport) {
+    let fixture = lettered_fixture(&[]);
+    let model = lettered_model(&[("README.md", 'A'), ("CHANGELOG.md", 'B')]);
+    let judging = Judging::new(&model, vec![vec![Answer::Cut, Answer::Cut]]);
+    let stopped = run_on(
+        &fixture,
+        &judging,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("a stop is a report");
+    (fixture, model, stopped)
+}
+
+/// A crash between a cut-off line and its transfer: the resume replays both answers with no call, stops with the same reason,
+/// charges each answer once, and the next resume asks the lost pair again (O106).
+#[test]
+fn a_crash_between_a_cut_off_line_and_its_transfer_resumes_with_no_call_and_asks_again_after_its_stop()
+ {
+    let (fixture, model, stopped) = stopped_at_the_only_pair();
+    let stop = stopped.stopped.clone().expect("stopped");
+    let spent = journal_spent(&fixture, &stopped.run);
+    // A run killed after the second answer was indexed as cut off, and before its transfer, has no stop and no voids yet.
+    assert_eq!(drop_voids(&fixture, &stopped.run), 2);
+    drop_last_transfer(&fixture, &stopped.run);
+    let judging = Judging::new(&model, vec![]);
+
+    let resumed = run_on(
+        &fixture,
+        &judging,
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&stopped.run),
+    )
+    .expect("a stop is a report");
+    assert!(judging.requests.borrow().is_empty(), "no call");
+    assert_eq!(
+        resumed.stopped.as_ref().map(|stop| stop.reason.as_str()),
+        Some(stop.reason.as_str()),
+        "the same stop"
+    );
+    assert_eq!(
+        journal_spent(&fixture, &stopped.run),
+        spent,
+        "each answer is charged once, at its recorded charge"
+    );
+    assert_eq!(
+        voids(&fixture, &stopped.run),
+        2,
+        "the resume writes the voids of the lost pair"
+    );
+
+    let again = run_on(
+        &fixture,
+        &judging,
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&stopped.run),
+    )
+    .expect("the resumed build");
+    assert!(again.stopped.is_none(), "{:?}", again.stopped);
+    assert_eq!(again.suspected.len(), 1);
+    assert_eq!(
+        judging.requests.borrow().len(),
+        1,
+        "the lost pair is asked again, and judged"
+    );
+    assert_verifies(fixture);
+}
+
+/// A crash before the voids of a stop: the resume replays both lost answers with no call, stops with the same reason and writes
+/// the voids, and the next resume asks the pair again (O106).
+#[test]
+fn a_crash_before_the_voids_of_a_stop_resumes_with_no_call_writes_them_and_asks_again_after() {
+    let (fixture, model, stopped) = stopped_at_the_only_pair();
+    let stop = stopped.stopped.clone().expect("stopped");
+    assert_eq!(
+        drop_voids(&fixture, &stopped.run),
+        2,
+        "both requests of the lost pair were voided"
+    );
+    let judging = Judging::new(&model, vec![]);
+
+    let resumed = run_on(
+        &fixture,
+        &judging,
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&stopped.run),
+    )
+    .expect("a stop is a report");
+    assert!(judging.requests.borrow().is_empty(), "no call");
+    assert_eq!(
+        resumed.stopped.as_ref().map(|stop| stop.reason.as_str()),
+        Some(stop.reason.as_str()),
+        "the same stop"
+    );
+
+    let again = run_on(
+        &fixture,
+        &judging,
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&stopped.run),
+    )
+    .expect("the resumed build");
+    assert!(again.stopped.is_none(), "{:?}", again.stopped);
+    assert_eq!(
+        judging.requests.borrow().len(),
+        1,
+        "the voids were written, so the lost pair is asked again, and judged"
+    );
+    assert_verifies(fixture);
+}
+
+/// A pair refused twice leaves one rejected entry under its stage, and a pair judged after a refusal leaves none. With a pair cut
+/// off twice, the pairs not judged are the lost one and the refused one, so a build counts two (O106).
+#[test]
+fn a_pair_refused_twice_leaves_one_rejected_entry_and_a_pair_judged_after_a_refusal_leaves_none() {
+    let (fixture, model) = four_claims();
+    let judging = Judging::new(
+        &model,
+        vec![
+            vec![Answer::Refused, Answer::Refused],
+            vec![Answer::Refused],
+            vec![Answer::Cut, Answer::Cut],
+            vec![],
+        ],
+    );
+    let report = run_on(
+        &fixture,
+        &judging,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("a build");
+    assert!(report.stopped.is_none(), "{:?}", report.stopped);
+    assert_eq!(
+        report.sources_cut_off.len(),
+        1,
+        "{:?}",
+        report.sources_cut_off
+    );
+    let refused = report
+        .rejected
+        .iter()
+        .filter(|entry| entry.stage == "sources-disagree")
+        .count();
+    assert_eq!(refused, 1, "{:?}", report.rejected);
+    assert_eq!(
+        report.suspected.len(),
+        4,
+        "four of the six pairs are judged"
     );
 }
