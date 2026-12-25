@@ -715,11 +715,18 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
                 stderr,
             })
         }
-        None => Ok(Finish {
-            code: 0,
-            stdout: Some(stdout),
-            stderr: notices,
-        }),
+        None => {
+            // A pair cut off twice is not judged, and the build goes on (O106). Its count is the pairs cut off, since the refused
+            // items are listed as rejected.
+            let mut stderr =
+                output::sources_lines(&report.sources_cut_off, report.sources_cut_off.len());
+            stderr.extend(notices);
+            Ok(Finish {
+                code: 0,
+                stdout: Some(stdout),
+                stderr,
+            })
+        }
     }
 }
 

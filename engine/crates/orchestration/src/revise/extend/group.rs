@@ -9,7 +9,7 @@ use crate::build::checks::{Asking, CHECKS_PER_CALL, INEXPRESSIBLE, ask_once, set
 use crate::build::claims::common;
 use crate::build::inventory::role_of;
 use crate::build::state::{Rejected, StageOut, State};
-use crate::build::{Halt, Run, Step};
+use crate::build::{BuildError, Halt, Run, Step};
 use crate::ports::{Included, Part};
 use crate::prompt::diff::{Unified, unified};
 use crate::prompt::{check_review, checks_change};
@@ -825,6 +825,13 @@ fn review_stage(
                 stage: check_review::STAGE,
                 reason,
             });
+        }
+        // The review's prompt is never `Repair::Strict` (only Sources Disagree's is), so its repair is never lost this way.
+        Gathered::RepairCut => {
+            return Err(Halt::Failed(BuildError::Invariant(format!(
+                "stage {} lost a repair to a cut-off answer, and its prompt does not lose one",
+                check_review::STAGE
+            ))));
         }
     }
     relabel(&mut out.rejected, obligations);

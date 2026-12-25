@@ -596,7 +596,8 @@ pub fn revise(
             extension.sources = true;
             extension.suspected = sources.suspected;
             extension.sources_judged = sources.judged;
-            extension.sources_not_judged = sources.not_judged;
+            extension.sources_not_judged = sources.not_judged + sources.cut_off.len();
+            extension.sources_cut_off = sources.cut_off;
             if sources.not_judged > 0 {
                 extension
                     .report
@@ -652,6 +653,7 @@ pub fn revise(
         }
         report.sources_judged = extension.sources_judged;
         report.sources_not_judged = extension.sources_not_judged;
+        report.sources_cut_off = extension.sources_cut_off.clone();
         report
     });
     let changed_inventory = match &step {

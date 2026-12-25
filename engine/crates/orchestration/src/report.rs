@@ -4,7 +4,7 @@
 //! stored file its head names, and a build's report is read from its run's manifest and stage logs (O35, O64).
 
 use crate::Error;
-use crate::build::{BuildReport, SearchReport, StageStatus, Stopped, Suspected};
+use crate::build::{BuildReport, CutOffPair, SearchReport, StageStatus, Stopped, Suspected};
 use crate::ports::RunEnvironment;
 use crate::revise::{CheckReport, FindingEntry, Identity, NewChecksReport, ReviseReport};
 use crate::store::Store;
@@ -90,6 +90,10 @@ pub struct EngineReport {
     pub findings: Vec<FindingEntry>,
     /// The questions listed for a reader, which are never findings.
     pub suspected: Vec<Suspected>,
+    /// The pairs of Sources Disagree that a build did not judge, because their answers were cut off at the output limit (O106).
+    /// Left out when there are none, so a report without one keeps its bytes. A revise lists them in `new_checks`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources_cut_off: Vec<CutOffPair>,
     /// How the claims of the base network fared. A build has none.
     pub identity: Option<Identity>,
     /// The search for useless implementations. A revise runs none.
@@ -130,6 +134,7 @@ impl EngineReport {
             spent_usd: report.model_cost,
             findings: Vec::new(),
             suspected: report.suspected.clone(),
+            sources_cut_off: report.sources_cut_off.clone(),
             identity: None,
             search: Some(report.search.clone()),
             missing_claims: report.missing_claims,
@@ -151,7 +156,8 @@ impl EngineReport {
             environment: report.environment.clone(),
             spent_usd: report.model_cost,
             findings: report.findings.clone(),
-            suspected: Vec::new(),
+            suspected: report.suspected.clone(),
+            sources_cut_off: Vec::new(),
             identity: Some(report.identity.clone()),
             search: None,
             missing_claims: None,
@@ -174,6 +180,7 @@ impl EngineReport {
             spent_usd: Cost::from_micro_dollars(0),
             findings: Vec::new(),
             suspected: Vec::new(),
+            sources_cut_off: Vec::new(),
             identity: None,
             search: None,
             missing_claims: None,

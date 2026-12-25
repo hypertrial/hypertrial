@@ -316,6 +316,7 @@ mod tests {
             spent_usd: Cost::from_micro_dollars(0),
             findings: Vec::new(),
             suspected: Vec::new(),
+            sources_cut_off: Vec::new(),
             identity: None,
             search: Some(SearchReport {
                 status,

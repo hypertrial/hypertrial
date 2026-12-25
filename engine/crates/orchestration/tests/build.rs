@@ -10283,3 +10283,436 @@ fn a_finished_build_is_returned_whatever_identity_its_resume_names() {
     assert_eq!(repeat.network, finished.network);
     assert!(other.requests().is_empty(), "no call was sent");
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// O106: a pair of Sources Disagree whose answer is cut off at the output limit.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The extra files of the four-claim fixture. Their third line is [`CHANGELOG_LINE`], which the claims cite.
+const NOTES: &str = "# Notes\n\nThe queue keeps the new item when it is full.\n";
+
+/// A stated claim about `enqueue` that cites `path` at its third line. Its guarantee ends in `letter`, which names the claim in
+/// the Sources Disagree answers.
+fn claim_on(path: &str, letter: char) -> Value {
+    let quote = if path == "README.md" {
+        "When the queue is full, `enqueue` rejects the new item and leaves the size unchanged."
+    } else {
+        CHANGELOG_LINE
+    };
+    json!({
+        "subject": "waiting_queue.WaitingQueue.enqueue",
+        "condition": format!("the queue is full, claim {letter}"),
+        "guarantee": format!("enqueue keeps the new item, claim {letter}"),
+        "citations": [{"path": path, "start": 3, "end": 3, "quote": quote}],
+        "assumptions": [],
+    })
+}
+
+/// The third line of `path`, as a passage: the one `stated_reply` quotes for README.md, and [`CHANGELOG_LINE`] elsewhere.
+fn line_three(path: &str) -> Value {
+    if path == "README.md" {
+        readme_passage()
+    } else {
+        json!({"path": path, "start": 3, "end": 3, "quote": CHANGELOG_LINE})
+    }
+}
+
+/// One way the model answers a Sources Disagree request: cut off at the output limit, with a passage that is not in its file
+/// (so the reply is refused and repaired), or with a judgement.
+#[derive(Clone, Copy)]
+enum Answer {
+    Cut,
+    Refused,
+    Judged,
+}
+
+/// A pair of Sources Disagree, by the letters of its claims, with the answers it has left.
+type PairState = ((char, char), Vec<Answer>);
+
+/// A model that answers the Sources Disagree requests by the pair of claims each judges, and leaves every other stage to
+/// `inner`. The pairs are numbered in the order their first request is sent. Pair `k` answers its requests from `plan[k]`, in
+/// order, and a request past the plan is judged. The pairs are named by the letters of their claims (see [`claim_on`]).
+struct Judging<'m> {
+    inner: &'m FakeModel,
+    plan: Vec<Vec<Answer>>,
+    /// The pairs in the order they were first asked, each with the answers it has left.
+    pairs: RefCell<Vec<PairState>>,
+    /// Every Sources Disagree request, in the order it was sent.
+    requests: RefCell<Vec<ModelRequest>>,
+}
+
+impl<'m> Judging<'m> {
+    fn new(inner: &'m FakeModel, plan: Vec<Vec<Answer>>) -> Self {
+        Self {
+            inner,
+            plan,
+            pairs: RefCell::new(Vec::new()),
+            requests: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// How many Sources Disagree requests were sent for pair `k`, in all the runs this model answered.
+    fn asked(&self, k: usize) -> usize {
+        let pairs = self.pairs.borrow();
+        let Some((letters, _)) = pairs.get(k) else {
+            return 0;
+        };
+        self.requests
+            .borrow()
+            .iter()
+            .filter(|request| letters_of(request) == *letters)
+            .count()
+    }
+
+    /// The pair with the letters `letters`, numbered when it is first asked.
+    fn answers_of(&self, letters: (char, char)) -> Answer {
+        let mut pairs = self.pairs.borrow_mut();
+        let index = match pairs.iter().position(|(known, _)| *known == letters) {
+            Some(index) => index,
+            None => {
+                let planned = self.plan.get(pairs.len()).cloned().unwrap_or_default();
+                pairs.push((letters, planned));
+                pairs.len() - 1
+            }
+        };
+        let answers = &mut pairs[index].1;
+        if answers.is_empty() {
+            Answer::Judged
+        } else {
+            answers.remove(0)
+        }
+    }
+}
+
+/// The letters of the two claims of a Sources Disagree request, in alphabetical order.
+fn letters_of(request: &ModelRequest) -> (char, char) {
+    let mut letters: Vec<char> = records_of(request)
+        .iter()
+        .map(|record| {
+            record["statement"]["guarantee"]
+                .as_str()
+                .and_then(|text| text.chars().last())
+                .expect("a claim's guarantee ends in its letter")
+        })
+        .collect();
+    letters.sort_unstable();
+    (letters[0], letters[1])
+}
+
+/// The instruction text of a request, all its instructions in order.
+fn instructions(request: &ModelRequest) -> String {
+    request
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Instruction(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The paths of the files a request includes, in order.
+fn included_paths(request: &ModelRequest) -> Vec<String> {
+    request
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Included(included) => Some(included.path().as_str().to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+impl ModelCalls for Judging<'_> {
+    fn identity(&self) -> ModelIdentity {
+        claude_identity()
+    }
+
+    fn worst_case(&self, request: &ModelRequest) -> Result<Cost, ModelCallError> {
+        self.inner.worst_case(request)
+    }
+
+    fn call(&self, request: &ModelRequest) -> Result<ModelReply, ModelCallError> {
+        if request.stage.as_str() != "sources-disagree" {
+            return self.inner.call(request);
+        }
+        self.requests.borrow_mut().push(request.clone());
+        let paths = included_paths(request);
+        let value = match self.answers_of(letters_of(request)) {
+            Answer::Cut => {
+                return Err(ModelCallError::Truncated {
+                    call: request.call.clone(),
+                    charged: Cost::from_micro_dollars(CUT_CHARGE),
+                });
+            }
+            Answer::Refused => disagreement(
+                json!({"path": paths[0], "start": 3, "end": 3, "quote": "a line the file does not hold"}),
+                line_three(&paths[1]),
+            ),
+            Answer::Judged => disagreement(line_three(&paths[0]), line_three(&paths[1])),
+        };
+        Ok(ModelReply {
+            value,
+            call: request.call.clone(),
+            model: Text::new("claude-haiku-5-5").expect("model"),
+            cost: Cost::from_micro_dollars(1_000),
+        })
+    }
+}
+
+/// A build whose stated claims are `claims`, each citing its file: README.md, CHANGELOG.md or one of the extra notes files,
+/// which [`lettered_fixture`] adds. Its replies are scripted up to Sources Disagree, which a [`Judging`] model answers.
+fn lettered_model(claims: &[(&str, char)]) -> FakeModel {
+    let model = FakeModel::new();
+    let stated: Vec<Value> = claims
+        .iter()
+        .map(|(path, letter)| claim_on(path, *letter))
+        .collect();
+    model.script(
+        "claims-stated",
+        ok("call-stated", 10_000, json!({"claims": stated})),
+    );
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 1_000, json!({"claims": []})),
+    );
+    for _ in 0..claims.len() * 4 {
+        model.script("edges", ok("call-edges", 1_000, edges_reply(&[])));
+        model.script(
+            "obligations",
+            ok("call-obligations", 1_000, json!({"obligations": []})),
+        );
+    }
+    model
+}
+
+/// The fixture for [`lettered_model`]: CHANGELOG.md and the notes files named, so that every claim cites its own file.
+fn lettered_fixture(notes: &[&str]) -> Fixture {
+    let mut extra = vec![("CHANGELOG.md", CHANGELOG)];
+    extra.extend(notes.iter().map(|path| (*path, NOTES)));
+    Fixture::new(&extra)
+}
+
+/// The count a stop's reason ends with: the pairs lost to answers cut off, as the stage gives it.
+fn lost_in(reason: &str) -> usize {
+    reason
+        .rsplit(':')
+        .next()
+        .and_then(|count| count.trim().parse().ok())
+        .expect("the reason ends with the count")
+}
+
+#[test]
+fn a_pair_cut_off_once_is_judged_by_its_second_answer_which_alone_says_the_sentence() {
+    let fixture = lettered_fixture(&[]);
+    let model = lettered_model(&[("README.md", 'A'), ("CHANGELOG.md", 'B')]);
+    let judging = Judging::new(&model, vec![vec![Answer::Cut]]);
+    let report = run_on(
+        &fixture,
+        &judging,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("a build");
+    assert!(report.stopped.is_none(), "{:?}", report.stopped);
+    assert_eq!(report.suspected.len(), 1, "{:?}", report.suspected);
+    assert!(report.sources_cut_off.is_empty());
+    let requests = judging.requests.borrow().clone();
+    assert_eq!(requests.len(), 2, "the cut answer and its second request");
+    let sentence = "reply with a short answer";
+    assert!(
+        !instructions(&requests[0]).contains(sentence),
+        "the first request keeps its bytes"
+    );
+    assert!(
+        instructions(&requests[1]).contains(sentence),
+        "the second request says it"
+    );
+    assert_eq!(requests[0].prompt_version, requests[1].prompt_version);
+    let engine = EngineReport::from_build(&report).expect("the engine report");
+    let bytes = engine.canonical_json().expect("canonical");
+    let value: Value = serde_json::from_slice(&bytes).expect("json");
+    assert!(
+        value.get("sources_cut_off").is_none(),
+        "a report with no lost pair keeps its bytes"
+    );
+}
+
+#[test]
+fn a_pair_cut_off_twice_is_listed_and_the_build_still_completes_with_the_next_pair() {
+    let fixture = lettered_fixture(&["NOTES-A.md", "NOTES-B.md"]);
+    let model = lettered_model(&[
+        ("README.md", 'A'),
+        ("CHANGELOG.md", 'B'),
+        ("NOTES-A.md", 'C'),
+        ("NOTES-B.md", 'D'),
+    ]);
+    let judging = Judging::new(&model, vec![vec![Answer::Cut, Answer::Cut]]);
+    let report = run_on(
+        &fixture,
+        &judging,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("a build");
+    assert!(report.stopped.is_none(), "{:?}", report.stopped);
+    assert_eq!(
+        report.sources_cut_off.len(),
+        1,
+        "{:?}",
+        report.sources_cut_off
+    );
+    let lost = &report.sources_cut_off[0];
+    assert_eq!(lost.claims.len(), 2);
+    assert_eq!(lost.sources.len(), 2);
+    assert_eq!(report.suspected.len(), 5, "the other five pairs are judged");
+    assert_eq!(judging.asked(0), 2, "the lost pair asked twice");
+    assert_eq!(judging.asked(1), 1, "the next pair is asked, and judged");
+    let revision = fixture.revision();
+    let stored = stored_report(&fixture.store, &revision).expect("stored");
+    let stored: Value = serde_json::from_slice(&stored).expect("json");
+    assert_eq!(stored["sources_cut_off"][0]["claims"], json!(lost.claims));
+    assert_eq!(stored["sources_cut_off"][0]["sources"], json!(lost.sources));
+}
+
+#[test]
+fn a_stage_of_two_pairs_both_cut_off_twice_stops_at_the_second_and_a_resume_asks_them_again() {
+    let fixture = lettered_fixture(&[]);
+    // README.md and CHANGELOG.md, then README.md again: the pairs of A and B, and of B and C, have two files, and the pair of A
+    // and C has one file, so it has no candidate.
+    let model = lettered_model(&[
+        ("README.md", 'A'),
+        ("CHANGELOG.md", 'B'),
+        ("README.md", 'C'),
+    ]);
+    let judging = Judging::new(
+        &model,
+        vec![
+            vec![Answer::Cut, Answer::Cut],
+            vec![Answer::Cut, Answer::Cut],
+        ],
+    );
+    let stopped = run_on(
+        &fixture,
+        &judging,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("a stop is a report");
+    let stop = stopped.stopped.clone().expect("stopped");
+    assert_eq!(stop.stage, "sources-disagree");
+    assert_eq!(lost_in(&stop.reason), 2, "{}", stop.reason);
+    assert_eq!(judging.asked(0), 2);
+    assert_eq!(judging.asked(1), 2);
+    assert_eq!(stopped.network, None);
+    let resumed = run_on(
+        &fixture,
+        &judging,
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&stopped.run),
+    )
+    .expect("the resumed build");
+    assert!(resumed.stopped.is_none(), "{:?}", resumed.stopped);
+    assert_eq!(resumed.suspected.len(), 2);
+    assert!(resumed.sources_cut_off.is_empty());
+    assert_eq!(judging.asked(0), 3, "the voided pair is asked again");
+    assert_eq!(judging.asked(1), 3, "the other voided pair is asked again");
+}
+
+#[test]
+fn the_only_pair_of_a_build_cut_off_twice_stops_it_and_a_resume_asks_it_again() {
+    let fixture = lettered_fixture(&[]);
+    let model = lettered_model(&[("README.md", 'A'), ("CHANGELOG.md", 'B')]);
+    let judging = Judging::new(&model, vec![vec![Answer::Cut, Answer::Cut]]);
+    let stopped = run_on(
+        &fixture,
+        &judging,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("a stop is a report");
+    let stop = stopped.stopped.clone().expect("stopped");
+    assert_eq!(stop.stage, "sources-disagree");
+    assert_eq!(lost_in(&stop.reason), 1, "{}", stop.reason);
+    assert_eq!(judging.asked(0), 2);
+    let resumed = run_on(
+        &fixture,
+        &judging,
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&stopped.run),
+    )
+    .expect("the resumed build");
+    assert!(resumed.stopped.is_none(), "{:?}", resumed.stopped);
+    assert_eq!(resumed.suspected.len(), 1);
+    assert_eq!(
+        judging.asked(0),
+        3,
+        "the voided pair is asked again, and judged"
+    );
+}
+
+/// The four-claim fixture of the limit: six pairs, numbered in the order their first requests are sent (see [`Judging`]).
+fn four_claims() -> (Fixture, FakeModel) {
+    let fixture = lettered_fixture(&["NOTES-A.md", "NOTES-B.md"]);
+    let model = lettered_model(&[
+        ("README.md", 'A'),
+        ("CHANGELOG.md", 'B'),
+        ("NOTES-A.md", 'C'),
+        ("NOTES-B.md", 'D'),
+    ]);
+    (fixture, model)
+}
+
+#[test]
+fn four_pairs_skip_a_lost_pair_go_on_and_stop_at_the_third_lost_pair() {
+    let (fixture, model) = four_claims();
+    let judging = Judging::new(
+        &model,
+        vec![
+            vec![Answer::Cut, Answer::Cut],
+            vec![],
+            vec![Answer::Refused, Answer::Cut],
+            vec![Answer::Cut, Answer::Cut],
+        ],
+    );
+    let stopped = run_on(
+        &fixture,
+        &judging,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("a stop is a report");
+    let stop = stopped.stopped.clone().expect("stopped");
+    assert_eq!(stop.stage, "sources-disagree");
+    assert_eq!(lost_in(&stop.reason), 3, "{}", stop.reason);
+    assert_eq!(
+        [0, 1, 2, 3, 4, 5].map(|k| judging.asked(k)),
+        [2, 1, 2, 2, 0, 0],
+        "the stage skips the lost pairs and goes on, and the pairs after the third are not asked"
+    );
+    // The lost pairs' requests are voided, so a resume asks them again. The judged pair is replayed and is not asked again.
+    let resumed = run_on(
+        &fixture,
+        &judging,
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&stopped.run),
+    )
+    .expect("the resumed build");
+    assert!(resumed.stopped.is_none(), "{:?}", resumed.stopped);
+    assert_eq!(resumed.suspected.len(), 6, "{:?}", resumed.suspected);
+    assert!(resumed.sources_cut_off.is_empty());
+    assert_eq!(
+        [0, 1, 2, 3, 4, 5].map(|k| judging.asked(k)),
+        [3, 1, 3, 3, 1, 1],
+        "a resume asks the voided pairs once more and makes no call for the judged pair"
+    );
+}

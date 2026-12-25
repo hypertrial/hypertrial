@@ -25,8 +25,8 @@ pub use report::{
     BuildReport, CallCounts, CheckCounts, ClaimCounts, ObligationCounts, SearchReport, Stopped,
 };
 pub use state::{
-    DisagreeInput, Gap, HeldClaim, InconclusiveReason, Rejected, SearchEntry, SearchStatus,
-    StageStatus, Survivor, Suspected,
+    CutOffPair, DisagreeInput, Gap, HeldClaim, InconclusiveReason, Rejected, SearchEntry,
+    SearchStatus, StageStatus, Survivor, Suspected,
 };
 
 use crate::Error as StoreError;
