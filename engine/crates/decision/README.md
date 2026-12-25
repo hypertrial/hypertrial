@@ -198,8 +198,8 @@ differs from the revision judged.
 
 **One break, reported as one (O108).** A changed check whose first mismatch comes before its claim's subject is reached did not
 test the claim. `blocked_findings(previous, report, trails)` takes the trail of each changed check, which orchestration reads from
-the harness logs; a check with no trail is direct. A check is blocked for a claim by rule A (a set-up step breaks before the
-subject is entered, and the base enters the subject after the break, or the changed run never does) or by rule B (a step that
+the harness logs; a check with no trail is direct. A check is blocked for a claim by rule A (the base first
+enters the subject after the position of the break, and the changed run has not entered it by then) or by rule B (a step that
 only had to end raises, with no observation, before the last step). A blocked check gives the claim no `behavior_changed`.
 Each cause (operation, change and exception) of a blocked pair of a claim that passes the gate gives one `step_changed`, naming
 the claims of its group, and each such claim is listed in `unchecked` with the cause. A claim the gate holds back is listed
