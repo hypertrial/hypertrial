@@ -527,6 +527,13 @@ pub fn stage_to_json(stage: &str, out: &StageOut) -> Step<Value> {
     );
     entry.insert("gaps".to_owned(), json_value(&out.gaps)?);
     entry.insert("suspected".to_owned(), json_value(&out.suspected)?);
+    // Written only when a pair was lost, so a log without one keeps its bytes (O106).
+    if !out.sources_cut_off.is_empty() {
+        entry.insert(
+            "sources_cut_off".to_owned(),
+            json_value(&out.sources_cut_off)?,
+        );
+    }
     Ok(Value::Object(entry))
 }
 
@@ -561,5 +568,42 @@ pub fn stage_from_json(bytes: &[u8]) -> Step<StageOut> {
         search_object,
         gaps: list_from(&entry, "gaps")?,
         suspected: list_from(&entry, "suspected")?,
+        sources_cut_off: list_from(&entry, "sources_cut_off")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{stage_from_json, stage_to_json};
+    use crate::build::state::{CutOffPair, StageOut};
+    use hypertrial_contracts::RecordId;
+
+    /// A stage log with no lost pair has no `sources_cut_off` key, so it keeps its bytes, and reads back with none (O106). A log
+    /// from before O106 has no key either.
+    #[test]
+    fn a_stage_log_without_a_lost_pair_has_no_key_and_reads_back_with_none() {
+        let value = stage_to_json("sources-disagree", &StageOut::default()).expect("the log");
+        assert!(value.get("sources_cut_off").is_none());
+        let bytes = serde_json::to_vec(&value).expect("the bytes");
+        let read = stage_from_json(&bytes).expect("the stage");
+        assert!(read.sources_cut_off.is_empty());
+    }
+
+    /// A lost pair, with its claims and files, is written to the stage log and read back as it was (O106).
+    #[test]
+    fn a_lost_pair_round_trips_through_the_stage_log() {
+        let mut out = StageOut::default();
+        out.sources_cut_off.push(CutOffPair {
+            claims: vec![
+                RecordId::new("clm-0001").expect("a claim"),
+                RecordId::new("clm-0002").expect("a claim"),
+            ],
+            sources: vec!["README.md".to_owned(), "CHANGELOG.md".to_owned()],
+        });
+        let value = stage_to_json("sources-disagree", &out).expect("the log");
+        assert_eq!(value["sources_cut_off"][0]["sources"][1], "CHANGELOG.md");
+        let bytes = serde_json::to_vec(&value).expect("the bytes");
+        let read = stage_from_json(&bytes).expect("the stage");
+        assert_eq!(read.sources_cut_off, out.sources_cut_off);
+    }
 }

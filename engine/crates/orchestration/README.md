@@ -153,7 +153,10 @@ and its next append removes the line. `index_lines` still refuses a torn last li
 `TransferOutcome::NotSent` (a call the port reports as not sent, or one stopped before any send) must have zero charge, and
 the journal refuses one that does.
 A `truncated` index line holds a cut-off answer's `key`, `call` and `charged`; it is written before the call's transfer, and
-only the checks, obligations and claims stages write one. `void` removes a key from both the replies and the cut-off answers (O87).
+the checks, obligations, claims and Sources Disagree stages write one. `void` removes a key from both the replies and the cut-off answers (O87).
+A pair of Sources Disagree whose answer is cut off is asked once more, with one sentence added to its request, and a pair cut off
+again, or whose repair is cut off, is lost: it is listed in the stage log's `sources_cut_off`, and the stage stops once the lost
+pairs reach `cut_off_limit` (O106). A stopped build voids the requests of its lost pairs, so a resume asks them again.
 
 ## Guarantees
 

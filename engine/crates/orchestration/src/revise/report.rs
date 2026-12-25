@@ -3,7 +3,7 @@
 
 use super::extend::{Kept, NewChecks, Why};
 use super::select::{Selection, Tier};
-use crate::build::Suspected;
+use crate::build::{CutOffPair, Suspected};
 use crate::report::Environment;
 use hypertrial_contracts::{Cost, Digest, RecordId, RelPath, Revision, Symbol};
 use serde::Serialize;
@@ -92,9 +92,13 @@ pub struct NewChecksReport {
     pub cost_usd: Cost,
     /// The pairs of Sources Disagree whose judgement was kept (O97).
     pub sources_judged: usize,
-    /// The pairs of Sources Disagree whose reply was refused as a whole or in its content, so they were not judged. A stop leaves its pairs as
-    /// `stopped.unfinished` instead.
+    /// The pairs of Sources Disagree whose reply was refused as a whole or in its content, or was lost to answers cut off (O106),
+    /// so they were not judged. A stop leaves its pairs as `stopped.unfinished` instead.
     pub sources_not_judged: usize,
+    /// The pairs lost to answers cut off at the output limit, each with its claims and files (O106). They are counted in
+    /// `sources_not_judged`. Left out when there are none, so a report without one keeps its bytes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources_cut_off: Vec<CutOffPair>,
     /// Set when a budget stop or a failed call ended the step.
     pub stopped: Option<StoppedEntry>,
 }
@@ -441,6 +445,7 @@ impl NewChecksReport {
             malformed: step.malformed.clone(),
             sources_judged: 0,
             sources_not_judged: 0,
+            sources_cut_off: Vec::new(),
             no_diff: step.no_diff.clone(),
             downgraded: downgraded.to_vec(),
             cost_usd: cost,

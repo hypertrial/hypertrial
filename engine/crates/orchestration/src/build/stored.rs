@@ -31,6 +31,7 @@ pub(crate) fn engine_report(store: &Store, manifest: &RunManifest) -> Result<Eng
     let mut survivors = Vec::new();
     let mut gaps = Vec::new();
     let mut suspected = Vec::new();
+    let mut sources_cut_off = Vec::new();
     let mut object = None;
     for log in stage_logs {
         let bytes = store.get_log(&log)?;
@@ -39,6 +40,7 @@ pub(crate) fn engine_report(store: &Store, manifest: &RunManifest) -> Result<Eng
         survivors.extend(out.survivors);
         gaps.extend(out.gaps);
         suspected.extend(out.suspected);
+        sources_cut_off.extend(out.sources_cut_off);
         if out.search_object.is_some() {
             object = out.search_object;
         }
@@ -66,6 +68,7 @@ pub(crate) fn engine_report(store: &Store, manifest: &RunManifest) -> Result<Eng
         spent_usd: manifest.spent,
         findings: Vec::new(),
         suspected,
+        sources_cut_off,
         identity: None,
         search: Some(search),
         missing_claims: Some(status_of::<StageStatus>(

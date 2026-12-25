@@ -7,7 +7,8 @@
 //! of a revision. See `README.md`.
 
 use hypertrial_contracts::RecordId;
-use hypertrial_orchestration::build::{BuildReport, Stopped};
+use hypertrial_orchestration::build::{BuildReport, CutOffPair, Stopped, Suspected};
+use hypertrial_orchestration::prompt::sources_disagree;
 use hypertrial_orchestration::report::EngineReport;
 use hypertrial_orchestration::revise::{
     CheckReport, FaultEntry, FindingEntry, ReviseReport, StoppedEntry, StoredRevise,
@@ -144,6 +145,10 @@ pub fn new_checks_lines(report: &ReviseReport) -> Vec<String> {
     for stage in &checks.malformed {
         lines.push(format!("malformed reply after repair: {stage}"));
     }
+    lines.extend(sources_lines(
+        &checks.sources_cut_off,
+        checks.sources_not_judged,
+    ));
     lines.push(format!(
         "cost of the new checks: {} dollars",
         checks.cost_usd
@@ -213,7 +218,8 @@ pub fn sign_in_hint(run: &RecordId, profile: Option<&str>, rejected: bool) -> St
 /// checks that did not run, so a fault is never silent.
 pub fn revise(report: &ReviseReport) -> Result<(Value, Vec<String>), serde_json::Error> {
     let faults = revise_faults(report);
-    let lines = fault_lines(&faults, "revise");
+    let mut lines = fault_lines(&faults, "revise");
+    lines.extend(question_lines(&report.suspected));
     let object = json!({
         "format": FORMAT,
         "command": "revise",
@@ -229,6 +235,63 @@ pub fn revise(report: &ReviseReport) -> Result<(Value, Vec<String>), serde_json:
 /// The canonical engine report as a JSON value, so its bytes and its object are the same report.
 fn engine_report(report: &EngineReport) -> Result<Value, serde_json::Error> {
     serde_json::from_slice(&report.canonical_json()?)
+}
+
+/// The stderr lines of the pairs of Sources Disagree that were not judged (O106): one for each pair lost to answers cut off at
+/// the output limit, and, when `not_judged` is above zero, one with that count. The caller counts every pair not judged, for
+/// that reason or a refusal.
+fn sources_lines(cut_off: &[CutOffPair], not_judged: usize) -> Vec<String> {
+    let mut lines: Vec<String> = cut_off
+        .iter()
+        .map(|pair| {
+            format!(
+                "not judged, claims {}, in {}: the answer reached the output limit",
+                joined(pair.claims.iter().map(ToString::to_string)),
+                joined(pair.sources.iter().map(|path| safe_text(path))),
+            )
+        })
+        .collect();
+    if not_judged > 0 {
+        lines.push(format!(
+            "pairs of sources-disagree not judged: {not_judged}"
+        ));
+    }
+    lines
+}
+
+/// The stderr lines of a completed build's pairs of Sources Disagree that were not judged (O106). A pair lost to answers cut off
+/// has its line. The count is every pair not judged, lost or refused: a refused pair leaves one entry under the stage in the
+/// rejected list, and a pair judged after a refusal leaves none. The count is written only when it is above zero.
+pub fn build_sources_lines(report: &BuildReport) -> Vec<String> {
+    let refused = report
+        .rejected
+        .iter()
+        .filter(|entry| entry.stage == sources_disagree::STAGE)
+        .count();
+    sources_lines(
+        &report.sources_cut_off,
+        report.sources_cut_off.len() + refused,
+    )
+}
+
+/// The stderr lines of the questions a revision lists (O107): one for each pair of Sources Disagree that disagrees.
+fn question_lines(suspected: &[Suspected]) -> Vec<String> {
+    suspected
+        .iter()
+        .map(|item| {
+            format!(
+                "question for claims {}, in {}: {}",
+                joined(item.claims.iter().map(ToString::to_string)),
+                joined(item.sources.iter().map(|path| safe_text(path))),
+                safe_text(&item.question),
+            )
+        })
+        .collect()
+}
+
+/// The texts of a list as one phrase, `a and b`, for a stderr line.
+fn joined(texts: impl Iterator<Item = String>) -> String {
+    texts.collect::<Vec<_>>().join(" and ")
 }
 
 /// The stdout object of a check, and its stderr lines.
@@ -413,11 +476,14 @@ fn value<T: Serialize + ?Sized>(report: &T) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{
-        StoredRevise, build_stop_line, detail, fault_lines, new_checks_lines, safe_text,
-        stored_revise,
+        StoredRevise, build_sources_lines, build_stop_line, detail, fault_lines, new_checks_lines,
+        revise, safe_text, sources_lines, stored_revise,
     };
     use hypertrial_contracts::{Cost, Digest, RecordId, Revision};
-    use hypertrial_orchestration::build::Stopped;
+    use hypertrial_orchestration::build::{
+        BuildReport, CallCounts, CheckCounts, ClaimCounts, CutOffPair, ObligationCounts, Rejected,
+        SearchReport, Stopped, Suspected,
+    };
     use hypertrial_orchestration::ports::ModelProvider;
     use hypertrial_orchestration::revise::{
         DroppedEntry, FindingEntry, Identity, InexpressibleEntry, KeptEntry, NewChecksReport,
@@ -479,6 +545,7 @@ mod tests {
             malformed: Vec::new(),
             sources_judged: 0,
             sources_not_judged: 0,
+            sources_cut_off: Vec::new(),
             no_diff: Vec::new(),
             downgraded: Vec::new(),
             cost_usd: cost,
@@ -532,6 +599,189 @@ mod tests {
                 "finding behavior changed clm-0001: the sentence".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn a_revise_prints_one_line_for_each_question_it_lists() {
+        let mut report = stepped_report(false, Cost::from_micro_dollars(0));
+        report.suspected = vec![Suspected {
+            question: "should a full queue keep the new item".to_owned(),
+            claims: vec![id("clm-0001"), id("clm-0002")],
+            sources: vec!["docs/spec.md".to_owned(), "tests/test_queue.py".to_owned()],
+            reasons: Vec::new(),
+        }];
+        let (_, lines) = revise(&report).expect("the revise object");
+        assert!(
+            lines.contains(
+                &"question for claims clm-0001 and clm-0002, in docs/spec.md and tests/test_queue.py: should a full queue keep the new item"
+                    .to_owned()
+            ),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_pair_lost_to_cut_off_answers_has_a_line_and_the_count_of_pairs_not_judged_has_one() {
+        let pair = CutOffPair {
+            claims: vec![id("clm-0001"), id("clm-0002")],
+            sources: vec!["docs/spec.md".to_owned(), "README.md".to_owned()],
+        };
+        assert_eq!(
+            sources_lines(std::slice::from_ref(&pair), 1),
+            [
+                "not judged, claims clm-0001 and clm-0002, in docs/spec.md and README.md: the answer reached the output limit".to_owned(),
+                "pairs of sources-disagree not judged: 1".to_owned(),
+            ]
+        );
+        assert!(
+            sources_lines(&[], 0).is_empty(),
+            "a stage that judged every pair has no line"
+        );
+    }
+
+    /// A build report with the given lost pairs and refusals, and nothing else.
+    fn build_report(cut_off: Vec<CutOffPair>, rejected: Vec<Rejected>) -> BuildReport {
+        BuildReport {
+            revision: Revision::new(&"a".repeat(40)).expect("a revision"),
+            run: id("run-0001"),
+            network: None,
+            environment: None,
+            claims: ClaimCounts {
+                observed: 0,
+                corroborated: 0,
+                proposed: 0,
+                stated: 0,
+                inferred: 0,
+                refused: 0,
+            },
+            obligations: ObligationCounts {
+                written: 0,
+                dropped: 0,
+                uncovered: Vec::new(),
+                unchecked: Vec::new(),
+            },
+            checks: CheckCounts {
+                accepted: 0,
+                refused_control: 0,
+                refused_witness: 0,
+                errored: 0,
+                refused_inferred_failing: 0,
+                refused_extra: 0,
+                inexpressible: 0,
+            },
+            search: SearchReport {
+                status: None,
+                formula: String::new(),
+                outcomes: Vec::new(),
+                survivors: Vec::new(),
+                cap: None,
+                object: None,
+            },
+            gaps: Vec::new(),
+            suspected: Vec::new(),
+            sources_cut_off: cut_off,
+            rejected,
+            limits: Vec::new(),
+            held: Vec::new(),
+            sources_disagree_inputs: Vec::new(),
+            model_cost: Cost::from_micro_dollars(0),
+            calls: CallCounts {
+                attempted: 0,
+                billed: 0,
+                failed: 0,
+                replayed: 0,
+            },
+            stopped: None,
+            missing_claims: None,
+            sources_disagree: None,
+            notices: Vec::new(),
+        }
+    }
+
+    /// A pair lost to answers cut off twice, with two files.
+    fn lost_pair() -> CutOffPair {
+        CutOffPair {
+            claims: vec![id("clm-0001"), id("clm-0002")],
+            sources: vec!["docs/spec.md".to_owned(), "README.md".to_owned()],
+        }
+    }
+
+    /// A refusal recorded under `stage`, for a pair of two claims.
+    fn refusal(stage: &str) -> Rejected {
+        Rejected {
+            stage: stage.to_owned(),
+            item: "pair clm-0001 clm-0002".to_owned(),
+            reason: "a passage is not in the file it cites".to_owned(),
+            record: None,
+        }
+    }
+
+    #[test]
+    fn a_build_with_a_pair_cut_off_twice_and_a_pair_refused_twice_counts_two_and_lists_the_one_lost()
+     {
+        let report = build_report(
+            vec![lost_pair()],
+            vec![refusal("sources-disagree"), refusal("claims-stated")],
+        );
+        assert_eq!(
+            build_sources_lines(&report),
+            [
+                "not judged, claims clm-0001 and clm-0002, in docs/spec.md and README.md: the answer reached the output limit".to_owned(),
+                "pairs of sources-disagree not judged: 2".to_owned(),
+            ],
+            "a refusal of another stage is not a pair of Sources Disagree"
+        );
+    }
+
+    #[test]
+    fn a_build_with_only_a_pair_refused_twice_counts_one_and_has_no_pair_line() {
+        let report = build_report(Vec::new(), vec![refusal("sources-disagree")]);
+        assert_eq!(
+            build_sources_lines(&report),
+            ["pairs of sources-disagree not judged: 1".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_build_with_no_pair_not_judged_has_no_line_whatever_else_it_refused() {
+        assert!(build_sources_lines(&build_report(Vec::new(), Vec::new())).is_empty());
+        let other = build_report(Vec::new(), vec![refusal("claims-stated")]);
+        assert!(build_sources_lines(&other).is_empty());
+    }
+
+    #[test]
+    fn a_revise_with_no_lost_pair_has_no_sources_cut_off_key_and_one_with_a_lost_pair_has_one_line_for_it()
+     {
+        let report = stepped_report(false, Cost::from_micro_dollars(0));
+        let (object, _) = revise(&report).expect("the revise object");
+        assert!(
+            object["report"]["new_checks"]
+                .get("sources_cut_off")
+                .is_none()
+        );
+        let mut lost = stepped_report(false, Cost::from_micro_dollars(0));
+        if let Some(checks) = lost.new_checks.as_mut() {
+            checks.sources_cut_off = vec![CutOffPair {
+                claims: vec![id("clm-0001"), id("clm-0002")],
+                sources: vec!["docs/spec.md".to_owned(), "README.md".to_owned()],
+            }];
+            checks.sources_not_judged = 1;
+        }
+        let (object, _) = revise(&lost).expect("the revise object");
+        assert_eq!(
+            object["report"]["new_checks"]["sources_cut_off"][0]["claims"],
+            json!(["clm-0001", "clm-0002"])
+        );
+        let lines = new_checks_lines(&lost);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("not judged, claims"))
+                .count(),
+            1,
+            "{lines:?}"
+        );
+        assert!(lines.contains(&"pairs of sources-disagree not judged: 1".to_owned()));
     }
 
     #[test]

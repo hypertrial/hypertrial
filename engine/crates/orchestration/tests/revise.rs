@@ -3855,6 +3855,14 @@ fn revise_capped(
     )
 }
 
+/// A reply of `sources-disagree` that the model cut off at the output limit.
+fn cut() -> Result<ModelReply, ModelCallError> {
+    Err(ModelCallError::Truncated {
+        call: RecordId::new("call-cut").expect("a call"),
+        charged: Cost::from_micro_dollars(1_000),
+    })
+}
+
 /// The report of a revise that committed, or was made without the step.
 fn committed(revised: Result<Revised, ReviseError>) -> ReviseReport {
     made(revised.expect("the revise"))
@@ -6166,6 +6174,22 @@ fn a_disagreeing_pair_is_suspected_and_not_a_finding() {
             .checks
             .is_empty()
     );
+    // The question is in the engine report the revise returns, in the one the store keeps, and in the one a repeat returns (O107).
+    let engine = EngineReport::from_revise(&report).expect("the engine report");
+    assert_eq!(engine.suspected, report.suspected);
+    let stored: Value =
+        serde_json::from_slice(&stored_report(&ws.store, &report.revision).expect("stored"))
+            .expect("json");
+    assert_eq!(stored["suspected"].as_array().map(Vec::len), Some(1));
+    let runner = Stepping::new(&[], &[]);
+    let Revised::Stored(repeat) =
+        revise_with_checks(&ws, &base_revision, &base, &change, &runner, &models, None)
+            .expect("the repeat")
+    else {
+        panic!("a repeat of a head made with the step is stored");
+    };
+    let repeated: Value = serde_json::from_slice(&repeat.report).expect("json");
+    assert_eq!(repeated["suspected"].as_array().map(Vec::len), Some(1));
 }
 
 /// A reply of `sources-disagree` that finds the pair in agreement, with a passage in each file.
@@ -6717,6 +6741,158 @@ fn two_pairs_bootstrap(ws: &Workspace) -> (Revision, Snapshot) {
     };
     check(&ws.store, &revision, &base, &ports).expect("the two-pair check");
     (revision, base)
+}
+
+/// A pair whose answer is cut off twice is lost, is listed, and is not a malformed stage; the next pair is judged (O106).
+#[test]
+fn a_pair_lost_to_cut_off_answers_is_listed_and_names_no_malformed_stage() {
+    let ws = Workspace::new();
+    let (base_revision, base) = two_pairs_bootstrap(&ws);
+    let change = pair_tree(&ws.scratch("change"), CHANGED_SPEC_LINE, true);
+    let models = FakeModel::new();
+    for _ in 0..2 {
+        models.script("sources-disagree", cut());
+    }
+    models.script(
+        "sources-disagree",
+        model_reply(disagreement(
+            CHANGED_SPEC_LINE,
+            "def test_enqueue_rejects_when_full():",
+        )),
+    );
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[], &[]),
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the step ran");
+    assert_eq!(
+        new_checks.sources_cut_off.len(),
+        1,
+        "{:?}",
+        new_checks.sources_cut_off
+    );
+    assert_eq!(new_checks.sources_judged, 1);
+    assert_eq!(
+        new_checks.sources_not_judged, 1,
+        "a lost pair is not judged"
+    );
+    assert!(
+        new_checks.stopped.is_none(),
+        "one lost pair of two does not stop the step"
+    );
+    assert!(
+        !new_checks
+            .malformed
+            .iter()
+            .any(|stage| stage == "sources-disagree"),
+        "{:?}",
+        new_checks.malformed
+    );
+    assert_eq!(report.suspected.len(), 1);
+    assert_eq!(
+        requests_of(&models, "sources-disagree").len(),
+        3,
+        "the lost pair asked twice, the other once"
+    );
+}
+
+/// Every pair of a stage cut off stops the step at the limit, which for two pairs is two. The last lost pair is lost, not
+/// unfinished (O106).
+#[test]
+fn a_stage_of_two_pairs_both_lost_to_cut_off_answers_stops_the_step_with_none_unfinished() {
+    let ws = Workspace::new();
+    let (base_revision, base) = two_pairs_bootstrap(&ws);
+    let change = pair_tree(&ws.scratch("change"), CHANGED_SPEC_LINE, true);
+    let models = FakeModel::new();
+    for _ in 0..4 {
+        models.script("sources-disagree", cut());
+    }
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[], &[]),
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the step ran");
+    let stopped = new_checks.stopped.as_ref().expect("the step stopped");
+    assert_eq!(stopped.stage, "sources-disagree");
+    assert_eq!(
+        stopped.unfinished, 0,
+        "the last lost pair is lost, not unfinished"
+    );
+    assert_eq!(new_checks.sources_cut_off.len(), 2);
+    assert_eq!(new_checks.sources_judged, 0);
+    assert_eq!(new_checks.sources_not_judged, 2);
+    assert!(report.suspected.is_empty());
+    assert_eq!(requests_of(&models, "sources-disagree").len(), 4);
+}
+
+/// A step that lost a pair is resumed after a crash of the head write: the resume lists the pair again and asks nothing more
+/// (O106).
+#[test]
+fn a_resume_of_a_step_that_lost_a_pair_lists_it_and_asks_nothing_more() {
+    let ws = Workspace::new();
+    let (base_revision, base) = two_pairs_bootstrap(&ws);
+    let change = pair_tree(&ws.scratch("change"), CHANGED_SPEC_LINE, true);
+    let models = FakeModel::new();
+    for _ in 0..2 {
+        models.script("sources-disagree", cut());
+    }
+    models.script(
+        "sources-disagree",
+        model_reply(disagreement(
+            CHANGED_SPEC_LINE,
+            "def test_enqueue_rejects_when_full():",
+        )),
+    );
+    let error = revise_unheaded(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[], &[]),
+        &models,
+        None,
+    )
+    .expect_err("the head write fails");
+    assert!(matches!(error, ReviseError::Store(_)), "got {error}");
+    let paid = models.requests().len();
+    let run = RecordId::new("run-0001").expect("run");
+
+    let resumed = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[], &[]),
+        &models,
+        Some(&run),
+    ));
+
+    assert_eq!(
+        models.requests().len(),
+        paid,
+        "the resume asks nothing more"
+    );
+    let new_checks = resumed.new_checks.as_ref().expect("the step ran");
+    assert_eq!(
+        new_checks.sources_cut_off.len(),
+        1,
+        "{:?}",
+        new_checks.sources_cut_off
+    );
+    assert_eq!(new_checks.sources_judged, 1);
+    assert_eq!(new_checks.sources_not_judged, 1);
+    assert_eq!(resumed.suspected.len(), 1);
+    assert!(ws.store.verify().ok(), "{:?}", ws.store.verify());
 }
 
 /// A refused pair is not judged and the loop goes on; a stop keeps the pairs judged before it and counts the rest.
