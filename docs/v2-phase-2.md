@@ -480,6 +480,24 @@ Not in this round: the harness, the record formats, the first requests of every 
 
 They pass when the defect is reported, no reported claim is untrue for the reason of O108, the harmless change gives no finding, and each run ends with exit 0 and no stop. Neither change touches a document or a test, so no question is asked in them, and a cut-off in a base build may not happen. So O106 and O107 rest on their tests, and so does the first of O108's two rules. A run that stops on its cap is reported, and the cap is not raised.
 
+**Results of the practice runs**, 2026-12-25, with the engine at `84a69b11` (hypertrial/hypertrial#320). No base build was needed: both runs used copies of the stored waiting-queue base that the earlier runs on Terra used.
+
+| | Practice defect | Harmless change |
+| --- | --- | --- |
+| End | exit 0, no stop | exit 0, no stop |
+| Findings | 5, on the same five claims as before the fixes | 0, as before |
+| `step_changed`, unchecked claims, questions, lost pairs | none | none |
+| New checks kept | 20 of 28, as before | 23 of 31, as before |
+| Cost | $0.598585 (before: $0.691247) | $0.606591 (before: $0.692654) |
+| Time | 30 min 32 s | 29 min 0 s |
+
+Together they cost $1.205176 of the $5.00. The runs pass by the conditions above. What they do not show:
+
+- **None of the three fixes came into play.** No answer was cut off, no question arose, and no step broke openly before a claim was tested. The runs show that the merged engine still works from start to end with the model. The fixes rest on their tests, and O108 also on runs of the real engine without a model. In those, a constructor that raises for one capacity gave 7 findings before and one `step_changed` with 7 unchecked claims after.
+- **Two of the five findings are on `dequeue`, which the defect does not change.** The defect makes `enqueue` drop an item in silence, so `dequeue` later returns another item than the check expects. This is the limit of O108 for a set-up step that returns normally and leaves a wrong state. It is not counted as untrue "for the reason of O108", because no step broke openly, but a reader is sent to `dequeue` as well as to `enqueue`.
+- **They say nothing new about detection.** It is the same single practice defect as before. In the engine half above, the engine found one of two defects and gave no finding in any of the three runs on the other. The fixes do not address that.
+- The lower cost is not credited to the fixes: the answers of the model vary from run to run.
+
 **To settle with the owner before any run on set B**, and to freeze then: whether a run with a pair in `sources_cut_off` counts as finished; whether `step_changed` can detect a defect, and that it is a false finding on a healthy change; that `unchecked` counts as neither; how questions count on a healthy change; what the Gaps bar asks, since `revise` cannot meet it; and the price.
 
 ## Phase 2B: slim lifecycle and review page
