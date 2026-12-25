@@ -81,7 +81,7 @@ pub fn recheck(report: &ReviseReport) -> RecheckCount {
 /// claim a seeded defect breaks, so `claims` lists each claim with a finding, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FindingCounts {
-    /// The number of findings of each kind, by its name (`behavior_changed`).
+    /// The number of findings of each kind, by its name (`behavior_changed`, `step_changed`).
     pub by_kind: BTreeMap<&'static str, usize>,
     /// The claim of each finding, in the order the report gives them.
     pub claims: Vec<RecordId>,
@@ -100,10 +100,12 @@ pub fn findings(report: &ReviseReport) -> FindingCounts {
     let mut claims = Vec::new();
     for finding in &report.findings {
         let (kind, claim) = match finding {
-            FindingEntry::BehaviorChanged { claim, .. } => ("behavior_changed", claim),
+            FindingEntry::BehaviorChanged { claim, .. } => ("behavior_changed", Some(claim)),
+            FindingEntry::StepChanged { .. } => ("step_changed", None),
         };
         *by_kind.entry(kind).or_insert(0) += 1;
-        claims.push(claim.clone());
+        // A `step_changed` finding names no claim, so it adds none (O108).
+        claims.extend(claim.cloned());
     }
     FindingCounts { by_kind, claims }
 }
@@ -282,6 +284,7 @@ mod tests {
                         .to_owned(),
                 ],
             }],
+            unchecked: Vec::new(),
             gaps: Vec::new(),
             check_runs: 2,
             check_errors: Vec::new(),
@@ -381,6 +384,50 @@ mod tests {
             ..revise_report()
         });
         assert_eq!(none.total(), 0);
+    }
+
+    #[test]
+    fn a_step_changed_is_counted_under_its_own_name_and_names_no_claim() {
+        let step = FindingEntry::StepChanged {
+            operation: "WaitingQueue.__init__".to_owned(),
+            change: "raised".to_owned(),
+            exception: Some("ValueError".to_owned()),
+            check: id("chk-0002"),
+            steps: Vec::new(),
+            expected: serde_json::json!({}),
+            got: serde_json::json!({}),
+            added_claim: false,
+        };
+        let counts = findings(&ReviseReport {
+            findings: vec![step],
+            ..revise_report()
+        });
+        assert_eq!(counts.total(), 1);
+        assert_eq!(counts.by_kind.get("step_changed"), Some(&1));
+        assert!(counts.claims.is_empty(), "{:?}", counts.claims);
+    }
+
+    #[test]
+    fn a_report_with_no_blocked_check_keeps_its_bytes_and_an_unchecked_entry_is_listed() {
+        let report = revise_report();
+        let value = serde_json::to_value(&report).expect("the report");
+        assert!(value.get("unchecked").is_none(), "{value}");
+        let blocked = ReviseReport {
+            unchecked: vec![crate::revise::UncheckedEntry {
+                claim: id("clm-0002"),
+                sentence: "s".to_owned(),
+                checks: vec![id("chk-0002")],
+                obligations: vec!["o".to_owned()],
+                operation: "WaitingQueue.__init__".to_owned(),
+                change: "raised".to_owned(),
+                exception: Some("ValueError".to_owned()),
+                added_claim: false,
+            }],
+            ..revise_report()
+        };
+        let value = serde_json::to_value(&blocked).expect("the report");
+        assert_eq!(value["unchecked"][0]["change"], "raised");
+        assert_eq!(findings(&blocked).total(), 1);
     }
 
     #[test]

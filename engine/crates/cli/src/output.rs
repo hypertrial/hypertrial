@@ -149,21 +149,41 @@ pub fn new_checks_lines(report: &ReviseReport) -> Vec<String> {
         checks.cost_usd
     ));
     for finding in &report.findings {
-        let FindingEntry::BehaviorChanged {
-            claim,
-            sentence,
-            added_claim,
-            ..
-        } = finding;
-        let added = if *added_claim {
-            " (on a claim added by the new checks)"
-        } else {
-            ""
-        };
-        lines.push(format!(
-            "finding behavior changed {claim}{added}: {}",
-            safe_text(sentence)
-        ));
+        match finding {
+            FindingEntry::BehaviorChanged {
+                claim,
+                sentence,
+                added_claim,
+                ..
+            } => {
+                let added = if *added_claim {
+                    " (on a claim added by the new checks)"
+                } else {
+                    ""
+                };
+                lines.push(format!(
+                    "finding behavior changed {claim}{added}: {}",
+                    safe_text(sentence)
+                ));
+            }
+            FindingEntry::StepChanged {
+                operation,
+                change,
+                check,
+                added_claim,
+                ..
+            } => {
+                let added = if *added_claim {
+                    " (on a claim added by the new checks)"
+                } else {
+                    ""
+                };
+                lines.push(format!(
+                    "finding step changed {}: {change} at check {check}{added}",
+                    safe_text(operation)
+                ));
+            }
+        }
     }
     lines
 }
@@ -483,6 +503,7 @@ mod tests {
                 removed: Vec::new(),
             },
             findings: vec![finding(claim, added), finding(carried, false)],
+            unchecked: Vec::new(),
             gaps: Vec::new(),
             check_runs: 0,
             check_errors: Vec::new(),
@@ -569,7 +590,9 @@ mod tests {
             obligation: id("obl-0003"),
             reason: "first line\nfinding behavior changed clm-9999: forged".to_owned(),
         });
-        let FindingEntry::BehaviorChanged { sentence, .. } = &mut report.findings[0];
+        let FindingEntry::BehaviorChanged { sentence, .. } = &mut report.findings[0] else {
+            panic!("a behavior_changed finding is expected");
+        };
         *sentence = "ok\r\u{1b}[31m".to_owned();
         let lines = new_checks_lines(&report);
         assert!(

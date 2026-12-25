@@ -10,6 +10,7 @@
 
 #![warn(missing_docs)]
 
+mod blocked;
 mod carry;
 mod error;
 mod finding;
@@ -18,6 +19,10 @@ mod search;
 mod status;
 mod succeeds;
 
+pub use blocked::{
+    Blocked, Blocker, CallOutcome, Cause, Change, Expect, Mismatch, Observed, Trail, Unchecked,
+    blocked_findings, blocker, cause_of, change_of, is_blocked,
+};
 pub use carry::{
     Ambiguity, CarryClass, CarryoverReport, CheckRun, CheckVerdict, ClaimCarry, MatchFailure,
     MatchJudgement, MatchOutcome, OrphanReason, ProposedMatch, RevisionFacts, Verdict, carry_over,

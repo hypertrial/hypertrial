@@ -1193,6 +1193,10 @@ impl Ledger for Crashing<'_> {
         self.inner.run_provider(run)
     }
 
+    fn log(&self, digest: &Digest) -> Result<Vec<u8>, StoreError> {
+        Ledger::log(self.inner, digest)
+    }
+
     fn head(&self, revision: &Revision) -> Result<Option<Digest>, StoreError> {
         self.inner.head(revision)
     }
@@ -1817,6 +1821,10 @@ impl IdSource for Unreadable<'_> {
 impl Ledger for Unreadable<'_> {
     fn run_provider(&self, run: &RecordId) -> Result<ModelProvider, StoreError> {
         self.inner.run_provider(run)
+    }
+
+    fn log(&self, digest: &Digest) -> Result<Vec<u8>, StoreError> {
+        Ledger::log(self.inner, digest)
     }
 
     fn head(&self, revision: &Revision) -> Result<Option<Digest>, StoreError> {

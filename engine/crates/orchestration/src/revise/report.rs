@@ -7,6 +7,7 @@ use crate::build::Suspected;
 use crate::report::Environment;
 use hypertrial_contracts::{Cost, Digest, RecordId, RelPath, Revision, Symbol};
 use serde::Serialize;
+use serde_json::Value;
 
 /// The report of one `revise` run.
 ///
@@ -28,6 +29,10 @@ pub struct ReviseReport {
     pub identity: Identity,
     /// The counted findings, from the decision crate.
     pub findings: Vec<FindingEntry>,
+    /// The blocked checks of the claims that pass the gate: a check that broke before the claim's subject had its turn, or
+    /// a step that only had to end did not (O108). Not findings, and left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<UncheckedEntry>,
     /// The gaps in the network's evidence, from the evidence crate. A listing, not a finding.
     pub gaps: Vec<GapEntry>,
     /// How many times the check runner was asked to run a check.
@@ -255,8 +260,8 @@ pub enum OrphanReasonEntry {
     },
 }
 
-/// A counted finding.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+/// A counted finding. Not ordered: a `step_changed` finding holds JSON values, which have no order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FindingEntry {
     /// A claim has checks that passed before and fail now. `decision` raises this for a carried claim and also for an
@@ -276,6 +281,53 @@ pub enum FindingEntry {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         added_claim: bool,
     },
+    /// A break of one step, reported once for each cause (O108): the blocked checks of the claims that pass the gate with
+    /// this cause. The finding names no claim.
+    StepChanged {
+        /// The operation of the first mismatched step, as its cause gives it.
+        operation: String,
+        /// The kind of change: `raised`, `returned`, `other_exception`, `missing`, `reading` or `value`.
+        change: String,
+        /// The exception raised, for `raised` and `other_exception` only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exception: Option<String>,
+        /// The group's check: the one whose first mismatch has the lowest position, then the lowest identifier.
+        check: RecordId,
+        /// The steps of the check's trace as written, up to and including the one that holds the mismatch. A repeat is given
+        /// whole.
+        steps: Vec<Value>,
+        /// The mismatched step's expectation as written, or for `reading` the first mismatched observation as written.
+        expected: Value,
+        /// The outcome of the call as the log gives it, or for `reading` of the first mismatched observation.
+        got: Value,
+        /// Whether every claim of the group was added by step 2 of the new checks (O97). Absent when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        added_claim: bool,
+    },
+}
+
+/// A blocked check of a claim, for one cause (O108). An entry is not a finding: it says that the claim's check could not
+/// test the claim, and the cause is the one of the `step_changed` finding that names it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct UncheckedEntry {
+    /// The claim.
+    pub claim: RecordId,
+    /// The claim's sentence, copied from its record in the base network (O81).
+    pub sentence: String,
+    /// The blocked checks of this cause, sorted.
+    pub checks: Vec<RecordId>,
+    /// For each check in `checks`, in the same order: the sentence of the obligation it stands for, as `FindingEntry` gives.
+    pub obligations: Vec<String>,
+    /// The operation of the cause.
+    pub operation: String,
+    /// The kind of change of the cause.
+    pub change: String,
+    /// The exception of the cause, for `raised` and `other_exception` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exception: Option<String>,
+    /// Whether the claim was added by step 2 of the new checks (O97). Absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub added_claim: bool,
 }
 
 /// One gap in the evidence of the network.

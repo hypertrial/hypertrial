@@ -40,6 +40,7 @@
 //! the head moves leaves the base head in force. [`revise`] refuses to write a head that exists already. [`check`] refuses
 //! a head that a stored network names as its previous.
 
+mod blocked;
 mod checks;
 mod error;
 mod extend;
@@ -55,7 +56,7 @@ pub use ledger::Ledger;
 pub use report::{
     AmbiguityEntry, CheckError, CheckReport, DroppedEntry, FaultEntry, FindingEntry, GapEntry,
     Identity, InexpressibleEntry, KeptEntry, MissingReason, MissingSourceEntry, NewChecksReport,
-    OrphanEntry, OrphanReasonEntry, ReviseReport, SelectedEntry, StoppedEntry,
+    OrphanEntry, OrphanReasonEntry, ReviseReport, SelectedEntry, StoppedEntry, UncheckedEntry,
 };
 
 use crate::build::inventory::Inventory as BuildInventory;
@@ -69,8 +70,9 @@ use hypertrial_contracts::{
     Revision, Symbol,
 };
 use hypertrial_decision::{
-    Ambiguity, CarryClass, Corroboration, Finding, OrphanReason, RevisionFacts, carry_findings,
-    carry_over, check_succeeds, corroborate_all, corroborate_built, succeeds_edges,
+    Ambiguity, CarryClass, Corroboration, Finding, OrphanReason, RevisionFacts, Unchecked,
+    blocked_findings, carry_over, check_succeeds, corroborate_all, corroborate_built,
+    succeeds_edges,
 };
 use hypertrial_evidence::{Gap, SymbolChanges, evidence};
 use hypertrial_repository::{
@@ -287,6 +289,7 @@ pub fn revise(
                 removed: Vec::new(),
             },
             findings: Vec::new(),
+            unchecked: Vec::new(),
             gaps,
             check_runs: 0,
             check_errors: Vec::new(),
@@ -399,6 +402,8 @@ pub fn revise(
             symbol_changes: &symbol_changes,
             index: &index,
             inventory: &inventory,
+            base_index: &base_index,
+            ledger,
         };
         let per_run: Vec<Record> = stored
             .records()
@@ -429,6 +434,7 @@ pub fn revise(
                 removed: assembled.removed,
             },
             findings: assembled.findings,
+            unchecked: assembled.unchecked,
             gaps: assembled.gaps,
             check_runs: 0,
             check_errors: Vec::new(),
@@ -618,6 +624,8 @@ pub fn revise(
         symbol_changes: &symbol_changes,
         index: &index,
         inventory: &inventory,
+        base_index: &base_index,
+        ledger,
     };
     let assembled = assemble(
         &change_view,
@@ -686,6 +694,7 @@ pub fn revise(
                     removed: assembled.removed,
                 },
                 findings: assembled.findings,
+                unchecked: assembled.unchecked,
                 gaps: assembled.gaps,
                 check_runs: round.check_runs + extension.check_runs,
                 check_errors: round.errors,
@@ -817,6 +826,10 @@ struct Transition<'a> {
     index: &'a SymbolIndex,
     /// The inventory of the new snapshot.
     inventory: &'a BTreeSet<Symbol>,
+    /// The symbol index of the base snapshot, which the blocked checks resolve their operations in (O108).
+    base_index: &'a SymbolIndex,
+    /// The ledger, which holds the logs of the checks (O108).
+    ledger: &'a dyn Ledger,
 }
 
 /// The result of one judgement at the new revision.
@@ -835,6 +848,8 @@ struct Assembled {
     downgraded: Vec<RecordId>,
     /// The gaps of the new network's evidence.
     gaps: Vec<GapEntry>,
+    /// The blocked checks of the claims that pass the gate, by claim, then cause (O108).
+    unchecked: Vec<UncheckedEntry>,
 }
 
 /// Judges the change: carries the claims of the base network over, builds the `succeeds` edges, and applies decision's
@@ -893,17 +908,23 @@ fn assemble(
         change.index,
     )?;
 
-    let mut findings = findings_of(
-        carry_findings(change.base_network, &carry)?,
+    let base_runs = runs_of(&base_records);
+    let readings = blocked::read(
+        change.ledger,
         change.base_network,
+        change.base_index,
+        &carry,
+        &base_runs,
+        facts.runs(),
+    );
+    let outcome = blocked_findings(change.base_network, &carry, &readings.trails)?;
+    let findings = findings_of(
+        outcome.findings,
+        change.base_network,
+        &readings.shown,
+        base_claims,
     )?;
-    // A claim the step added is not in the base's identity, and its findings are marked (O97).
-    for finding in &mut findings {
-        let FindingEntry::BehaviorChanged {
-            claim, added_claim, ..
-        } = finding;
-        *added_claim = !base_claims.contains(&*claim);
-    }
+    let unchecked = unchecked_of(outcome.unchecked, change.base_network, base_claims)?;
     let mut orphans = Vec::new();
     let mut removed = Vec::new();
     for claim in carry.claims() {
@@ -941,14 +962,17 @@ fn assemble(
         removed,
         downgraded: applied.lapsed,
         gaps,
+        unchecked,
     })
 }
 
-/// The counted findings of `carry`, each with the sentence of its claim and, for each changed check, the sentence of the
-/// obligation that check stands for (O81). Decision names that obligation (O89); this only copies sentences, from the
-/// records of the base network, `base`, which are never re-rendered. A finding raised for an orphan names a base claim, so
-/// the base network covers both kinds of finding.
-fn findings_of(findings: Vec<Finding>, base: &Network) -> Result<Vec<FindingEntry>, ReviseError> {
+/// The sentences of the claims and the obligations of `base`, by identifier. `findings_of` and `unchecked_of` copy from them.
+fn sentences_of(
+    base: &Network,
+) -> (
+    BTreeMap<&RecordId, &Claim>,
+    BTreeMap<&RecordId, &Obligation>,
+) {
     let mut claims: BTreeMap<&RecordId, &Claim> = BTreeMap::new();
     let mut obligations: BTreeMap<&RecordId, &Obligation> = BTreeMap::new();
     for record in base.records() {
@@ -962,6 +986,36 @@ fn findings_of(findings: Vec<Finding>, base: &Network) -> Result<Vec<FindingEntr
             _ => {}
         }
     }
+    (claims, obligations)
+}
+
+/// The sentence of the obligation that `changed` stands for, for `claim`, read in `obligations` (O81).
+fn obligation_sentence(
+    obligations: &BTreeMap<&RecordId, &Obligation>,
+    claim: &RecordId,
+    changed: &hypertrial_decision::ChangedCheck,
+) -> Result<String, ReviseError> {
+    let obligation = obligations.get(&changed.obligation).ok_or_else(|| {
+        ReviseError::Internal(format!(
+            "the obligation {} of a changed check of {claim} is not in the network",
+            changed.obligation
+        ))
+    })?;
+    Ok(obligation.sentence().as_str().to_owned())
+}
+
+/// The counted findings of `carry`, each with the sentence of its claim and, for each changed check, the sentence of the
+/// obligation that check stands for (O81). Decision names that obligation (O89); this only copies sentences, from the
+/// records of the base network, `base`, which are never re-rendered. A finding raised for an orphan names a base claim, so
+/// the base network covers both kinds of finding. A `step_changed` finding takes what its check's logs show (O108). A claim
+/// the step added is not in `base_claims`, and its findings are marked (O97).
+fn findings_of(
+    findings: Vec<Finding>,
+    base: &Network,
+    shown: &BTreeMap<RecordId, blocked::Shown>,
+    base_claims: &BTreeSet<RecordId>,
+) -> Result<Vec<FindingEntry>, ReviseError> {
+    let (claims, obligations) = sentences_of(base);
     findings
         .into_iter()
         .map(|finding| match finding {
@@ -974,26 +1028,83 @@ fn findings_of(findings: Vec<Finding>, base: &Network) -> Result<Vec<FindingEntr
                 let mut check_ids = Vec::with_capacity(checks.len());
                 let mut obligation_sentences = Vec::with_capacity(checks.len());
                 for changed in &checks {
-                    let obligation = obligations.get(&changed.obligation).ok_or_else(|| {
-                        ReviseError::Internal(format!(
-                            "the obligation {} of a changed check of {claim} is not in the network",
-                            changed.obligation
-                        ))
-                    })?;
+                    obligation_sentences.push(obligation_sentence(&obligations, &claim, changed)?);
                     check_ids.push(changed.check.clone());
-                    obligation_sentences.push(obligation.sentence().as_str().to_owned());
                 }
                 Ok(FindingEntry::BehaviorChanged {
+                    added_claim: !base_claims.contains(&claim),
                     claim: claim.clone(),
                     sentence: record.sentence().as_str().to_owned(),
                     checks: check_ids,
                     obligations: obligation_sentences,
-                    added_claim: false,
+                })
+            }
+            Finding::StepChanged {
+                cause,
+                check,
+                claims: members,
+            } => {
+                let shown = shown.get(&check).ok_or_else(|| {
+                    ReviseError::Internal(format!(
+                        "the check {check} of a step_changed finding has no logs read"
+                    ))
+                })?;
+                Ok(FindingEntry::StepChanged {
+                    operation: cause.operation,
+                    change: cause.change.name().to_owned(),
+                    exception: cause.exception,
+                    check,
+                    steps: shown.steps.clone(),
+                    expected: shown.expected.clone(),
+                    got: shown.got.clone(),
+                    added_claim: !members.is_empty()
+                        && members.iter().all(|claim| !base_claims.contains(claim)),
                 })
             }
             _ => Err(ReviseError::Internal(
                 "a finding kind this loop does not know".to_owned(),
             )),
+        })
+        .collect()
+}
+
+/// The blocked checks of the claims that pass the gate, each with its claim's sentence and the obligations of its checks, as
+/// `findings_of` copies them (O108). An entry is not a finding.
+fn unchecked_of(
+    unchecked: Vec<Unchecked>,
+    base: &Network,
+    base_claims: &BTreeSet<RecordId>,
+) -> Result<Vec<UncheckedEntry>, ReviseError> {
+    let (claims, obligations) = sentences_of(base);
+    unchecked
+        .into_iter()
+        .map(|entry| {
+            let record = claims.get(&entry.claim).ok_or_else(|| {
+                ReviseError::Internal(format!(
+                    "the claim {} of an unchecked check is not in the network",
+                    entry.claim
+                ))
+            })?;
+            let mut check_ids = Vec::with_capacity(entry.checks.len());
+            let mut obligation_sentences = Vec::with_capacity(entry.checks.len());
+            for changed in &entry.checks {
+                obligation_sentences.push(obligation_sentence(
+                    &obligations,
+                    &entry.claim,
+                    changed,
+                )?);
+                check_ids.push(changed.check.clone());
+            }
+            Ok(UncheckedEntry {
+                added_claim: !base_claims.contains(&entry.claim),
+                claim: entry.claim.clone(),
+                sentence: record.sentence().as_str().to_owned(),
+                checks: check_ids,
+                obligations: obligation_sentences,
+                operation: entry.cause.operation.clone(),
+                change: entry.cause.change.name().to_owned(),
+                exception: entry.cause.exception.clone(),
+            })
         })
         .collect()
 }
@@ -1501,7 +1612,13 @@ mod tests {
             claim: id("clm-a"),
             checks: vec![changed("chk-c", "obl-0002"), changed("chk-e", "obl-0003")],
         };
-        let findings = findings_of(vec![finding], &two_claims()).expect("findings");
+        let findings = findings_of(
+            vec![finding],
+            &two_claims(),
+            &BTreeMap::new(),
+            &BTreeSet::from([id("clm-a")]),
+        )
+        .expect("findings");
         assert_eq!(
             findings,
             vec![FindingEntry::BehaviorChanged {
@@ -1521,7 +1638,95 @@ mod tests {
             claim: id("clm-a"),
             checks: vec![changed("chk-c", "obl-9999")],
         };
-        let error = findings_of(vec![finding], &two_claims()).expect_err("no such obligation");
+        let error = findings_of(
+            vec![finding],
+            &two_claims(),
+            &BTreeMap::new(),
+            &BTreeSet::from([id("clm-a")]),
+        )
+        .expect_err("no such obligation");
         assert!(matches!(error, ReviseError::Internal(_)), "{error:?}");
+    }
+
+    #[test]
+    fn a_step_changed_names_no_claim_and_is_added_only_when_every_claim_of_its_group_is_added() {
+        let group = |members: Vec<&str>| Finding::StepChanged {
+            cause: hypertrial_decision::Cause {
+                operation: "WaitingQueue.__init__".to_owned(),
+                change: hypertrial_decision::Change::Raised,
+                exception: Some("ValueError".to_owned()),
+            },
+            check: id("chk-c"),
+            claims: members.into_iter().map(id).collect(),
+        };
+        let shown = BTreeMap::from([(
+            id("chk-c"),
+            blocked::Shown {
+                steps: vec![serde_json::json!({"call": "one"})],
+                expected: serde_json::json!({"returns": null}),
+                got: serde_json::json!({"status": "raised"}),
+            },
+        )]);
+        let base_claims = BTreeSet::from([id("clm-a")]);
+        let findings = findings_of(
+            vec![group(vec!["clm-a", "clm-b"]), group(vec!["clm-b"])],
+            &two_claims(),
+            &shown,
+            &base_claims,
+        )
+        .expect("findings");
+        assert_eq!(
+            findings,
+            vec![
+                FindingEntry::StepChanged {
+                    operation: "WaitingQueue.__init__".to_owned(),
+                    change: "raised".to_owned(),
+                    exception: Some("ValueError".to_owned()),
+                    check: id("chk-c"),
+                    steps: vec![serde_json::json!({"call": "one"})],
+                    expected: serde_json::json!({"returns": null}),
+                    got: serde_json::json!({"status": "raised"}),
+                    added_claim: false,
+                },
+                FindingEntry::StepChanged {
+                    operation: "WaitingQueue.__init__".to_owned(),
+                    change: "raised".to_owned(),
+                    exception: Some("ValueError".to_owned()),
+                    check: id("chk-c"),
+                    steps: vec![serde_json::json!({"call": "one"})],
+                    expected: serde_json::json!({"returns": null}),
+                    got: serde_json::json!({"status": "raised"}),
+                    added_claim: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unchecked_entry_copies_its_claim_and_obligation_sentences_and_names_its_cause() {
+        let entry = hypertrial_decision::Unchecked {
+            claim: id("clm-a"),
+            checks: vec![changed("chk-c", "obl-0002")],
+            cause: hypertrial_decision::Cause {
+                operation: "WaitingQueue.dequeue".to_owned(),
+                change: hypertrial_decision::Change::Value,
+                exception: None,
+            },
+        };
+        let unchecked = unchecked_of(vec![entry], &two_claims(), &BTreeSet::from([id("clm-a")]))
+            .expect("entries");
+        assert_eq!(
+            unchecked,
+            vec![UncheckedEntry {
+                claim: id("clm-a"),
+                sentence: CLAIM_A.to_owned(),
+                checks: vec![id("chk-c")],
+                obligations: vec![OBLIGATION_2.to_owned()],
+                operation: "WaitingQueue.dequeue".to_owned(),
+                change: "value".to_owned(),
+                exception: None,
+                added_claim: false,
+            }]
+        );
     }
 }
