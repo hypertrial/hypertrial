@@ -455,6 +455,33 @@ One of the engine's three detecting runs is an errored run. If that errored run 
 
 **What the fix round has to answer**, before any engine run on set B: a cut-off answer in the last stage loses a scored run, one break is reported as many, and a `revise` report loses its questions. The first happened in 7 of the 12 runs. The second puts mostly untrue findings before the person who reads the report. The plan and its price go to the owner, who also decides whether set A still counts after the change of the marking rule.
 
+### The fix round: three faults of the engine
+
+Decided 2026-12-25. The owner was asked "Build the three fixes and test them on practice code, for at most $5 of OpenAI credit?" and answered "Yes, build them". This approves the build and the practice runs, and nothing on a sealed case. Set B stays closed.
+
+| Fault seen in the results above | Decision in [`v2-orchestration.md`](v2-orchestration.md) |
+| --- | --- |
+| A cut-off answer in the last stage lost a scored run (7 of 12) | O106 |
+| A `revise` report lost its questions | O107 |
+| One break was reported as many untrue claims (37 of 50 findings) | O108 |
+
+Not in this round: the harness, the record formats, the first requests of every stage, and the output limit. Bases built before stay usable.
+
+**Checks before the pull request is accepted.** The tests named in the three decisions; `make check`; and O108's rule run over the stored practice runs, with no model call: for the practice defect, no finding is lost, and for the harmless change nothing new is reported.
+
+**Practice runs**, on `gpt-6.1-terra` at effort `xhigh`, after the merge. They use only the practice changes on waiting-queue that the engine was measured on before.
+
+| Run | Cap |
+| --- | --- |
+| A base build, only if no stored one can be used | $2.00 |
+| `revise` on the practice defect | $1.50 |
+| `revise` on the harmless change | $1.50 |
+| All, at most | $5.00 |
+
+They pass when the defect is reported, no reported claim is untrue for the reason of O108, the harmless change gives no finding, any question reaches the report, and each run ends with exit 0 and no stop. A cut-off may not happen in them, so O106 rests on its tests. A run that stops on its cap is reported, and the cap is not raised.
+
+**To settle with the owner before any run on set B**, and to freeze then: whether a run with a pair in `sources_cut_off` counts as finished; whether `step_changed` can detect a defect, and that it is a false finding on a healthy change; that `unchecked` counts as neither; how questions count on a healthy change; what the Gaps bar asks, since `revise` cannot meet it; and the price.
+
 ## Phase 2B: slim lifecycle and review page
 
 ### Scope
