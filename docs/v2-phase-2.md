@@ -762,7 +762,7 @@ What limits it:
 - *Files* (SHA-256): `paid/paid.json` `60f71d623cb6464f6fb7ffade10c4af348148a77e5b393f4532cd9b8c243cd45`, `paid/result.json` `9c701773132b84e7d94626521204e344f2cf8ec2dca115cfd3284742393fc183`, `paid.log` `344ba28f070f929690241de1818b4c70df7f7a3cef5b531b52301c189edf2266`, the store `paid/state` `0fe373e9aa4e610b8228355f8e8efbce03ad8dc70a44fe7c3553fdacbbafb824` (as `free.py` counts it), the reviewed commit `85cea6f91288533ae583b69814986456d9eb6a30`, `paid.sh` `1ba3ea101eb587130fb4a509112bd8b5286847388366ca8fb3e8fdba083e7598`, `ten.sh` `3eb47fd8ac1169c4003b1a830402a074d6cbf42fd4b63ef05c964ed498ccc329`; for part 1, `kept23/ten.json` `a295683c0af92bddfc309f6157b88ee912dbaea94c7ed538764f5ee05cad9b11`.
 - *Spend so far:* $21.361133 of OpenAI credit and $18.157914 of Claude API credit in Phase 2A, $39.519047 together.
 
-The owner stopped the work here on 2026-12-26, to move it to another tool. Nothing on this branch after `c574b4e9` has had its independent review as a document yet.
+The owner stopped the work here on 2026-12-26, to move it to another tool. The text written after `c574b4e9` was reviewed once, together with the handoff.
 
 *What a pass would mean:* that checks kept from the review of a harmless change can catch later defects in the same code. It would be practice evidence only, on one small package and on defects we already know. The plain read found all 8 of them for about $0.06 a change, so a pass would give the engine a place beside the read, not instead of it.
 

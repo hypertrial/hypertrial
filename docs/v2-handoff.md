@@ -2,7 +2,7 @@
 
 Refreshed on 2026-12-26, when the owner stopped the work at a checkpoint to move it to Codex. Earlier versions are in git history. This is a snapshot. When it disagrees with the code or with a later document, they are right.
 
-Read first, in this order: [`AGENTS.md`](../AGENTS.md), [`PROJECT_AGENT.md`](../PROJECT_AGENT.md), this file, then in [the Phase 2 brief](v2-phase-2.md) the part from "The harder practice test" to "Set B replaces set A for the next gate". For how it was measured: [the evidence](v2-phase-2-evidence.md). For the whole: [the plan](v2-plan.md) and [the orchestration design](v2-orchestration.md) with its Open decisions table. The private hand-over, with file locations and digests, is outside the repository; the owner has it.
+Read first, in this order: [`AGENTS.md`](../AGENTS.md), [`PROJECT_AGENT.md`](../PROJECT_AGENT.md), this file, then in [the Phase 2 brief](v2-phase-2.md) the part from "The harder practice test" to "Set B replaces set A for the next gate". For how it was measured: [the evidence](v2-phase-2-evidence.md). For the whole: [the plan](v2-plan.md) and [the orchestration design](v2-orchestration.md) with its Open decisions table. The private hand-over is outside the repository; the owner has it. It holds the file locations, the digests and the list of closed files. Read it before you open anything outside this repository.
 
 ## Where things stand
 
@@ -14,16 +14,17 @@ Read first, in this order: [`AGENTS.md`](../AGENTS.md), [`PROJECT_AGENT.md`](../
 
 ## Next step
 
-1. Read point 2 of "one last small test of kept checks" in the brief. Its rules were fixed before the paid review and are not changed now.
-2. The paid review ended as that rule requires. Make the ten free runs with `ten.sh`, one at a time (about an hour, no model, $0), then the marking. Neither has started.
-3. Before the marking, the owner decides who marks. So far Claude agents marked the work of an OpenAI model. If OpenAI's agents mark it, record that change first.
-4. Bring the owner the result and one recommendation. If the test is not passed, the recommendation is to stop building the engine and keep the plain read. A pass would only give kept checks a place beside the read.
+1. First the read-only start check of the private hand-over. Then wait until the owner says that Codex takes over. Until then: no `ten.sh`, no use of the VM, no writing.
+2. The owner decides who marks, before the ten runs, so that the choice cannot follow the findings. So far Claude agents marked the work of an OpenAI model. If OpenAI's agents mark it, record that change first.
+3. Read point 2 of "one last small test of kept checks" in the brief. Its rules were fixed before the paid review and are not changed now.
+4. The paid review ended as that rule requires. Make the ten free runs with `ten.sh`, one at a time (about an hour, no model, $0), then the marking. Neither has started.
+5. Bring the owner the result and one recommendation. If the test is not passed, the recommendation is to stop building the engine and keep the plain read. A pass would only give kept checks a place beside the read.
 
 Not decided by anyone yet: whether the engine work stops, and whether set B is ever run.
 
 ## Rules that are easy to get wrong
 
-[The plan](v2-plan.md) holds the full rules on merging, spend and what waits for the owner. One changed on 2026-12-22: accepted pull requests in `hypertrial-targets-eval` no longer wait for the owner.
+[The plan](v2-plan.md) holds the full rules on merging, spend and what waits for the owner. **Two of them do not hold for Codex until the owner says so:** that spend within an approved phase limit needs no further approval, and that the orchestrating agent merges accepted pull requests itself. So: no paid call without a new yes, even though the $60 of Phase 2A is not used up, and no merge.
 
 - **What Codex may do is for the owner to confirm:** merging reviewed work, any paid call, and opening any sealed file. What an agent opens is sent to its provider. The owner allowed files of waiting-queue and ledger to be sent to OpenAI. That was not asked for set B.
 - **Checks by risk.** Documents and practice results get one independent review and one round of fixes. Engine code, sealed cases, spending and gate results get a full review and a separate verification.
@@ -51,7 +52,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 - The hosted check does not run `cargo`. The verifier's recorded run on the exact commit is the gate, and its result goes on the pull request.
 - The hosted check runs `git diff --check` and compiles every tracked `*.py` outside `duke`. A fixture that is deliberately invalid Python must not end in `.py`.
 - The adapters' host tests run `harness.py` with the `python3` on `PATH`. They fail when it is missing, and failed in the first session when it was the system Python 3.9.
-- Tests marked `#[ignore]` in `runner` and `adapters` need the runner VM. Those in `repository` need `HYPERTRIAL_WAITING_QUEUE`.
+- Tests marked `#[ignore]` in `runner` and `adapters` need the runner VM. Those in `repository` need `HYPERTRIAL_WAITING_QUEUE`. Never run `model/tests/live_probe.rs`: it reads a credential and spends real money.
 
 ## Running the evaluator
 
@@ -59,7 +60,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 - A build that is killed, for example by closing the laptop, writes no base record. `--engine-resume` then refuses it, and `--engine-discard` is the only route. A build that stops by itself can be resumed.
 - Live runs need the laptop open. The rerun took about 2 hours 15 minutes from its restart, one run at a time.
 - `htev eval run` exits 0 when a run is recorded as an error. Read the run's status, not the exit code.
-- `revise` runs no search. With a model it judges Sources Disagree only as part of its step for new checks; without a model it does not.
+- `revise` runs no search. With a model it judges Sources Disagree only as part of its step for new checks, and only when a document or a test changed. Without a model it does not.
 
 ## Not checked
 
