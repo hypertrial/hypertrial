@@ -630,6 +630,25 @@ Limits:
 - *What follows.* This sets no bar of the gate, and the owner decides. If the reads find 4 or 5, the engine has shown no gain in finding defects over a plain read, and set B is put to the owner again with that said. If they find 3 or fewer, that speaks for set B.
 - *Limits known beforehand.* It is not like for like: the engine had one run for each defect and the reads have three. For a view closer to the engine's one run, the number of single reads that detect is given too, of 15. There is no healthy change among the five, so nothing is learned about false findings on healthy code. The orchestrator knows the five defects and the engine's results on them, and marks nothing.
 
+**Result of the reads of the five practice defects**, 2026-12-26. **The plain reads find 5 of 5; the engine found 4 of 5.** So by the rule set beforehand, the engine has shown no gain in finding defects over a plain read by the same model, and set B goes back to the owner with that said.
+
+| | One-shot Terra | Engine on Terra (above) |
+| --- | --- | --- |
+| Runs for each defect | 3 | 1 |
+| Defects found, of 5 | 5 | 4, or 5 with `step_changed` |
+| Single runs that detect | 15 of 15 | 4 of 5 |
+| Untrue claims or findings | 0 in 15 reports | 11 of 25 findings |
+| Cost of one run, on average | $0.0187 | $0.5958 |
+| Cost in all | $0.279902 of the $2.00 | $2.979077 |
+
+What limits it:
+
+- **These defects are easy.** By their writer's account, the project's own tests catch four of the five (all but defect 5). The tests were in the text that Terra got, and both markers' notes say that reports name failing tests. A test on which every read detects cannot show how much better one method is than another. It does show that the engine did not do better here.
+- It is not like for like: three reads against one run, and an engine finding is marked by its own rule. The small code of one class fits in one request. There is no healthy change among the five, so nothing is learned about false findings on healthy code.
+- The engine does things that a read does not: it runs a check on both versions for each finding and keeps the checks for later. This test measures none of that.
+
+**Next decision, the owner's:** whether set B is worth its price for the engine as it is. How the reads were made and marked, with the digests, is in [`v2-phase-2-evidence.md`](v2-phase-2-evidence.md#reads-of-the-five-practice-defects).
+
 **Set B replaces set A for the next gate** (owner's decision, 2026-12-25, given while the five runs above were going and before any of their findings was marked). The marking rule changed after set A's results were in. Set A's results stay on record. No engine run on set B is made before the owner has seen its plan and price and said yes to them.
 
 **To settle with the owner before any run on set B**, and to freeze then: whether a run with a pair in `sources_cut_off` counts as finished; whether `step_changed` can detect a defect, and that it is a false finding on a healthy change; that `unchecked` counts as neither; how questions count on a healthy change; what the Gaps bar asks, since `revise` cannot meet it; and the price.
