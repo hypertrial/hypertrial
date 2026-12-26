@@ -649,6 +649,67 @@ What limits it:
 
 **Next decision, the owner's:** whether set B is worth its price for the engine as it is. How the reads were made and marked, with the digests, is in [`v2-phase-2-evidence.md`](v2-phase-2-evidence.md#reads-of-the-five-practice-defects).
 
+**The harder practice test**, planned 2026-12-26, before any of its changes was finished. The owner approved it that day for at most $5.00 of OpenAI credit ("Yes, harder test"); set B waits and stays unopened. The question: does the engine find defects that a plain read by the same model misses? The five defects above could not answer it, because the reads found them all.
+
+- *The changes.* 12 changes to the practice code at `246b8b2f`, each in `queue.py` alone: 8 defects and 4 harmless ones.
+  - *A defect* breaks something that the README, a docstring or a decision record promises. All of the project's own tests pass, in three runs of the full suite. Its shortest sequence has 4 to 20 calls, where making the queue is the first call and the call that shows the defect is the last. It needs only plain values (numbers, texts, `None`, lists and the like). No two defects break in the same way for the same reason.
+  - *A harmless change* has the same size range and style. It passes the same tests, and a comparison with the original over all short sequences and many long random ones shows no difference.
+  - *Who.* One agent writes them. Its brief gives it the practice code and these requirements, says that the defects must be hard for a careful reviewer to notice, and names neither the engine nor any result. The app may show it this repository's instructions, commit titles and memory index, which its brief tells it not to use. Another agent checks every point in the VM, and reads each change for words that give its kind away. A change that fails goes back to the writer, and what replaces it is checked in full. The set of 8 and 4 is then frozen with its digests, before the first read. The writer, the checker, the operator and the judges know which changes are defects. The orchestrator does not look before the reads are marked.
+- *Part 1, the reads.* Three for each change, 36 in all, for at most $2.00 (raised to $2.75, see below), with the program, prompt and model (`xhigh`) of the 15 reads above. Each read has a limit of $0.51. One read runs first, alone, and the rest start only when a check has found the changed code in what it sent. Up to three run side by side, and fewer when the limits of three no longer fit in what is left. Each round takes every change once. No read is repeated.
+  - *Changed on 2026-12-26, after 26 reads.* The series stopped by itself after both full rounds and 2 reads of the third, with $1.491428 spent, because no further limit of $0.51 fitted. The reads cost $0.057 on average, three times those of the five defects. The owner was asked before anyone had read or marked a report, and raised the limit of the reads to $2.75 ("Yes, raise it"). The $5.00 for the whole test stays. Only the 10 reads never made are made, in the order planned.
+- *Marking the reads.* By the rule of the 15 reads above, and the total without flagged reports decides. A defect is **found** when at least 2 of its 3 reads detect it, and **missed** otherwise. A read that ended without a review does not detect, and the result says how many there were. If any read was never made, or if reads without a review decide that a defect is missed, the test stops there and the owner is asked. On a harmless change, a report that presents a break is a false alarm. These are published and decide nothing. Two agents mark, each alone, and a third settles what they differ on. Where they differ on whether a report detects the defect, the third also settles that report's flag and its number of untrue claims, even if both wrote the same there, because both hang on the first answer. The flag and the number cannot change the total that decides, which leaves flagged reports out. The flag can change the total that counts flagged reports too, which is given beside it and decides nothing. None of them has worked on the engine. The marks are frozen before the engine starts.
+- *Part 2, the engine.* One `revise` run on each missed defect, and on no other change, with the engine at `84a69b11`, `gpt-6.1-terra` at `xhigh`, and the image and stored base of the five runs above. That base was paid for earlier, and none is built here. The order is that of the digests of the changed `queue.py`. A run may spend at most $1.50, or what is left of the $5.00 if that is less. No run starts with less than $1.00 left, because the five runs cost up to $0.67 and a run that is cut short tells little. No run is repeated.
+- *Marking the engine.* By the rule of the five practice defects: at least one finding that is true, describes what the defect changed and presents it as a break. The total without `step_changed` decides, and the total with it stands beside. A run that stops early finds what its report shows, and one that sent something but left no report finds nothing. Both count as runs. If a run sends nothing, it is no run, and the series ends there. Two agents mark, as above.
+- *What follows.*
+  - **The reads miss 0 or 1 of the 8:** the engine is not developed further as a finder of defects, and the orchestrator brings the owner a plan for what else it can do, such as proving findings and keeping checks. A run on a single missed defect is made and published, and does not change this.
+  - **They miss 2 or more, and the engine finds at least half of those it ran on:** set B goes back to the owner.
+  - **They miss 2 or more, and the engine finds fewer than half:** the same as when they miss 0 or 1.
+  - If the money ran out or the series ended before every missed defect had a run, and those without one could change the outcome, the owner is told so and decides.
+- *Limits known beforehand.* The code is one small class, which suits a read. Larger code may give another answer, but a stored base for ledger alone would cost more than this whole test. Part 2 favours the engine: it is measured only where the reads failed, and what it would miss among the others stays unknown. Its false findings on the harmless changes are not measured either. It has one run for each defect and the reads have three. A defect that 1 of 3 reads detected counts as missed.
+
+**Result of the harder practice test**, 2026-12-26. **The plain reads find 8 of 8, in all 24 single reads. They miss nothing, so by the rule above the engine did not run and is not developed further as a finder of defects.** In the test before this one the engine found 4 of 5 where the reads found 5. This one says nothing about how the engine would have done. It says that the reads left it nothing to find.
+
+| | One-shot Terra |
+| --- | --- |
+| Defects found, of 8 (at least 2 of 3 reads) | 8 |
+| Single reads that detect | 24 of 24 |
+| Untrue claims in the 24 reports on defects | 0 |
+| Reads of the 4 changes meant to be harmless that present a break | 12 of 12 |
+| Cost of one read, on average | $0.0581 |
+| Cost in all | $2.092722 of the $2.75 |
+
+The project's own tests pass on all eight defects. Each takes 5 to 13 calls to show. The totals with and without flagged reports are the same.
+
+What limits it:
+
+- **The 12 reads that call a harmless change a break are not a rate of false alarms.** These four changes were not as harmless as the rule asked:
+  - Change 11 breaks something in ordinary use: a deep copy of an empty queue has length 2 and refuses items. Both judges ran it.
+  - Change 5 makes a single growing `enqueue` take linear time, though the average stays constant. One judge calls that a break of the promised constant time, the other only notes that the reports claim it.
+  - Changes 2 and 6 gave no difference in the second judge's random runs of ordinary calls, and the first judge notes none. They, and change 5, do go wrong when a call is interrupted midway, or in change 2 when a finalizer calls the queue. The first judge ran such cases for all three.
+  - The writer and the checker had missed the faults of 5 and 11.
+- All 12 changes depart from decision 0001, which describes how items are stored and how the capacity is checked: 11 store the items in another way, and change 9 replaces the check. The reads got that decision, the README and the tests, as in the 15 reads above. So a report can truly say of any of the 12 that a document is no longer followed.
+- What the 12 reads do show: a plain read raised an alarm on every change it got here. Whether a change is sound cannot be told from the fact that a read complains, only from what it says.
+- **A pattern in the set.** All 8 defects have a private helper method and only 1 of the 4 harmless changes has one. The checker refused the set for this at first (see the evidence). A read that sees a helper method may look harder at that code and so find more of the defects, and this set cannot rule that out. A helper method alone does not make a read count: the read must name the wrong behaviour and how to reach it.
+- The code is one small class that fits in one request. Nothing is learned about larger code.
+- All 12 changes are plain rewrites of that class, so a reader has reason to look hard at each. A small defect inside a large ordinary change may be harder to see.
+
+**Plan for the engine, put to the owner.** Two other uses were named beforehand:
+
+- *Proving findings.* The engine would run a check for each thing a read claims. There is little to gain on this evidence: the reads made no untrue claim about the 13 practice defects of both tests. It might help to tell a break that a caller sees from a document that no longer matches. Testing that needs paid calls.
+- *Keeping checks.* Checks that an earlier review stored run on every later change, with no model and at no cost. This can be tested now, for $0. The sign so far is weak: on the five easier defects, the base's own stored checks showed 1 of 5 by the rule, and 2 of 5 if `step_changed` counts.
+
+**Recommended: one free test of the kept checks, and no other engine work until it is in.** It may well fail, but it costs no money and settles the last use that can be tested for free.
+
+- *The runs.* `revise` without a model, with the engine at `84a69b11`, on the 8 defects and on changes 2 and 6. Each runs twice: with the 40 checks of the stored base, and with those plus the 23 that the practice run on the harmless change 3 kept on 2026-12-25 (`fix-3`). That is 20 runs of about 3.5 minutes in the VM.
+- *A defect is shown* when at least one finding is true, describes what the defect changed and presents it as a break, by the rule of the five practice defects. `step_changed` counts here, which favours the engine. Two agents mark, and a third settles. The set of checks that shows more of the 8 defects decides. If both show the same number, the one with fewer false findings decides. Both totals are published.
+- *A false finding* is any `behavior_changed` or `step_changed` on change 2 or 6, unless the markers find that it is true and that a caller can see it in ordinary use.
+- *What would make us drop the idea:* with the set that decides, fewer than 4 of the 8 defects shown, or one false finding or more. Half is the same line as the one for the engine in the rule above. Then the recommendation is to stop building the engine and keep the plain read, at about $0.06 a change on code of this size.
+- *If it passes,* the next step is a small paid test, put to the owner first: the plain read finds, and the engine keeps a check for what it found.
+
+Set B stays unopened. Phase 2B and the later phases do not start: [the plan](v2-plan.md) says that nothing else starts until the new checks for changed code pass, and they have not. The $2.91 left of the $5.00 is not spent.
+
+**Next decision, the owner's:** whether to run the free test, or to stop the engine now. How the test was made and marked is in [`v2-phase-2-evidence.md`](v2-phase-2-evidence.md#the-harder-practice-test).
+
 **Set B replaces set A for the next gate** (owner's decision, 2026-12-25, given while the five runs above were going and before any of their findings was marked). The marking rule changed after set A's results were in. Set A's results stay on record. No engine run on set B is made before the owner has seen its plan and price and said yes to them.
 
 **To settle with the owner before any run on set B**, and to freeze then: whether a run with a pair in `sources_cut_off` counts as finished; whether `step_changed` can detect a defect, and that it is a false finding on a healthy change; that `unchecked` counts as neither; how questions count on a healthy change; what the Gaps bar asks, since `revise` cannot meet it; and the price.
