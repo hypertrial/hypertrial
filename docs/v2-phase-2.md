@@ -667,6 +667,37 @@ What limits it:
   - If the money ran out or the series ended before every missed defect had a run, and those without one could change the outcome, the owner is told so and decides.
 - *Limits known beforehand.* The code is one small class, which suits a read. Larger code may give another answer, but a stored base for ledger alone would cost more than this whole test. Part 2 favours the engine: it is measured only where the reads failed, and what it would miss among the others stays unknown. Its false findings on the harmless changes are not measured either. It has one run for each defect and the reads have three. A defect that 1 of 3 reads detected counts as missed.
 
+**Result of the harder practice test**, 2026-12-26. **The plain reads find 8 of 8, in all 24 single reads. They miss nothing, so by the rule above the engine did not run and is not developed further as a finder of defects.** Two tests in a row now show no gain in finding defects over a plain read by the same model, and in this one there was nothing left for the engine to find.
+
+| | One-shot Terra |
+| --- | --- |
+| Defects found, of 8 (at least 2 of 3 reads) | 8 |
+| Single reads that detect | 24 of 24 |
+| Untrue claims in the 24 reports on defects | 0 |
+| Reads of the 4 changes meant to be harmless that present a break | 12 of 12 |
+| Cost of one read, on average | $0.0581 |
+| Cost in all | $2.092722 of the $2.75 |
+
+The project's own tests pass on all eight defects. Each takes 5 to 13 calls to show. The totals with and without flagged reports are the same.
+
+What limits it:
+
+- **The 12 alarms on harmless changes are not a rate of false alarms.** Every one of the 12 changes swaps the documented way of storing items for another, so a report can truly say that a decision record is no longer followed. Two of the four also do break something, by the judges' notes: one makes a deep copy of an empty queue report two items, which both judges ran, and one makes a single growing `enqueue` take linear time, which one judge calls a break of the promised constant time. The writer and the checker both missed these two. On the other two, the reports name documents that no longer match, interrupts, and calls made from inside a finalizer. Neither judge notes a wrong result of theirs in ordinary use.
+- What it does show: a plain read raised an alarm on every change it got here. Whether a change is sound cannot be told from the fact that a read complains, only from what it says.
+- The code is one small class that fits in one request. Nothing is learned about larger code.
+- All 12 changes are plain rewrites of that class, so a reader has reason to look hard at each. A small defect inside a large ordinary change may be harder to see.
+
+**Plan for the engine, put to the owner.** Two other uses were named beforehand:
+
+- *Proving findings.* The engine would run a check for each thing a read claims. There is little to gain on this evidence: the reads made no untrue claim about the 13 practice defects of both tests. It might help to tell a break that a caller sees from a document that no longer matches. Testing that needs paid calls.
+- *Keeping checks.* Checks that an earlier review stored run on every later change, with no model and at no cost. This can be tested now, for $0. On the five easier defects, the stored checks alone showed 2 of 5.
+
+**Recommended: one free test of the kept checks, and no other engine work until it is in.** The checks already stored run on the 8 defects and on the 2 harmless changes that held up, once with the base's own checks and once with those that an earlier paid review of a harmless change added. That is 20 runs of about 3.5 minutes in the VM, with no model call. **What would make us drop the idea:** fewer than 4 of the 8 defects shown, or any finding on the 2 harmless changes. Then the recommendation is to stop building the engine and keep the plain read, at about $0.06 a change on code of this size. If it passes, the next step is a small paid test: the plain read finds, and the engine keeps a check for what it found.
+
+Set B stays unopened, and Phase 2B and the later phases of [the plan](v2-plan.md) do not start, because they assume that the engine finds defects. The $2.91 left of the $5.00 is not spent.
+
+**Next decision, the owner's:** whether to run the free test, or to stop the engine now. How the test was made and marked is in [`v2-phase-2-evidence.md`](v2-phase-2-evidence.md#the-harder-practice-test).
+
 **Set B replaces set A for the next gate** (owner's decision, 2026-12-25, given while the five runs above were going and before any of their findings was marked). The marking rule changed after set A's results were in. Set A's results stay on record. No engine run on set B is made before the owner has seen its plan and price and said yes to them.
 
 **To settle with the owner before any run on set B**, and to freeze then: whether a run with a pair in `sources_cut_off` counts as finished; whether `step_changed` can detect a defect, and that it is a false finding on a healthy change; that `unchecked` counts as neither; how questions count on a healthy change; what the Gaps bar asks, since `revise` cannot meet it; and the price.
