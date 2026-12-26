@@ -700,15 +700,57 @@ What limits it:
 
 **Recommended: one free test of the kept checks, and no other engine work until it is in.** It may well fail, but it costs no money and settles the last use that can be tested for free.
 
-- *The runs.* `revise` without a model, with the engine at `84a69b11`, on the 8 defects and on changes 2 and 6. Each runs twice: with the 40 checks of the stored base, and with those plus the 23 that the practice run on the harmless change 3 kept on 2026-12-25 (`fix-3`). That is 20 runs of about 3.5 minutes in the VM.
+- *The runs* (changed before any run, see below: one set of checks, 10 runs). `revise` without a model, with the engine at `84a69b11`, on the 8 defects and on changes 2 and 6. Each runs twice: with the 40 checks of the stored base, and with those plus the 23 that the practice run on the harmless change 3 kept on 2026-12-25 (`fix-3`). That is 20 runs of about 3.5 minutes in the VM.
 - *A defect is shown* when at least one finding is true, describes what the defect changed and presents it as a break, by the rule of the five practice defects. `step_changed` counts here, which favours the engine. Two agents mark, and a third settles. The set of checks that shows more of the 8 defects decides. If both show the same number, the one with fewer false findings decides. Both totals are published.
 - *A false finding* is any `behavior_changed` or `step_changed` on change 2 or 6, unless the markers find that it is true and that a caller can see it in ordinary use.
 - *What would make us drop the idea:* with the set that decides, fewer than 4 of the 8 defects shown, or one false finding or more. Half is the same line as the one for the engine in the rule above. Then the recommendation is to stop building the engine and keep the plain read, at about $0.06 a change on code of this size.
 - *If it passes,* the next step is a small paid test, put to the owner first: the plain read finds, and the engine keeps a check for what it found.
 
-Set B stays unopened. Phase 2B and the later phases do not start: [the plan](v2-plan.md) says that nothing else starts until the new checks for changed code pass, and they have not. The $2.91 left of the $5.00 is not spent.
+**Changed on 2026-12-26, before any run.** The owner approved the test that day ("Yes, free test"). While it was being prepared, the operator found that the engine cannot make the half with the 23 kept checks. `revise` runs only the checks in the network of the commit that `--base` names. The 23 are in the network of the changed code of `fix-3`, which was given as a folder and so has no commit to name. So checks that the engine keeps from a review of a folder cannot be used by any later review.
 
-**Next decision, the owner's:** whether to run the free test, or to stop the engine now. How the test was made and marked is in [`v2-phase-2-evidence.md`](v2-phase-2-evidence.md#the-harder-practice-test).
+- The 10 runs with the 40 stored checks are made as written above. The engine is not changed for this test.
+- *If they show at least 4 of the 8 defects and give no false finding,* the test is passed on them alone.
+- *Ordinary use,* for a finding on change 2 or 6, means calls that the README, a docstring or `docs/` offers, with plain values, and not by reaching into private names. This is narrower than the words "ordinary use" in the result above, where they include a copy of a queue. No stored check makes a copy, so the difference cannot matter here.
+- *If the series stops for a reason outside the engine and the change,* such as the VM going down, what is on disk is kept and the whole series is made once more from the start, in a new folder. If the engine itself fails on a change, that run stays as it is and shows nothing, and the series ends there and goes to the owner.
+- *Otherwise it is not passed, and kept checks stay untested.* To test them, the engine would first need a change that lets it reuse them. The owner decides whether that is worth it or whether the engine stops.
+
+**Result of the free test (2026-12-26): not passed.** The 40 stored checks showed 0 of the 8 defects.
+
+| 10 runs with the 40 stored checks | Result |
+| --- | --- |
+| Defects shown, `step_changed` counted (this decides) | 0 of 8 |
+| Defects shown, without `step_changed` | 0 of 8 |
+| False findings on changes 2 and 6 | 0 |
+| Findings of any kind | 0 |
+| Cost | $0, no model call |
+
+- All 10 runs ended with exit 0, each with 40 checks run, and `verify` was clean each time. They took 39 minutes, one at a time. With no finding there was nothing to mark, so no agent marked.
+- All 400 results (40 checks on 10 changes) are passes, so no check failed without being reported.
+- *A possible reason, not tested:* the stored checks are short. 22 of the 40 have one or two steps, and in none do more than 3 items wait in the queue.
+- *What follows from the rule.* The drop line as first written, fewer than 4 of 8, is met, and by it the recommendation is to stop building the engine. The change made before the runs leaves the kept checks to the owner, because half of the test could not be run. What is proposed below was written after this result and is not part of that rule.
+- *This says nothing about kept checks.* The 23 of `fix-3` are longer: 21 have five steps or more, the longest has 32, and up to 8 items wait.
+
+**A route to kept checks without an engine change.** The rule above said that the engine would first need a change to reuse them. For the 23 of `fix-3` that holds, because they were kept from a folder. For new ones it does not: `revise` can start from a *commit* that was itself revised. This was tried without a model. The harmless practice change behind `fix-3` was committed and revised, and then the easier defect 1 was revised with that commit as the base. Both runs ended with exit 0, and the second gave the same 8 findings as on the original code. No check was kept in this try. That a later `revise` also runs newly kept checks follows from the engine's code, but no run has shown it.
+
+**Proposed to the owner: one last small test of kept checks, in two parts.** Nothing of it is built or run, and no engine code changes. "The harmless base change" is the practice change behind `fix-3` (revision `c3260081ee46`), not number 3 of the harder test. "The ten changes" are those of the free test: defects 1, 3, 4, 7, 8, 9, 10 and 12, and harmless changes 2 and 6.
+
+1. *First, for $0: do the 23 checks of `fix-3` catch these defects at all?* A small script, not the engine, runs them on the ten changes. It uses the image and the harness of the engine's own runs (image `ca0acbce…`, harness `79f883d7…`), and its digest is recorded before it touches any of the ten.
+   - *The script counts only if it repeats what the engine recorded,* check by check: the 40 stored checks on defect 1 of the five easier ones (revision `0929242b3cf8`; 16 fail: `chk-0016` to `chk-0024`, `chk-0032` and `chk-0034` to `chk-0039`); the 20 checks kept by `fix-2` on the planted bug of that run (revision `6571364735bb`; 6 fail: `chk-0042`, `chk-0043`, `chk-0052`, `chk-0054`, `chk-0060` and `chk-0064`); and the 23 of `fix-3` on the original and on the harmless base change (none fails). The kept checks have two kinds of step that the stored ones do not: `repeat` (20 of the 20, and 22 of the 23) and `assign` (2 and 3). *A limit:* no recorded failure is of a check with `assign`, so for those 3 of the 23 the comparison shows only that they pass where they should.
+   - *A defect is caught* when at least one of the 23 fails on it. As all 23 pass on the original, a failure shows a real difference. Nobody judges whether the engine would present it as a break, so this count favours the engine.
+   - *A false failure* is any failure on harmless change 2 or 6. Nobody judges it and there is no exception, which is harder on the engine than the free test was.
+   - *Drop line:* fewer than 4 of the 8 defects caught, or one false failure or more. Then part 2 is not made, and the recommendation is to stop the engine.
+2. *Only if part 1 passes, at most $1.50 of OpenAI credit:* the engine reviews the harmless base change as a commit, once, on a fresh copy of the stored base. Before any call, the engine's own digest of that commit's code must be `c3260081ee46…`, as in `fix-3`. The settings are those of `fix-3` (its script is `fix.sh`): engine `84a69b11`, `--provider openai --model gpt-6.1-terra --max-dollars 3.425748`, of which $1.925748 is already in the base's log. `fix-3` cost $0.61, and the same review with an earlier engine build cost $0.69. Then `revise` runs without a model on the ten changes with that commit as the base. That costs $0 and takes about an hour, by an estimate from the runs with 40 checks.
+   - Marking, "shown", "false finding", "ordinary use" and the drop line are those of the free test, with `step_changed` counted.
+   - If the paid review ends with exit 0, whatever it kept is used, also when it stopped at its limit. If it kept no check, the test is not passed. With any other exit, whatever the cause, the test stops and goes to the owner with what was spent. Nothing more is paid without a new yes. For the ten runs without a model, the free test's rule for a stopped series holds.
+   - These will be new checks, not the 23 of part 1. A pass in part 1 shows only that checks of this kind can catch such defects, not that the new ones will.
+
+*What a pass would mean:* that checks kept from the review of a harmless change can catch later defects in the same code. It would be practice evidence only, on one small package and on defects we already know. The plain read found all 8 of them for about $0.06 a change, so a pass would give the engine a place beside the read, not instead of it.
+
+*If either part fails,* the recommendation is to stop building the engine and keep the plain read.
+
+Set B stays unopened. Phase 2B and the later phases do not start: [the plan](v2-plan.md) says that nothing else starts until the new checks for changed code pass, and they have not. The $2.91 left of the $5.00 for the harder test is not spent. The $1.50 would be a new approval.
+
+**Next decision, the owner's:** whether to make this last test, or to stop the engine now. How the tests were made and marked is in [`v2-phase-2-evidence.md`](v2-phase-2-evidence.md#the-harder-practice-test).
 
 **Set B replaces set A for the next gate** (owner's decision, 2026-12-25, given while the five runs above were going and before any of their findings was marked). The marking rule changed after set A's results were in. Set A's results stay on record. No engine run on set B is made before the owner has seen its plan and price and said yes to them.
 
