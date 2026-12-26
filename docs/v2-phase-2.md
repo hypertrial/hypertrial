@@ -710,6 +710,8 @@ What limits it:
 
 - The 10 runs with the 40 stored checks are made as written above. The engine is not changed for this test.
 - *If they show at least 4 of the 8 defects and give no false finding,* the test is passed on them alone.
+- *Ordinary use,* for a finding on change 2 or 6, means calls that the README, a docstring or `docs/` offers, with plain values, and not by reaching into private names. This is narrower than the words "ordinary use" in the result above, where they include a copy of a queue. No stored check makes a copy, so the difference cannot matter here.
+- *If the series stops for a reason outside the engine and the change,* such as the VM going down, what is on disk is kept and the whole series is made once more from the start. If the engine itself fails on a change, that run stays as it is and shows nothing, and the series ends there and goes to the owner.
 - *Otherwise it is not passed, and kept checks stay untested.* To test them, the engine would first need a change that lets it reuse them. The owner decides whether that is worth it or whether the engine stops.
 
 Set B stays unopened. Phase 2B and the later phases do not start: [the plan](v2-plan.md) says that nothing else starts until the new checks for changed code pass, and they have not. The $2.91 left of the $5.00 is not spent.
