@@ -8,13 +8,13 @@ It has three parts:
 2. [**The original plan, in full,**](#part-2-the-original-plan-of-2026-12-18-in-full) as the owner approved it on 2026-12-18.
 3. [**The plan in force, in full,**](#part-3-the-plan-in-force-of-2026-12-22-in-full) which replaced it on 2026-12-22.
 
-**Read first, in this order:** [`AGENTS.md`](../AGENTS.md), [`PROJECT_AGENT.md`](../PROJECT_AGENT.md), Part 1 of this file, then the private handover. That one is outside the repository, and the owner has it. It holds the file locations, the digests and the list of closed files. Read it before you open anything outside this repository.
+**Read first, in this order:** [`AGENTS.md`](../AGENTS.md), [`PROJECT_AGENT.md`](../PROJECT_AGENT.md), Part 1 of this file, then the private handover, then in [the Phase 2 brief](v2-phase-2.md) the part from "The harder practice test" to "Set B replaces set A for the next gate". The private handover is outside the repository, and the owner has it. It holds the file locations, the digests and the list of closed files. Read it before you open anything outside this repository.
 
 ## Part 1: the handoff
 
 ### In short
 
-- **What v2 is.** A Rust engine that keeps a living, checked specification of a code base: claims about what the code should do, and executable checks for them. When the code changes, it reruns the checks, writes new ones for the changed code, and reports what broke. The plan ends in a replay of real Iceberg-Go history, which decides whether 2.0.0 is released.
+- **What v2 is.** A Rust engine that keeps a living, checked specification of a code base: claims about what the code should do, and executable checks for them. When the code changes, it reruns the checks, writes new ones for the changed code, and reports what broke. The plan leads to a replay of real Iceberg-Go history. That replay decides whether the last two phases are built, and 2.0.0 comes after them, with the owner's approval.
 - **Where it is.** Phases 0 and 1 are closed. Phase 2A is built and measured, and **its gate is not passed**. Nothing after Phase 2A has started.
 - **The main finding.** The engine has not found more defects than one plain read of the change by the same model, and it costs far more. By a rule fixed beforehand, it is not developed further as a finder of defects.
 - **What is open.** One last use: keeping checks from one review and running them for free on later changes. Its last small test is half done. The ten free runs and the marking are left.
@@ -24,8 +24,10 @@ It has three parts:
 
 1. First the read-only start check of the private handover. Then wait until the owner says that Codex takes over. Until then: no `ten.sh`, no use of the VM, no writing.
 2. Who marks is decided. On 2026-12-26, before any of the ten runs, the owner chose Claude ("Claude marks"). Codex judges no finding of this test.
-3. Read point 2 of "one last small test of kept checks" in [the brief](v2-phase-2.md). Its rules were fixed before the paid review and are not changed now.
-4. Codex makes the ten free runs with `ten.sh`, one at a time and with nothing else in the VM (about an hour, no model, $0). `ten.sh` was reviewed by reading only and has never run. The paid review before it is done and is never repeated.
+3. Read the rules in [the brief](v2-phase-2.md), in two places: point 2 of "one last small test of kept checks", and the free test that it refers to ("Recommended: one free test of the kept checks" and the change recorded after it), which defines "shown", "false finding", "ordinary use" and the drop line. They were fixed before the paid review and are not changed now. **`step_changed` counts in this test.** It did not decide in the test of the five practice defects.
+4. Codex makes the ten free runs with `ten.sh`, one at a time and with nothing else in the VM (about an hour, no model, $0). `ten.sh` was reviewed by reading only and has never run. The paid review before it is done and is never repeated. It ended normally, kept 25 checks (1 dropped, 5 not expressible) and gave no finding on the harmless change. Figures and digests: "Part 2 so far" in the brief.
+   - *If the series stops for an outside cause* (the VM, the Mac), keep what is on disk and make the whole series once more, in a new folder.
+   - *If the engine itself fails,* stop and ask the owner. Do not repeat that run.
 5. Codex prepares the marking folders with the script named in the private handover, and tells the owner that the marking is ready. If no run gives a finding, there is nothing to mark, and the result is 0 of 8.
 6. Two new Claude agents mark, each alone. A third settles what they differ on. Codex does not write in the marking folder meanwhile.
 7. Codex makes the totals, writes the result into the brief, and brings the owner one recommendation.
@@ -112,7 +114,7 @@ All of it is in [the brief](v2-phase-2.md), and how it was marked is in [the evi
 
 **Gate 2A.** The comparison half is complete: 108 runs, with the Opus read, the Haiku read and the tool-using agent each confirming 6 of 8 defects, or 7 with the flagged reports. The engine half stopped at 12 of its 21 runs on waiting-queue. Detection was then 1 of 4, and ledger was never run. The gate counts as a miss. The plan's one fix round is built, and the owner decided that set B replaces set A for its gate. **Set B is unopened, and its plan is paused.**
 
-**What the numbers do not show.** The practice code is one small class that fits in one request. Larger code may give another answer. The engine and the read were not measured alike: the engine had one run where the read had three. All judges were Claude models. On the four changes meant to be harmless in the harder test, all 12 reads reported a break, but at least one of those changes really had one, so no rate of false alarms follows.
+**What the numbers do not show.** The practice code is one small class that fits in one request. Larger code may give another answer. The engine and the read were not measured alike: the engine had one run where the read had three. All judges were Claude models. On the four changes meant to be harmless in the harder test, all 12 reads reported a break, but at least one of those changes really had one, so no rate of false alarms follows. On set A the read by Terra had 0 or 3 false findings in 9 healthy or sound runs, and 0 or 1 to 9 untrue claims. Which it is depends on how the near misses in the answer keys are read.
 
 ### What is left
 
@@ -124,7 +126,7 @@ All of it is in [the brief](v2-phase-2.md), and how it was marked is in [the evi
 
 #### B. If the owner stops the engine
 
-The plan covers this only for a "no-go" after the replay: the orchestrating agent writes up why, with a recommendation to narrow or stop. These steps are a proposal, for the owner to change:
+The plan lets the owner continue, narrow or stop after the fix round of a gate. It says what follows only for a "no-go" after the replay: the orchestrating agent writes up why, with a recommendation to narrow or stop. So these steps are a proposal, for the owner to change:
 
 1. Write the closing record in the brief: what was tried, what was found, and why it stops.
 2. Mark the plan as ended, and say so in `README.md`, which now says that v2 is being built.
@@ -133,7 +135,7 @@ The plan covers this only for a "no-go" after the replay: the orchestrating agen
 
 #### C. If the owner goes on
 
-The order is fixed: nothing in 2B or later starts until new checks for changed code pass their gate. The limits and dates are those of the plan. **None of the money is approved for Codex.**
+By the plan, nothing in 2B or later starts until new checks for changed code pass their gate. Only the owner can decide otherwise, after the fix round. The limits and dates are those of the plan. **None of the money is approved for Codex.**
 
 | Phase | Left to do | Limit | Latest |
 | --- | --- | --- | --- |
@@ -141,12 +143,15 @@ The order is fixed: nothing in 2B or later starts until new checks for changed c
 | 2B | All of it | $25 | May 2027 |
 | 3 | All of it | $50 | Aug 2027 |
 | 4 | All of it | $125 | Dec 2027 |
+| Reserve | For fix rounds. Using it needs the owner's yes at that time | $20 | |
 | 5 and 6 | All of it, only after a "go" | Not set | |
+
+Unspent money rolls forward, by the plan.
 
 **Phase 2A.**
 
 - Settle with the owner, and freeze before any run on set B: whether a run with a lost pair counts as finished; whether `step_changed` can detect a defect, and that it is a false finding on a healthy change; that `unchecked` counts as neither; how questions count on a healthy change; what the Gaps bar asks, since `revise` cannot meet it; how listed near misses are read; and the price.
-- The gate as planned does not fit in the money. One full ledger base is estimated at $26 to $35, on Opus.
+- The gate as planned may not fit in the money. One full ledger base was estimated at $26 to $35 on Opus. On Terra the rules of the engine half held $15 for one, also an estimate. No full ledger base has ever been built.
 - Known weakness: when one operation breaks, the engine still blames claims about others that hold. That was 11 of the 25 findings on the five practice defects, after the fix. O108 stops only part of it, and [the brief](v2-phase-2.md) names the cases that it lets through.
 - Checks kept from a review of a *folder* cannot be used by a later review. Checks kept from a review of a *commit* can be, by the code. The ten runs are the first to show it.
 
@@ -157,9 +162,9 @@ The order is fixed: nothing in 2B or later starts until new checks for changed c
 - the rules for approval, weakening, blocking, triage, switch-off and the weekly budget;
 - the loops for rulings, amendments, triage and confirmation;
 - `hypertrial serve` and the review page in `ui/`, which does not exist yet;
-- two sealed sets by a blind author (weakenings, and 20 triage failures), then Gate 2B, with one review session by the owner.
+- two sealed sets by a blind author (weakenings, and 20 triage failures), then Gate 2B, with one review session by the owner. Its bar "the Set A rerun shows no detection loss" costs money and uses a sealed set.
 
-**Phase 3.** The feasibility trial first, with no model spend: build time, memory, and how many of 20 real fixes a check could express (at least 70%). Then Go in `contracts`, `repository`, `runner`, `adapters`, `orchestration` and `cli`, rename matching, and Gate 3 on `scheduler` and `table-store`. Streaming, listed there, is already done.
+**Phase 3.** The feasibility trial first, with no model spend: build time (a warm check in at most 2 minutes), memory, and how many of 20 real fixes a check could express (at least 70%). Then Go in `contracts`, `repository`, `runner`, `adapters`, `orchestration` and `cli`, rename matching, and Gate 3 on `scheduler` and `table-store`, with a sealed set and a reserve set. An unscored Iceberg-Go trial then sets the size of the replay. Streaming, listed there, is already done.
 
 **Phase 4.** `docs/v2-phase-4.md` is written and frozen first: the window after the model's training cutoff, 20 to 30 pull requests chosen by a written rule, inputs, models, budgets and judges. Then the build, the replay, the baselines, the blind judging and the report. The owner makes the go or no-go decision. **The window depends on the engine's model.** The plan names `claude-opus-5-5`; the engine's last runs used `gpt-6.1-terra`, whose cutoff is not recorded in this repository.
 
@@ -169,7 +174,7 @@ The order is fixed: nothing in 2B or later starts until new checks for changed c
 
 ### Open faults and follow-ups
 
-Every follow-up that the Claude sessions had written down for the engine was checked against the code at `f42841f5` on 2026-12-26, by reading only. What is fixed is left out. Paths are under `engine/crates/`. None of these matters for the ten runs. The first table matters if the engine goes on, and before 2B.
+Every follow-up that the Claude sessions had written down for the engine was checked against the code at `f42841f5` on 2026-12-26, by reading only. What is fixed is left out. Paths are under `engine/crates/`. None of these stops the ten runs. The limit of O108 can put untrue findings in their reports, and the marking rule covers that. The first table matters if the engine goes on, and before 2B.
 
 | Fault or gap | Consequence | Where |
 | --- | --- | --- |
@@ -189,7 +194,7 @@ Every follow-up that the Claude sessions had written down for the engine was che
 - *Cost.* Sources Disagree asks for each pair of claims and has no limit but `--max-dollars` (25 claims: 300 pairs, up to 900 calls). The first `claims-stated` request is not sized, which cost about $2.2 in cut-off answers on ledger.
 - *Stops.* A build in which no claim survives ends with an unclear error and no list of refusals. A reply that is still malformed after its repair stops a build, which can be resumed.
 - *Limits of the parser.* Python syntax newer than `rustpython-parser` 0.4.0 makes a file a parse fault. So does a parser thread that cannot start, which has never been seen.
-- *Rare.* Run folders are synced to disk only when they are created. Run lines from before the OpenAI provider are compared on provider and model, not on effort. A second `revise` after a `check` of the same revision is answered as already applied, without its findings.
+- *Rare.* Run folders are synced to disk only when they are created. Run lines from before the OpenAI provider are compared on provider and model, not on effort. A second `revise` without the new-checks step, after a `check` of the changed revision, is answered as already applied from the newest stored results. If that `check` passed, the earlier findings are not shown.
 - *Not recorded as confirmed by the owner:* O77, the prompt wording of O78, and parts of O79.
 
 **Tests that are missing or weak:** exit 3 together with a repair notice; the bare replay stop line; Claude's 1,200 s retry deadline; a slow container kill in the fake Docker; both replies malformed in `repair_malformed`; half a character at the end of a streamed read that did not fail; the reservation figure that `model/README.md` quotes. The schema copy `CHECKS_SCHEMA` in `model/src/schema.rs` has drifted from the real one. Credential tests leave files in the temporary folder. `a_timeout_kills_the_container_and_removes_it` failed once under load, before the runner tests were made serial.
@@ -204,7 +209,7 @@ Every follow-up that the Claude sessions had written down for the engine was che
 - Prompts: the checks instruction says that the file follows the records, but it is sent first. The reviewer prompt does not say that a kept list or map is live. Changing a prompt changes its version, and what was measured with it.
 - Comments that name old line numbers of `harness.py`.
 
-**In the evaluator, not checked again for this handoff:** the scorer does not notice a finished run whose change was never applied (`diffEmpty` is written and never read), which is how 36 void reads happened; a bad patch is found only when its own run starts, after earlier runs were paid for; and `htev self-test` has no route inside the VM, though target code may not run on the host. The last one needs a rule before 2B.
+**In the evaluator, not checked again for this handoff:** the scorer does not read `diffEmpty`, the mark of a run whose change was never applied. This is a second line of defence: since the 36 void reads, the evaluator refuses such a case when its run starts. A bad patch is found only when its own run starts, after earlier runs may have been paid for. And `htev self-test` has no route inside the VM, though target code may not run on the host. The last one needs a rule before 2B.
 
 ### Decisions
 
@@ -225,11 +230,12 @@ Every follow-up that the Claude sessions had written down for the engine was che
 - The result of the last small test, and then whether the engine work stops.
 - Whether set B is ever run, and whether Codex may open it. The open questions on it are listed above.
 - Whether a claim that was approved only by delegation can block. The orchestrator recommended no.
-- The rows marked "For the owner" or "Open" in [the orchestration design](v2-orchestration.md#open-decisions). O72 is the one that touches money.
+- The rows marked "For the owner" in [the orchestration design](v2-orchestration.md#open-decisions) that are still open. O72 touches money.
+- Two points about the Keychain, which are in the private handover.
 
 ### Rules that are easy to get wrong
 
-Part 3 holds the full rules on merging, spend and what waits for the owner. **Two of them do not hold for Codex until the owner says so:** that spend within an approved phase limit needs no further approval, and that the orchestrating agent merges accepted pull requests itself. So: no paid call without a new yes, even though the $60 of Phase 2A is not used up, and no merge.
+Part 3 holds the full rules on merging, spend and what waits for the owner. **Two of them do not hold for Codex until the owner says so:** that spend within an approved phase limit needs no further approval, and that the orchestrating agent merges accepted pull requests itself. So: no paid call without a new yes, even though the $60 of Phase 2A is not used up, and no merge. Phase tags, Notion updates and delegated approvals were also given to the Claude orchestrator. Ask before the first of each.
 
 - **What Codex may do is for the owner to confirm:** merging reviewed work, any paid call, and opening any sealed file. What an agent opens is sent to its provider. The owner allowed files of waiting-queue and ledger to be sent to OpenAI. That was not asked for set B.
 - **What only the owner changes:** v1 (`src/hypertrial`, `duke/` and their tests), CI files, `tests/test_lean_ci.py`, `AGENTS.md` and `PROJECT_AGENT.md`.
@@ -278,7 +284,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 
 - `htev` finds the target beside its own checkout, as `../waiting-queue`. A checkout made elsewhere needs that path.
 - A build that is killed, for example by closing the laptop, writes no base record. `--engine-resume` then refuses it, and `--engine-discard` is the only route. A build that stops by itself can be resumed.
-- Live runs need the laptop open. Reviews on Terra took about 27 to 33 minutes each, and runs of stored checks about 4 minutes each.
+- Live runs need the laptop open. Reviews on Terra took about 27 to 38 minutes each, and runs of stored checks about 4 minutes each.
 - `htev eval run` exits 0 when a run is recorded as an error. Read the run's status, not the exit code.
 - `revise` runs no search. With a model it judges Sources Disagree only as part of its step for new checks, and only when a document or a test changed. Without a model it does not.
 
