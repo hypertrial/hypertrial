@@ -535,3 +535,9 @@ Run `hypertrial reproduce STATE TARGET REVISION NETWORK --repo PATH --image sha2
 ```
 
 The command accepts a bounded run count from 2 to 256. It runs the selected trace, deletion trials and final check in the isolated Python runner. This can launch several containers per trial. It reads no provider credentials and sends no report. Its output is an unreviewed local packet with a digest. Treat the triage as a hypothesis. A matching example alone cannot establish intent, authorize publication or settle a disputed requirement. Review the current holds and environment. This operation assumes a cooperative target, because the present Python harness cannot establish the integrity of results from deliberately hostile code.
+
+### Chronological review
+
+Send `{"format":"hypertrial-review/1","operation":"replay_history"}` to the pinned API. The response indexes recorded reports from oldest to newest, ending at the selected revision. It follows only the selected network’s predecessors. Each row gives the revision, network, snapshot and report digests, reported cost and separate counts for findings, questions, gaps, unchecked claims and missing sources. A null count means the report omitted that field. An empty list gives zero. No count grants approval or establishes a clean review. Costs are reported observations and can include simulated amounts.
+
+The operation reads up to 256 revisions. If `older` is present and non-null, use those revision and network pins with their corresponding source for the next older page. A superseded predecessor or malformed chain yields an error. This replay reads stored observations only. It runs no checks, exposes no later revisions, dispatches no model requests and makes no decisions.

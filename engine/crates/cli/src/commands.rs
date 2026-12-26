@@ -454,7 +454,7 @@ fn resume_flags(args: &Build, provider: ModelProvider) -> String {
     format!(
         "{}{}",
         provider_flag(provider),
-        credential_flags(args.credentials, args.ant_profile.as_deref())
+        credential_flags(args.mode, args.credentials, args.ant_profile.as_deref())
     )
 }
 
@@ -509,7 +509,14 @@ fn check_resume(
 }
 
 /// The credential flags a resume must give again, with a leading space, or nothing for a replay.
-fn credential_flags(credentials: Option<Credentials>, ant_profile: Option<&str>) -> String {
+fn credential_flags(
+    mode: ModelMode,
+    credentials: Option<Credentials>,
+    ant_profile: Option<&str>,
+) -> String {
+    if mode == ModelMode::Prepare {
+        return " --model-mode prepare".to_owned();
+    }
     match credentials {
         None => String::new(),
         Some(Credentials::Keychain) => " --model-mode live --credentials keychain".to_owned(),
@@ -594,7 +601,7 @@ fn revise_resume_flags(step: &NewChecks, provider: ModelProvider) -> String {
         step.max_cost,
         step.max_new_obligations,
         provider_flag(provider),
-        credential_flags(step.credentials, step.ant_profile.as_deref())
+        credential_flags(step.mode, step.credentials, step.ant_profile.as_deref())
     )
 }
 
@@ -1024,6 +1031,15 @@ mod tests {
 
     /// A fake key of the shape the model crate accepts. No test reads a real one.
     const FAKE_KEY: &str = "sk-ant-api03-0123456789abcdefghij";
+
+    #[test]
+    fn resume_hints_preserve_no_send_preparation_mode() {
+        assert_eq!(
+            super::credential_flags(ModelMode::Prepare, None, None),
+            " --model-mode prepare"
+        );
+        assert_eq!(super::credential_flags(ModelMode::Replay, None, None), "");
+    }
 
     #[test]
     fn the_production_ant_branch_builds_its_port_and_sends_nothing() {

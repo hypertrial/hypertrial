@@ -5,7 +5,7 @@ use crate::{checks::DockerChecks, ports::OsNonce};
 use hypertrial_contracts::{Record, RecordId};
 use hypertrial_orchestration::{
     confirmation::{self, Category, Triage},
-    ports::{CheckRunner, IdKind, IdSource, NonceSource},
+    ports::{CheckOutcome, CheckRunner, IdKind, IdSource, NonceSource},
 };
 use hypertrial_runner::ImageRef;
 use serde::Deserialize;
@@ -128,22 +128,39 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
     {
         return Err("stored checker pins do not match".into());
     }
-    let packet = confirmation::confirm(&confirmation::Request {
-        network: &network,
-        claim: &claim,
-        check: &check,
-        snapshot: &snapshot,
-        adapter_tree,
-        environment,
-        triage: Triage {
-            category: Category::Code,
-            evidence,
+    let result_ids: Vec<_> = network.records().filter_map(|record| match record {
+        Record::Evidences(edge) if edge.to.id() == &check => Some(edge.from.id()),
+        _ => None,
+    }).filter(|id| matches!(network.get(id), Some(Record::Result(result)) if result.outcome == hypertrial_contracts::RunOutcome::Failed)).collect();
+    let [result_id] = result_ids.as_slice() else {
+        return Err("expected one failed result for the selected check".into());
+    };
+    let Some(Record::Result(result)) = network.get(result_id) else {
+        return Err("stored result missing".into());
+    };
+    let stored = CheckOutcome {
+        result: result.clone(),
+        log: store.get_log(&result.log_digest)?,
+    };
+    let packet = confirmation::confirm_matching(
+        &confirmation::Request {
+            network: &network,
+            claim: &claim,
+            check: &check,
+            snapshot: &snapshot,
+            adapter_tree,
+            environment,
+            triage: Triage {
+                category: Category::Code,
+                evidence,
+            },
+            max_runs,
+            runner: &runner,
+            ids: &PrivateIds(OsNonce::new()?),
+            nonces: &OsNonce::new()?,
         },
-        max_runs,
-        runner: &runner,
-        ids: &PrivateIds(OsNonce::new()?),
-        nonces: &OsNonce::new()?,
-    })?;
+        &stored,
+    )?;
     if hypertrial_adapters::snapshot_digest(snapshot.root())? != adapter_tree {
         return Err("snapshot changed".into());
     }
@@ -236,26 +253,80 @@ class WaitingQueue:
         .unwrap();
         let runner =
             DockerChecks::new(image, "waiting_queue".into(), dir.path().join("work")).unwrap();
-        let packet = confirmation::confirm(&confirmation::Request {
-            network: &network,
-            claim: &RecordId::new("claim-full-rejects").unwrap(),
-            check: &RecordId::new("check-full-enqueue").unwrap(),
-            snapshot: &snapshot,
-            adapter_tree: hypertrial_adapters::snapshot_digest(snapshot.root()).unwrap(),
-            environment: runner.environment(),
-            triage: Triage {
-                category: Category::Code,
-                evidence: Digest::of_bytes(b"synthetic violation"),
+        let claim_id = RecordId::new("claim-full-rejects").unwrap();
+        let check_id = RecordId::new("check-full-enqueue").unwrap();
+        let Some(Record::Claim(claim)) = network.get(&claim_id) else {
+            panic!("claim missing")
+        };
+        let Some(Record::Check(check)) = network.get(&check_id) else {
+            panic!("check missing")
+        };
+        let inputs = hypertrial_orchestration::ports::CheckInputs {
+            result_id: RecordId::new("stored-test-result").unwrap(),
+            revision: check.common.revision.clone(),
+            nonce: OsNonce::new().unwrap().next_nonce(),
+            subjects: vec![claim.subject().clone()],
+            purpose: hypertrial_contracts::Purpose::Changed,
+        };
+        let stored = runner.run_check(&snapshot, check, &inputs).unwrap();
+        assert_eq!(
+            stored.result.outcome,
+            hypertrial_contracts::RunOutcome::Failed
+        );
+        assert!(stored.log_matches_result());
+        let stored_log: Value = serde_json::from_slice(&stored.log).unwrap();
+        assert_eq!(stored_log["purpose"], "changed");
+        assert_eq!(stored_log["result"], inputs.result_id.as_str());
+        assert_eq!(stored_log["revision"], inputs.revision.as_str());
+        assert_eq!(
+            stored_log["snapshot"]["tree_sha256"],
+            hypertrial_adapters::snapshot_digest(snapshot.root())
+                .unwrap()
+                .to_string()
+        );
+        assert_eq!(
+            stored_log["harness"]["sha256"],
+            runner.environment().harness_sha256.to_string()
+        );
+        assert!(
+            stored_log["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|run| run["image_id"] == runner.environment().image_id)
+        );
+        let mut linked: Vec<_> = network.records().cloned().collect();
+        linked.push(Record::Result(stored.result.clone()));
+        linked.push(Record::from_value(&json!({"type":"evidences","id":"stored-test-edge","revision":inputs.revision,"provenance":"engine","from":inputs.result_id,"to":check_id})).unwrap());
+        let network = Network::new(linked).unwrap();
+        let packet = confirmation::confirm_matching(
+            &confirmation::Request {
+                network: &network,
+                claim: &claim_id,
+                check: &check_id,
+                snapshot: &snapshot,
+                adapter_tree: hypertrial_adapters::snapshot_digest(snapshot.root()).unwrap(),
+                environment: runner.environment(),
+                triage: Triage {
+                    category: Category::Code,
+                    evidence: Digest::of_bytes(b"synthetic violation"),
+                },
+                max_runs: 12,
+                runner: &runner,
+                ids: &PrivateIds(OsNonce::new().unwrap()),
+                nonces: &OsNonce::new().unwrap(),
             },
-            max_runs: 12,
-            runner: &runner,
-            ids: &PrivateIds(OsNonce::new().unwrap()),
-            nonces: &OsNonce::new().unwrap(),
-        })
+            &stored,
+        )
         .unwrap();
         assert_eq!(packet.digest(), Digest::of_bytes(packet.bytes()));
         let data: Value = serde_json::from_slice(packet.bytes()).unwrap();
         assert_eq!(data["reviews"], json!([]));
+        assert_eq!(
+            data["stored_result"],
+            serde_json::to_value(&stored.result).unwrap()
+        );
+        assert_eq!(data["stored_log"], stored_log);
         // The second call must still see a queue filled by the first.
         assert_eq!(
             data["minimized_check"]["body"]["steps"],

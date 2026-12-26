@@ -2,7 +2,7 @@
 //! A predecessor ID must never be followed into this revision as a local endpoint.
 mod trust;
 use super::{Result, Value, json};
-use hypertrial_contracts::{Network, Record};
+use hypertrial_contracts::{Digest, Network, Record, Symbol};
 use hypertrial_decision::{Corroboration, corroborate_built};
 use hypertrial_repository::{Python, Resolution, Snapshot, SymbolIndex};
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,8 +35,67 @@ fn closure(index: &Links, start: &str) -> BTreeSet<String> {
     seen
 }
 
+// The record summarizes the whole check, whereas a shared check can reach a
+// different subject in its witness or failing control. Read the pinned trace
+// log for each claim before treating that claim's obligation as corroborated.
+fn trace_qualifies(result: &Value, subject: &Symbol, log: &[u8]) -> bool {
+    let Ok(log): std::result::Result<Value, _> = serde_json::from_slice(log) else {
+        return false;
+    };
+    let reaches = |v: &Value| {
+        v.as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item.as_str()
+                    .and_then(|s| Symbol::new(s).ok())
+                    .is_some_and(|s| s.is_within(subject))
+            })
+        })
+    };
+    if result["outcome"] != "passed"
+        || result["control_outcome"] != "failed"
+        || result["witness_reached"] != true
+        || result["method"] != "trace"
+        || result["coverage"]["degree"] == "none"
+        || !matches!(result["correspondence"].as_str(), Some("tested" | "proved"))
+        || !reaches(&result["coverage"]["reached"])
+        || log["format"] != "hypertrial-adapter-log/2"
+        || log["result"] != result["id"]
+        || log["revision"] != result["revision"]
+    {
+        return false;
+    }
+    let Some(runs) = log["runs"].as_array().filter(|runs| runs.len() == 3) else {
+        return false;
+    };
+    let one = |role: &str| {
+        let mut selected = runs.iter().filter(|r| r["role"] == role);
+        let first = selected.next()?;
+        selected.next().is_none().then_some(first)
+    };
+    let (Some(body), Some(control), Some(witness)) = (one("body"), one("control"), one("witness"))
+    else {
+        return false;
+    };
+    body["outcome"] == "passed"
+        && reaches(&body["report"]["reached"])
+        && witness["outcome"] == "passed"
+        && reaches(&witness["report"]["reached"])
+        && control["outcome"] == "failed"
+        && control["report"]["steps"].as_array().is_some_and(|steps| {
+            steps
+                .iter()
+                .find(|step| step["status"] == "mismatched")
+                .is_some_and(|step| reaches(&step["mismatch_reached"]))
+        })
+}
+
 impl Review {
-    pub(super) fn read(network: &Network, snapshot: &Snapshot, report: Value) -> Result<Self> {
+    pub(super) fn read(
+        network: &Network,
+        snapshot: &Snapshot,
+        report: Value,
+        get_log: impl Fn(&Digest) -> Option<Vec<u8>>,
+    ) -> Result<Self> {
         let mut view = Self {
             report,
             ..Self::default()
@@ -122,7 +181,37 @@ impl Review {
                         .flatten()
                         .any(|k| view.citations.contains_key(k))
             });
-            if !eligible.contains(id) || claim["status"] != "corroborated" || !direct_citation {
+            let subject = claim["subject"].as_str().and_then(|s| Symbol::new(s).ok());
+            let obligations: Vec<_> = view
+                .support
+                .get(id)
+                .into_iter()
+                .flatten()
+                .filter(|edge| view.records[*edge]["type"] == "derives")
+                .flat_map(|edge| view.support.get(edge).into_iter().flatten())
+                .collect();
+            let direct_results_qualify = subject.is_some_and(|subject| {
+                !obligations.is_empty()
+                    && obligations.iter().all(|obligation| {
+                        let reachable = closure(&view.support, obligation);
+                        reachable
+                            .iter()
+                            .filter_map(|key| view.records.get(key))
+                            .filter(|r| r["type"] == "result")
+                            .any(|result| {
+                                result["log_digest"]
+                                    .as_str()
+                                    .and_then(|s| Digest::from_hex(s).ok())
+                                    .and_then(|digest| get_log(&digest))
+                                    .is_some_and(|bytes| trace_qualifies(result, &subject, &bytes))
+                            })
+                    })
+            });
+            if !eligible.contains(id)
+                || claim["status"] != "corroborated"
+                || !direct_citation
+                || !direct_results_qualify
+            {
                 invalid.insert(id.clone());
             }
         }
@@ -281,6 +370,129 @@ mod qualifications {
     use std::fs;
     const CLAIM: &str = "claim-full-rejects";
 
+    fn passing_log(result: &Value) -> Vec<u8> {
+        let subject = "waiting_queue.WaitingQueue.enqueue";
+        serde_json::to_vec(&json!({
+            "format":"hypertrial-adapter-log/2",
+            "result":result["id"], "revision":result["revision"],
+            "runs":[
+                {"role":"body","outcome":"passed","report":{"reached":[subject]}},
+                {"role":"control","outcome":"failed","report":{"steps":[
+                    {"status":"mismatched","mismatch_reached":[subject]}
+                ]}},
+                {"role":"witness","outcome":"passed","report":{"reached":[subject]}}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn every_subject_must_be_reached_by_body_control_and_witness() {
+        let rows: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../contracts/tests/fixtures/waiting_queue.json"
+        ))
+        .unwrap();
+        let result = rows.iter().find(|v| v["type"] == "result").unwrap();
+        let subject = Symbol::new("waiting_queue.WaitingQueue.enqueue").unwrap();
+        let mut log: Value = serde_json::from_slice(&passing_log(result)).unwrap();
+        let qualifies = |record: &Value, log: &Value, subject: &Symbol| {
+            trace_qualifies(record, subject, &serde_json::to_vec(log).unwrap())
+        };
+        assert!(qualifies(result, &log, &subject));
+        for (role, field) in [(0, "body"), (2, "witness")] {
+            let mut wrong = log.clone();
+            wrong["runs"][role]["report"]["reached"] = json!(["waiting_queue.other"]);
+            assert!(
+                !qualifies(result, &wrong, &subject),
+                "{field} reached another subject"
+            );
+        }
+        log["runs"][1]["report"]["steps"][0]["mismatch_reached"] = json!(["waiting_queue.other"]);
+        assert!(!qualifies(result, &log, &subject));
+        let mut wrong = result.clone();
+        wrong["coverage"]["reached"] = json!(["waiting_queue.other"]);
+        wrong["coverage"]["gaps"] = json!([subject.as_str()]);
+        wrong["correspondence"] = json!("assumed");
+        assert!(!qualifies(
+            &wrong,
+            &serde_json::from_slice(&passing_log(result)).unwrap(),
+            &subject
+        ));
+        let other = Symbol::new("waiting_queue.other").unwrap();
+        assert!(!qualifies(
+            result,
+            &serde_json::from_slice(&passing_log(result)).unwrap(),
+            &other
+        ));
+    }
+
+    #[test]
+    fn shared_check_requires_each_subject_in_control_and_witness() {
+        let rows: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../contracts/tests/fixtures/waiting_queue.json"
+        ))
+        .unwrap();
+        let mut result = rows.iter().find(|v| v["type"] == "result").unwrap().clone();
+        let first = Symbol::new("waiting_queue.WaitingQueue.enqueue").unwrap();
+        let second = Symbol::new("waiting_queue.WaitingQueue.dequeue").unwrap();
+        result["coverage"]["reached"] = json!([second.as_str(), first.as_str()]);
+        result["coverage"]["gaps"] = json!([]);
+        let mut log: Value = serde_json::from_slice(&passing_log(&result)).unwrap();
+        log["runs"][0]["report"]["reached"] = json!([second.as_str(), first.as_str()]);
+        let qualifies = |subject: &Symbol, log: &Value| {
+            trace_qualifies(&result, subject, &serde_json::to_vec(log).unwrap())
+        };
+        assert!(qualifies(&first, &log));
+        assert!(!qualifies(&second, &log));
+        log["runs"][2]["report"]["reached"] = json!([second.as_str(), first.as_str()]);
+        assert!(!qualifies(&second, &log));
+        log["runs"][1]["report"]["steps"][0]["mismatch_reached"] =
+            json!([second.as_str(), first.as_str()]);
+        assert!(qualifies(&second, &log));
+    }
+
+    #[test]
+    fn first_control_mismatch_must_reach_the_claim_subject() {
+        let rows: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../contracts/tests/fixtures/waiting_queue.json"
+        ))
+        .unwrap();
+        let result = rows.iter().find(|r| r["type"] == "result").unwrap();
+        let subject = Symbol::new("waiting_queue.WaitingQueue.enqueue").unwrap();
+        let mut log: Value = serde_json::from_slice(&passing_log(result)).unwrap();
+        log["runs"][1]["report"]["steps"] = json!([
+            {"status":"matched", "mismatch_reached":[]},
+            {"status":"mismatched", "mismatch_reached":["waiting_queue.other"]},
+            {"status":"mismatched", "mismatch_reached":[subject.as_str()]}
+        ]);
+        assert!(!trace_qualifies(
+            result,
+            &subject,
+            &serde_json::to_vec(&log).unwrap()
+        ));
+        log["runs"][1]["report"]["steps"][1]["mismatch_reached"] = json!([subject.as_str()]);
+        assert!(trace_qualifies(
+            result,
+            &subject,
+            &serde_json::to_vec(&log).unwrap()
+        ));
+    }
+
+    #[test]
+    fn accepts_the_adapter_live_test_golden_log() {
+        let rows: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../contracts/tests/fixtures/waiting_queue.json"
+        ))
+        .unwrap();
+        let mut result = rows.iter().find(|r| r["type"] == "result").unwrap().clone();
+        let subject = Symbol::new("stubpkg.core.double").unwrap();
+        result["id"] = json!("result-live");
+        result["coverage"]["reached"] = json!([subject.as_str()]);
+        result["coverage"]["gaps"] = json!([]);
+        let log = include_bytes!("../../../adapters/tests/fixtures/normal_run_log.json");
+        assert!(trace_qualifies(&result, &subject, log));
+    }
+
     #[test]
     fn a_stored_status_cannot_replace_checks_or_source_support() {
         let temp = tempfile::tempdir().unwrap();
@@ -321,9 +533,13 @@ mod qualifications {
                     .collect(),
             )
             .unwrap();
-            Review::read(&network, &snapshot, json!({"environment":{}}))
-                .unwrap()
-                .claims[CLAIM]["approval_ready"]
+            let result = rows.iter().find(|r| r["type"] == "result").unwrap();
+            let log = passing_log(result);
+            Review::read(&network, &snapshot, json!({"environment":{}}), |_| {
+                Some(log.clone())
+            })
+            .unwrap()
+            .claims[CLAIM]["approval_ready"]
                 == true
         };
         // The dependency cites code but has no obligation or qualifying result.

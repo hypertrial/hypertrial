@@ -3,6 +3,7 @@ mod confirmation;
 mod graph;
 mod journal;
 mod lineage;
+mod replay;
 mod reproduce;
 mod server;
 
@@ -89,7 +90,9 @@ impl Scope {
         {
             return Err("stored report does not match review pins".into());
         }
-        let mut review = graph::Review::read(&network, &snapshot, report)?;
+        let mut review = graph::Review::read(&network, &snapshot, report, |digest| {
+            store.get_log(digest).ok()
+        })?;
         if !verified.notices.is_empty() {
             review.holds.insert("store_notices".into());
         }
@@ -124,6 +127,7 @@ struct Request {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Operation {
+    ReplayHistory,
     GetGuarantees,
     GetTrustGraph,
     GetEvidence,
@@ -166,18 +170,24 @@ fn handle(scope: &Scope, input: &[u8], owner: Option<&str>) -> Result<Value> {
     use Operation::*;
     if matches!(
         req.operation,
-        GetGuarantees | GetTrustGraph | GetEvidence | ChangeImpact | ChallengeSpecification
+        ReplayHistory
+            | GetGuarantees
+            | GetTrustGraph
+            | GetEvidence
+            | ChangeImpact
+            | ChallengeSpecification
     ) && (req.reason.is_some()
         || req.expected_log.is_some()
         || (claim.is_some()
             && matches!(
                 req.operation,
-                GetGuarantees | GetTrustGraph | ChallengeSpecification
+                ReplayHistory | GetGuarantees | GetTrustGraph | ChallengeSpecification
             )))
     {
         return Err("unexpected read parameters".into());
     }
     let mut data = match req.operation {
+        ReplayHistory => replay::history(scope, &pin)?,
         GetGuarantees => {
             json!({"claims":review.claims,"findings":review.report["findings"],"gaps":review.report["gaps"],"unchecked":review.report["unchecked"],"missing_sources":review.report["missing_sources"],"suspected":review.report["suspected"],"new_checks":review.report["new_checks"],"limits":review.report["limits"],"environment":review.report["environment"],"spent_usd":review.report["spent_usd"],"previous":review.previous})
         }

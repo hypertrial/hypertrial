@@ -272,6 +272,78 @@ fn fingerprint(
 /// Run a deterministic deletion search and an independent final rerun.
 /// A `Code` triage assessment is an input, not an automated truth claim.
 pub fn confirm(req: &Request<'_>) -> Result<Packet, Incomplete> {
+    confirm_inner(req, None)
+}
+
+/// Confirm the same mismatch as a directly linked, stored changed-revision result.
+/// The caller must load the result and log from the verified pinned store.
+pub fn confirm_matching(req: &Request<'_>, stored: &CheckOutcome) -> Result<Packet, Incomplete> {
+    confirm_inner(req, Some(stored))
+}
+
+fn stored_fingerprint(
+    req: &Request<'_>,
+    check: &Check,
+    subject: &hypertrial_contracts::Symbol,
+    stored: &CheckOutcome,
+) -> Result<(usize, Value), Incomplete> {
+    let result = &stored.result;
+    if req.network.get(&result.common.id) != Some(&Record::Result(result.clone()))
+        || !req.network.records().any(|r| matches!(r, Record::Evidences(e) if e.from.id() == &result.common.id && e.to.id() == req.check))
+        || result.common.revision != check.common.revision
+        || result.outcome != RunOutcome::Failed || result.method != Method::Trace
+        || result.artifact != Artifact::Source || !stored.log_matches_result()
+        || stored.log.len() > 16 * 1024 * 1024
+    { return held("stored result does not evidence the selected failed check"); }
+    let log: Value =
+        serde_json::from_slice(&stored.log).map_err(|_| Incomplete("invalid stored log".into()))?;
+    if serde_json_canonicalizer::to_vec(&log)
+        .map_err(|_| Incomplete("stored log serialization failed".into()))?
+        != stored.log
+        || log["format"] != "hypertrial-adapter-log/2"
+        || log["revision"] != check.common.revision.as_str()
+        || log["result"] != result.common.id.as_str()
+        || log["purpose"] != "changed"
+        || log["harness"]["sha256"] != req.environment.harness_sha256.to_string()
+        || log["snapshot"]["tree_sha256"] != req.adapter_tree.to_string()
+    {
+        return held("stored log pins do not match");
+    }
+    let package = subject.as_str().split('.').next().unwrap_or_default();
+    if log["package"] != package {
+        return held("stored package does not match");
+    }
+    let runs = log["runs"]
+        .as_array()
+        .ok_or_else(|| Incomplete("missing stored runs".into()))?;
+    if runs.len() != 3 {
+        return held("missing or duplicate stored run roles");
+    }
+    for (role, trace) in [
+        ("body", &check.body),
+        ("control", &check.failing_control),
+        ("witness", &check.witness),
+    ] {
+        let selected: Vec<_> = runs.iter().filter(|run| run["role"] == role).collect();
+        let document = json!({"format":"hypertrial-trace/2","package":package,"purpose":"changed","steps":trace.steps()});
+        let trace_digest = Digest::of_bytes(
+            &serde_json::to_vec(&document)
+                .map_err(|_| Incomplete("trace serialization failed".into()))?,
+        );
+        if selected.len() != 1
+            || selected[0]["image_id"] != req.environment.image_id
+            || selected[0]["trace_sha256"] != trace_digest.to_string()
+            || selected[0]["outcome"] != selected[0]["report"]["outcome"]
+            || selected[0]["runner"]["stdout_truncated"] != false
+            || selected[0]["runner"]["stderr_truncated"] != false
+        {
+            return held("stored run pins or output are incomplete");
+        }
+    }
+    fingerprint(check, &log, subject)
+}
+
+fn confirm_inner(req: &Request<'_>, stored: Option<&CheckOutcome>) -> Result<Packet, Incomplete> {
     if req.triage.category != Category::Code {
         return held("triage is not a code failure");
     }
@@ -304,6 +376,9 @@ pub fn confirm(req: &Request<'_>) -> Result<Packet, Incomplete> {
     {
         return held("repeated steps are not supported");
     }
+    let recorded = stored
+        .map(|outcome| stored_fingerprint(req, check, claim.subject(), outcome))
+        .transpose()?;
     let mut used_ids = BTreeSet::new();
     let mut used_nonces = BTreeSet::new();
     let (original, initial_log) = run(
@@ -318,6 +393,12 @@ pub fn confirm(req: &Request<'_>) -> Result<Packet, Incomplete> {
         return held("original check does not fail");
     }
     let (failure_index, expected) = fingerprint(check, &initial_log, claim.subject())?;
+    if recorded
+        .as_ref()
+        .is_some_and(|fingerprint| fingerprint != &(failure_index, expected.clone()))
+    {
+        return held("fresh failure does not match the stored mismatch");
+    }
     let mut current = check.clone();
     let mut calls = 1;
     let mut i = failure_index + 1;
@@ -374,7 +455,7 @@ pub fn confirm(req: &Request<'_>) -> Result<Packet, Incomplete> {
         &serde_json_canonicalizer::to_vec(&records)
             .map_err(|_| Incomplete("network serialization failed".into()))?,
     );
-    let payload = json!({"network_records_sha256":records_digest,"format":"hypertrial-confirmation/1","claim":claim,"network_revision":check.common.revision,"snapshot":req.snapshot.digest(),"adapter_tree":req.adapter_tree,"harness":req.environment.harness_sha256,"image":req.environment.image_id,"triage":{"category":"code","evidence":req.triage.evidence},"original_check":check,"minimized_check":current,"original_result":original.result,"original_log":initial_log,"fresh_result":fresh.result,"fresh_log":final_log,"fingerprint":expected,"runs":calls,"reviews":[]});
+    let payload = json!({"network_records_sha256":records_digest,"format":"hypertrial-confirmation/1","claim":claim,"network_revision":check.common.revision,"snapshot":req.snapshot.digest(),"adapter_tree":req.adapter_tree,"harness":req.environment.harness_sha256,"image":req.environment.image_id,"triage":{"category":"code","evidence":req.triage.evidence},"stored_result":stored.map(|o| &o.result),"stored_log":stored.map(|o| serde_json::from_slice::<Value>(&o.log)).transpose().map_err(|_| Incomplete("invalid stored log".into()))?,"original_check":check,"minimized_check":current,"original_result":original.result,"original_log":initial_log,"fresh_result":fresh.result,"fresh_log":final_log,"fingerprint":expected,"runs":calls,"reviews":[]});
     let bytes = serde_json_canonicalizer::to_vec(&payload)
         .map_err(|_| Incomplete("packet serialization failed".into()))?;
     let digest = Digest::of_bytes(&bytes);

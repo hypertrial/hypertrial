@@ -58,8 +58,19 @@ def call(i, operation="get_guarantees", *, ok=True, tree=None, network=None, **r
     return d
 
 
+call(0, "replay_history", reason="write", ok=False)
+call(0, "replay_history", network="b" * 64, ok=False)
 for i, revision in enumerate(revs):
     report = call(i)
+    replay = call(i, "replay_history")["data"]
+    assert replay["basis"] == "stored_reports_only" and replay["rerun"] is False
+    assert replay["older"] is None
+    assert [e["revision"] for e in replay["entries"]] == revs[: i + 1]
+    assert [e["network"] for e in replay["entries"]] == [head(k) for k in range(i + 1)]
+    assert [e["findings"] for e in replay["entries"][1:]] == [
+        entry["findings"] for entry in summary[:i]
+    ]
+    assert all(r not in json.dumps(replay) for r in revs[i + 1 :])
     data = report["data"]
     if i:
         assert data["previous"] == dict(network=head(i - 1), revision=revs[i - 1])

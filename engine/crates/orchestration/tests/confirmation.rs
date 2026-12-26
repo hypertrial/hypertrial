@@ -244,3 +244,76 @@ fn refuses_an_unrelated_claim_check_pair() {
     assert!(confirm(&f.request(&runner)).is_err());
     assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn stored_mismatch_must_match_the_fresh_run() {
+    use hypertrial_orchestration::confirmation::confirm_matching;
+    let mut f = Fixture::new();
+    let runner = Runner::new(None);
+    let Record::Check(check) = f.network.get(&f.check).unwrap() else {
+        panic!()
+    };
+    let Record::Claim(claim) = f.network.get(&f.claim).unwrap() else {
+        panic!()
+    };
+    let input = CheckInputs {
+        result_id: RecordId::new("stored-result").unwrap(),
+        revision: check.common.revision.clone(),
+        nonce: "stored".into(),
+        subjects: vec![claim.subject().clone()],
+        purpose: hypertrial_contracts::Purpose::Changed,
+    };
+    let mut stored = runner.run_check(&f.snapshot, check, &input).unwrap();
+    let mut log: Value = serde_json::from_slice(&stored.log).unwrap();
+    log["purpose"] = json!("changed");
+    for (i, trace) in [&check.body, &check.failing_control, &check.witness]
+        .into_iter()
+        .enumerate()
+    {
+        let document = json!({"format":"hypertrial-trace/2","package":"waiting_queue","purpose":"changed","steps":trace.steps()});
+        log["runs"][i]["trace_sha256"] =
+            json!(Digest::of_bytes(&serde_json::to_vec(&document).unwrap()));
+    }
+    let install = |f: &mut Fixture, stored: &mut CheckOutcome, log: &Value| {
+        stored.log = serde_json_canonicalizer::to_vec(log).unwrap();
+        stored.result.log_digest = Digest::of_bytes(&stored.log);
+        let mut records: Vec<_> = f
+            .network
+            .records()
+            .filter(|r| r.id() != &stored.result.common.id && r.id().as_str() != "stored-evidence")
+            .cloned()
+            .collect();
+        records.push(Record::Result(stored.result.clone()));
+        records.push(Record::from_value(&json!({"type":"evidences","id":"stored-evidence","revision":stored.result.common.revision,"provenance":"engine","from":stored.result.common.id,"to":f.check})).unwrap());
+        f.network = Network::new(records).unwrap();
+    };
+    install(&mut f, &mut stored, &log);
+    assert!(confirm_matching(&f.request(&Runner::new(None)), &stored).is_ok());
+
+    log["runs"][0]["report"]["steps"][2]["call"]["value"] = json!("different");
+    install(&mut f, &mut stored, &log);
+    assert!(confirm_matching(&f.request(&Runner::new(None)), &stored).is_err());
+
+    log["runs"][0]["report"]["steps"][2]["call"]["value"] = json!("wrong");
+    log["runs"][0]["report"]["steps"][2]["status"] = json!("matched");
+    log["runs"][0]["report"]["steps"][2]["last_mismatch"] = Value::Null;
+    log["runs"][0]["report"]["steps"][1]["status"] = json!("mismatched");
+    log["runs"][0]["report"]["steps"][1]["last_mismatch"] = json!(1);
+    install(&mut f, &mut stored, &log);
+    assert!(confirm_matching(&f.request(&Runner::new(None)), &stored).is_err());
+
+    stored.log.push(b' ');
+    assert!(confirm_matching(&f.request(&Runner::new(None)), &stored).is_err());
+
+    install(&mut f, &mut stored, &log);
+    let records: Vec<_> = f
+        .network
+        .records()
+        .filter(|r| r.id().as_str() != "stored-evidence")
+        .cloned()
+        .collect();
+    f.network = Network::new(records).unwrap();
+    let runner = Runner::new(None);
+    assert!(confirm_matching(&f.request(&runner), &stored).is_err());
+    assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+}
