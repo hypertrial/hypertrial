@@ -706,6 +706,12 @@ What limits it:
 - *What would make us drop the idea:* with the set that decides, fewer than 4 of the 8 defects shown, or one false finding or more. Half is the same line as the one for the engine in the rule above. Then the recommendation is to stop building the engine and keep the plain read, at about $0.06 a change on code of this size.
 - *If it passes,* the next step is a small paid test, put to the owner first: the plain read finds, and the engine keeps a check for what it found.
 
+**Changed on 2026-12-26, before any run.** The owner approved the test that day ("Yes, free test"). While it was being prepared, the operator found that the engine cannot make the half with the 23 kept checks. `revise` runs only the checks in the network of the commit that `--base` names. The 23 are in the network of the changed code of `fix-3`, which was given as a folder and so has no commit to name. So checks that the engine keeps from a review of a folder cannot be used by any later review.
+
+- The 10 runs with the 40 stored checks are made as written above. The engine is not changed for this test.
+- *If they show at least 4 of the 8 defects and give no false finding,* the test is passed on them alone.
+- *Otherwise it is not passed, and kept checks stay untested.* To test them, the engine would first need a change that lets it reuse them. The owner decides whether that is worth it or whether the engine stops.
+
 Set B stays unopened. Phase 2B and the later phases do not start: [the plan](v2-plan.md) says that nothing else starts until the new checks for changed code pass, and they have not. The $2.91 left of the $5.00 is not spent.
 
 **Next decision, the owner's:** whether to run the free test, or to stop the engine now. How the test was made and marked is in [`v2-phase-2-evidence.md`](v2-phase-2-evidence.md#the-harder-practice-test).
