@@ -770,7 +770,7 @@ The owner stopped the work here on 2026-12-26, to move it to another tool. Nothi
 
 Set B stays unopened. Phase 2B and the later phases do not start: [the plan](v2-plan.md) says that nothing else starts until the new checks for changed code pass, and they have not. The $2.91 left of the $5.00 for the harder test is not spent. The $1.50 would be a new approval.
 
-**Next decision, the owner's:** whether to make this last test, or to stop the engine now. How the tests were made and marked is in [`v2-phase-2-evidence.md`](v2-phase-2-evidence.md#the-harder-practice-test).
+**Next decision, the owner's:** whether the engine work stops, once the ten free runs are made and marked. The work moves to Codex first, see [the handoff](v2-handoff.md). How the tests were made and marked is in [`v2-phase-2-evidence.md`](v2-phase-2-evidence.md#the-harder-practice-test).
 
 **Set B replaces set A for the next gate** (owner's decision, 2026-12-25, given while the five runs above were going and before any of their findings was marked). The marking rule changed after set A's results were in. Set A's results stay on record. No engine run on set B is made before the owner has seen its plan and price and said yes to them.
 
