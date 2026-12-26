@@ -6,7 +6,7 @@ Detailed evidence for the results in [`v2-phase-2.md`](v2-phase-2.md), from 2026
 
 Made and marked on 2026-12-26. The rule was fixed at `06296db6`. One sentence on reads that are never made, and one on up to three reads side by side, were added at `f3648d62`, before the first read.
 
-**The reads.** `hypertrial-one-shot` on `gpt-6.1-terra` at `xhigh`, the same program and prompt as the 36 reads of set A. All 15 ended with exit 0 and a review, in 3 min 47 s. None was repeated. The script found the changed file and the diff in what each read sent. The limit was $0.51 a read and $2.00 in all.
+**The reads.** `hypertrial-one-shot` on `gpt-6.1-terra` at `xhigh`, the same program and prompt as the 36 reads of set A. All 15 ended with exit 0 and a review, in 3 min 47 s. None was repeated. The script found the changed file and the diff in what each read sent. Beside them went the project's Python files, its tests, README, agent instructions and decision records, as for set A. A reviewer and a verifier each found, before the first read, that every workspace holds the practice code at `246b8b2f` and exactly one of the five changed versions that the engine got. The reviewer read the five diffs and found no hint at the defect in them. The limit was $0.51 a read and $2.00 in all.
 
 | Defect | Reads that detect | Untrue claims | Cost of the three |
 | --- | --- | --- | --- |
@@ -18,7 +18,7 @@ Made and marked on 2026-12-26. The rule was fixed at `06296db6`. One sentence on
 
 No report was flagged and none left it open whether the change is a break, so the totals with and without flagged reports are the same.
 
-**The marks.** Two judges, each alone, marked every report from a sheet in a mixed order. They had not worked on the engine, and their brief closed the engine's results to them. They had the writer's description of each defect, and were told to take nothing from it to complete a report. They agree on all marks, so no third judge was needed. Both ran the claims about behaviour in the VM.
+**The marks.** Two judges, each alone, marked every report from a sheet in a mixed order. They had not worked on the engine, and their brief closed the engine's results to them. They had the writer's description of each defect, and were told to take nothing from it to complete a report. They agree on all marks, so no third judge was needed. Both reported to the orchestrator that they ran every claim about behaviour in the VM. The points below on how they worked also come from those reports.
 
 - Both called the same 3 marks hard. The three reports on defect 3 also say that one `dequeue` now takes time that grows with the number of items. Averaged over calls the cost stays constant, but the project's decision 0001 asks for removals in constant time. Both counted the claim as true. If it were untrue, there would be 3 untrue claims and the same detections.
 - One judge read the five descriptions together, after its own notes on all cases, and not one at a time as the brief says.
@@ -26,6 +26,8 @@ No report was flagged and none left it open whether the change is a break, so th
 - The orchestrator read the marks and notes after both sets were frozen and compared. It wrote the result.
 
 **The checks beforehand.** The run script and the marking files were reviewed before the first read. The review found three faults of the run script after an interrupt, a crash or a changed limit. They were fixed by taking out restarts, and the second review was clean. A verifier accepted the setup and the limit. The second review of the marking files asked for two changes. One was about restarts, which no longer exist. The other was the missing rule for reads that are never made, which was then written down. No script was changed after the first read.
+
+**The review of this text.** One independent review checked the text, the numbers and the digests, except that of the program. It found no main number and no conclusion wrong. What it asked for was changed, and by the owner's rule of 2026-12-26 for document-only changes there was no second review.
 
 | File | SHA-256 |
 | --- | --- |
