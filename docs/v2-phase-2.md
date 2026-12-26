@@ -689,7 +689,7 @@ What limits it:
   - The writer and the checker had missed the faults of 5 and 11.
 - All 12 changes depart from decision 0001, which describes how items are stored and how the capacity is checked: 11 store the items in another way, and change 9 replaces the check. The reads got that decision, the README and the tests, as in the 15 reads above. So a report can truly say of any of the 12 that a document is no longer followed.
 - What the 12 reads do show: a plain read raised an alarm on every change it got here. Whether a change is sound cannot be told from the fact that a read complains, only from what it says.
-- **A pattern in the set.** All 8 defects have a private helper method and only 1 of the 4 harmless changes has one. The checker refused the set for this at first (see the evidence). It cannot explain the result: a read counts only if it names the wrong behaviour and how to reach it.
+- **A pattern in the set.** All 8 defects have a private helper method and only 1 of the 4 harmless changes has one. The checker refused the set for this at first (see the evidence). A read that sees a helper method may look harder at that code and so find more of the defects, and this set cannot rule that out. A helper method alone does not make a read count: the read must name the wrong behaviour and how to reach it.
 - The code is one small class that fits in one request. Nothing is learned about larger code.
 - All 12 changes are plain rewrites of that class, so a reader has reason to look hard at each. A small defect inside a large ordinary change may be harder to see.
 
@@ -701,9 +701,9 @@ What limits it:
 **Recommended: one free test of the kept checks, and no other engine work until it is in.** It may well fail, but it costs no money and settles the last use that can be tested for free.
 
 - *The runs.* `revise` without a model, with the engine at `84a69b11`, on the 8 defects and on changes 2 and 6. Each runs twice: with the 40 checks of the stored base, and with those plus the 23 that the practice run on the harmless change 3 kept on 2026-12-25 (`fix-3`). That is 20 runs of about 3.5 minutes in the VM.
-- *A defect is shown* when at least one finding is true, describes what the defect changed and presents it as a break, by the rule of the five practice defects. `step_changed` counts here, which favours the engine. Two agents mark, and a third settles. The better of the two sets of checks decides.
+- *A defect is shown* when at least one finding is true, describes what the defect changed and presents it as a break, by the rule of the five practice defects. `step_changed` counts here, which favours the engine. Two agents mark, and a third settles. The set of checks that shows more of the 8 defects decides. If both show the same number, the one with fewer false findings decides. Both totals are published.
 - *A false finding* is any `behavior_changed` or `step_changed` on change 2 or 6, unless the markers find that it is true and that a caller can see it in ordinary use.
-- *What would make us drop the idea:* fewer than 4 of the 8 defects shown, or one false finding. Half is the same line as the one for the engine in the rule above. Then the recommendation is to stop building the engine and keep the plain read, at about $0.06 a change on code of this size.
+- *What would make us drop the idea:* with the set that decides, fewer than 4 of the 8 defects shown, or one false finding or more. Half is the same line as the one for the engine in the rule above. Then the recommendation is to stop building the engine and keep the plain read, at about $0.06 a change on code of this size.
 - *If it passes,* the next step is a small paid test, put to the owner first: the plain read finds, and the engine keeps a check for what it found.
 
 Set B stays unopened. Phase 2B and the later phases do not start: [the plan](v2-plan.md) says that nothing else starts until the new checks for changed code pass, and they have not. The $2.91 left of the $5.00 is not spent.

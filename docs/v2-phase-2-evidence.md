@@ -73,7 +73,7 @@ Made and marked on 2026-12-26. The rule was fixed at `29ebc69f`, before the 12 c
 
 **The marks.** Two judges, each alone, marked every report from a sheet in a mixed order. They agree on all 144 marks (36 reports with 4 fields each), so no third judge was needed. Neither had worked on the engine. By their own reports they ran about 79 and about 75 of the claims in the VM, called 16 and 9 marks hard, and did not use the project instructions and notes that the app showed them. Both are the same kind of model and may share a mistake.
 
-**The orchestrator** opened no change, report or mark before the marks were frozen and compared. There is one deviation from the rule: before the reads, the checker's first answer named the point on which the first change 6 failed, and so showed the orchestrator that number 6 was a harmless one. Its message to the writer, who knew this, repeated it. No judge was told. The orchestrator marked nothing and wrote the result.
+**The orchestrator** opened no change, report or mark before the marks were frozen and compared. There is one deviation from the rule: before the reads, the checker's first message to the orchestrator said that number 6 failed the point that only the harmless changes have to meet, and so gave away its kind. The orchestrator opened the checker's evidence file, which lists all kinds, only after the marks were compared. Its message to the writer, who knew this, repeated it. No judge was told. The orchestrator marked nothing and wrote the result.
 
 **The checks beforehand.** The scripts were reviewed twice and then verified. The verifier refused the start three times, each time on a small point: twice on the wording of the rule on the third judge, and once because file times in the prepared folders followed the numbering of the changes. A read cannot see file times. All were fixed before the first read.
 
@@ -81,15 +81,15 @@ Made and marked on 2026-12-26. The rule was fixed at `29ebc69f`, before the 12 c
 | --- | --- |
 | Program `hypertrial-one-shot` | `ec9cb8f2f16f20b335ae6b6dfd02ab36a7cc92a5ed39f84d2b6b2b142f1dc8ce` |
 | Prompt | `28d12aefc023d3624bc84fc7c4d0bb2159f026cf3a665e1d49c2e42ab6142d8d` |
-| The 12 changes with their notes (from inside the folder, the SHA-256 of the `shasum -a 256` list of all files in `LC_ALL=C` order of their paths) | `d78611448fade265d1ab9437fa8b52bc0b317f7d0297327ca3cf244b80d2936a` |
+| The 12 changes with their notes (inside `hard/private/given`: `find . -type f \| LC_ALL=C sort \| xargs shasum -a 256 \| shasum -a 256`) | `d78611448fade265d1ab9437fa8b52bc0b317f7d0297327ca3cf244b80d2936a` |
 | Prepared workspaces (list of digests) | `13fdb425564c1a5c78bb63982a4444274cd1779b3b242a4c9d3a79332613fbd6` |
 | Run script, first 26 reads (kept as `check/run_reads-first-26.py`) | `b587d2a2b521920283c8af0e18faad1236563c66f37e7687120826cccea9a06a` |
 | Run script, last 10 reads | `5e08b248a802cf4e8dbb4d3127feae372400826181cf1c8f8daba4b3daf82913` |
-| Marking rule given to the judges (`marking-rule.md` in a judge's folder) | `2601b07f1aa177bb093bb4e6a1ddfbe72314fe8222f1951a07f923e970b3dbc9` |
+| Marking rule given to the judges (`hard-marking/judge-1/marking-rule.md`) | `2601b07f1aa177bb093bb4e6a1ddfbe72314fe8222f1951a07f923e970b3dbc9` |
 | Sheet | `762f08dd157f55679bbe09fef939c16e5bc9d009ff9be64bb8527948af04cdb4` |
 | Marks of the first judge | `a55e3478aa998d6bf5638b1428ac0cdf9687aeda5e218c98cc789cdb0b64c34e` |
 | Marks of the second judge | `f1044eb33e5c872a513c08104923da1e4cda6865114657a4d2aa0c8215416139` |
 | Script that makes the sheet and the totals | `6f3af18cf5f25c701dc5dd710ab220da27f3d3127a603372ed1fe22a6f7b8859` |
 | Totals | `31f027a761529a7ff97cf031c585588240649a3a2df3bfa778b72cf4c153bbd8` |
 
-**The review of this text.** One independent review rebuilt every main number from the marks, the map and the logs, and found them right. It found the first version wrong or too strong in what it said about the harmless changes, the pattern in the set, what the test says about the engine, and the stored checks (it had said 2 of 5 without saying that this counts `step_changed`). These were corrected, and the reviewer looked at the changed lines once more.
+**The review of this text.** One independent review rebuilt every main number from the marks, the map and the logs, and found them right. It found the first version wrong or too strong in what it said about the harmless changes, the pattern in the set, what the test says about the engine, and the stored checks (it had counted defect 1 as shown by them, without saying that the seven `behavior_changed` findings on it were marked untrue in the paid run). These were corrected. The reviewer looked at the changed lines once more and asked for five smaller corrections. Four were made as asked. The fifth, on what the orchestrator had seen, did not match the message it got, and that sentence was made clearer instead. By the owner's rule for document-only changes there was no third review.
