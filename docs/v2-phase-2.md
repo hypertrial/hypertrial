@@ -745,6 +745,8 @@ What limits it:
    - If the paid review ends with exit 0, whatever it kept is used, also when it stopped at its limit. If it kept no check, the test is not passed. With any other exit, whatever the cause, the test stops and goes to the owner with what was spent. Nothing more is paid without a new yes. For the ten runs without a model, the free test's rule for a stopped series holds.
    - These will be new checks, not the 23 of part 1. A pass in part 1 shows only that checks of this kind can catch such defects, not that the new ones will.
 
+**Result of part 1 (2026-12-26, before part 2 began): passed, exactly at the line.** The 23 kept checks caught 4 of the 8 defects (3, 7, 9 and 12) and none failed on harmless change 2 or 6. Every check gave a result. Defects 7 and 9 were each caught by one check only. Defects 1, 4, 8 and 10 were not caught. No check that caught a defect uses `assign`, so the limit named above does not touch the result. The 40 stored checks had caught none of the 8. Cost: $0.
+
 *What a pass would mean:* that checks kept from the review of a harmless change can catch later defects in the same code. It would be practice evidence only, on one small package and on defects we already know. The plain read found all 8 of them for about $0.06 a change, so a pass would give the engine a place beside the read, not instead of it.
 
 *If either part fails,* the recommendation is to stop building the engine and keep the plain read.
