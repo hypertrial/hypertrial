@@ -199,7 +199,7 @@ Every follow-up that the Claude sessions had written down for the engine was che
 
 **Tests that are missing or weak:** exit 3 together with a repair notice; the bare replay stop line; Claude's 1,200 s retry deadline; a slow container kill in the fake Docker; both replies malformed in `repair_malformed`; half a character at the end of a streamed read that did not fail; the reservation figure that `model/README.md` quotes. The schema copy `CHECKS_SCHEMA` in `model/src/schema.rs` has drifted from the real one. Credential tests leave files in the temporary folder. `a_timeout_kills_the_container_and_removes_it` failed once under load, before the runner tests were made serial.
 
-**Not seen live yet:** a `revise` that stops, a failed sign-in during `revise`, and a real question from Sources Disagree in `revise`.
+**Not seen live yet, by the records:** a failed sign-in during `revise`, a cut-off pair handled by O106, and a question from Sources Disagree in a `revise` report (O107).
 
 **Text that is out of date or unclear:**
 
