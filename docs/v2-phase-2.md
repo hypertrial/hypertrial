@@ -732,7 +732,7 @@ What limits it:
 
 **A route to kept checks without an engine change.** The rule above said that the engine would first need a change to reuse them. For the 23 of `fix-3` that holds, because they were kept from a folder. For new ones it does not: `revise` can start from a *commit* that was itself revised. This was tried without a model. The harmless practice change behind `fix-3` was committed and revised, and then the easier defect 1 was revised with that commit as the base. Both runs ended with exit 0, and the second gave the same 8 findings as on the original code. No check was kept in this try. That a later `revise` also runs newly kept checks follows from the engine's code, but no run has shown it.
 
-**Proposed to the owner: one last small test of kept checks, in two parts.** Nothing of it is built or run, and no engine code changes. "The harmless base change" is the practice change behind `fix-3` (revision `c3260081ee46`), not number 3 of the harder test. "The ten changes" are those of the free test: defects 1, 3, 4, 7, 8, 9, 10 and 12, and harmless changes 2 and 6.
+**Proposed to the owner: one last small test of kept checks, in two parts.** This was written before any of it was built or run. The owner approved it on 2026-12-26. No engine code changes. "The harmless base change" is the practice change behind `fix-3` (revision `c3260081ee46`), not number 3 of the harder test. "The ten changes" are those of the free test: defects 1, 3, 4, 7, 8, 9, 10 and 12, and harmless changes 2 and 6.
 
 1. *First, for $0: do the 23 checks of `fix-3` catch these defects at all?* A small script, not the engine, runs them on the ten changes. It uses the image and the harness of the engine's own runs (image `ca0acbce…`, harness `79f883d7…`), and its digest is recorded before it touches any of the ten.
    - *The script counts only if it repeats what the engine recorded,* check by check: the 40 stored checks on defect 1 of the five easier ones (revision `0929242b3cf8`; 16 fail: `chk-0016` to `chk-0024`, `chk-0032` and `chk-0034` to `chk-0039`); the 20 checks kept by `fix-2` on the planted bug of that run (revision `6571364735bb`; 6 fail: `chk-0042`, `chk-0043`, `chk-0052`, `chk-0054`, `chk-0060` and `chk-0064`); and the 23 of `fix-3` on the original and on the harmless base change (none fails). The kept checks have two kinds of step that the stored ones do not: `repeat` (20 of the 20, and 22 of the 23) and `assign` (2 and 3). *A limit:* no recorded failure is of a check with `assign`, so for those 3 of the 23 the comparison shows only that they pass where they should.
@@ -746,6 +746,23 @@ What limits it:
    - These will be new checks, not the 23 of part 1. A pass in part 1 shows only that checks of this kind can catch such defects, not that the new ones will.
 
 **Result of part 1 (2026-12-26, before part 2 began): passed, exactly at the line.** The 23 kept checks caught 4 of the 8 defects (3, 7, 9 and 12) and none failed on harmless change 2 or 6. Every check gave a result. Defects 7 and 9 were each caught by one check only. Defects 1, 4, 8 and 10 were not caught. No check that caught a defect uses `assign`, so the limit named above does not touch the result. The 40 stored checks had caught none of the 8. Cost: $0.
+
+**Part 2 so far (2026-12-26): the paid part is done, the ten free runs are not started.** There is no result yet on whether the new checks catch the defects.
+
+| The one paid review of the harmless base change, as a commit | |
+| --- | --- |
+| Time | 18:38:23 to 19:09:04, 30 min 40 s |
+| End | exit 0, `verify` clean, not stopped early, no failed call (18 of 18 succeeded) |
+| Cost | $0.590431 of the $1.50 |
+| Checks kept, dropped, not expressible | 25, 1, 5 |
+| Findings on the harmless base change | 0 |
+
+- *What is left:* `ten.sh ten` in the evaluator's folder `measure-revise/kept-commit/` runs the 40 stored and the 25 new checks on the ten changes, for $0 and in about an hour, one run at a time and with nothing else in the VM. Then two agents mark, and a third settles, by the rule above. The paid review is not repeated.
+- `paid.sh` and `ten.sh` were reviewed by reading only. The permission check had blocked the operator's stand-in tests, and the owner chose to start without them. `ten.sh` has never run.
+- *Files* (SHA-256): `paid/paid.json` `60f71d623cb6464f6fb7ffade10c4af348148a77e5b393f4532cd9b8c243cd45`, `paid/result.json` `9c701773132b84e7d94626521204e344f2cf8ec2dca115cfd3284742393fc183`, `paid.log` `344ba28f070f929690241de1818b4c70df7f7a3cef5b531b52301c189edf2266`, the store `paid/state` `0fe373e9aa4e610b8228355f8e8efbce03ad8dc70a44fe7c3553fdacbbafb824` (as `free.py` counts it), the reviewed commit `85cea6f91288533ae583b69814986456d9eb6a30`, `paid.sh` `1ba3ea101eb587130fb4a509112bd8b5286847388366ca8fb3e8fdba083e7598`, `ten.sh` `3eb47fd8ac1169c4003b1a830402a074d6cbf42fd4b63ef05c964ed498ccc329`; for part 1, `kept23/ten.json` `a295683c0af92bddfc309f6157b88ee912dbaea94c7ed538764f5ee05cad9b11`.
+- *Spend so far:* $21.361133 of OpenAI credit and $18.157914 of Claude API credit in Phase 2A, $39.519047 together.
+
+The owner stopped the work here on 2026-12-26, to move it to another tool. Nothing on this branch after `c574b4e9` has had its independent review as a document yet.
 
 *What a pass would mean:* that checks kept from the review of a harmless change can catch later defects in the same code. It would be practice evidence only, on one small package and on defects we already know. The plain read found all 8 of them for about $0.06 a change, so a pass would give the engine a place beside the read, not instead of it.
 
