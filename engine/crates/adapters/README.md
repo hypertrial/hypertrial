@@ -641,3 +641,19 @@ cargo test --locked -p hypertrial-adapters --test live -- --ignored --test-threa
 `HYPERTRIAL_RUNNER_COLIMA` is the absolute path of the `colima` binary, `/opt/homebrew/bin/colima` when it is unset. `colima` calls
 `limactl`, so the folder that holds it must be on `PATH`. Without the first two variables the live tests fail; they do not
 skip. Only the tests on the real target need the third.
+
+## Lean development trial
+
+Run `cargo run --offline --locked -p hypertrial-adapters --example queue_proof -- sha256:…` from `engine/` with the local image ID from the pinned Lean 4.35.0 image build. The caller is responsible for selecting the trusted image. No key, model, registry, host Lean process or target checkout is involved. Run this trial alone on the Hypertrial Colima runner.
+
+The example uses a synthetic model. The same `enqueueSize` definition checks the observed sizes after three insertions and appears in a theorem for all starting sizes at or below capacity. A full queue supplies a witness. An unconditional increment provides a false-capacity control. The example also attempts an invalid size trace and requires its rejection. No target implementation is proved.
+
+The parser, export helper and axiom audit in `src/lean/` come from the project's v1 `proof_lean.py` at b4586260. Inputs are further restricted to a fixed model, theorem and a closed list of proof lines. The runner gets a new snapshot for each stage, with no code from earlier steps except the required object or export. Step receipts include input, output and log digests. Compare the image, checker, model, policy and challenge pins before reusing any evidence. An error at any step leaves the proof unavailable.
+
+The trial format is provisional. It does not certify owner acceptance, image provenance, model-to-implementation correspondence or deployment. The test double exercises failure paths and cannot establish proof correctness.
+
+## Synthetic Go toolchain trial
+
+Build `go/Dockerfile` as the only file in the Docker build context, targeting Linux ARM64 in the existing Hypertrial VM. Select its immutable local image ID. From `engine/` run `cargo run --locked --offline -p hypertrial-adapters --example go_trial -- sha256:…`. The runner mounts only the fixed synthetic package and overlay. No host Go compiler, target-supplied scripts or network are needed during execution.
+
+The overlay exercises a private method on a bounded queue, its error return and a final state check. The witness must reach capacity. The negative control must fail at the assertion about the extra item. Function coverage is aggregate over the trace. The cold and warm compilations share one container's temporary build cache. Each independent run starts cold. The receipt reports cgroup peak memory for the container and scratch usage at the end. The harness reports no result for arbitrary targets and never approves a claim. This experiment does not establish performance on scheduler or Iceberg-Go.

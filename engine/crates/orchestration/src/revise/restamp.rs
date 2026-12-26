@@ -10,8 +10,8 @@ use std::collections::BTreeSet;
 ///
 /// - The revision is the new one. A claim keeps its status: the status rule (decision's `corroborate_all`) judges every
 ///   claim at the new revision and writes the status it returns, so a corroborated claim is not reset here.
-/// - A source's content digest is the digest of its whole file in `snapshot`. Its lines are kept. A source in `missing`
-///   keeps the digest it had, because its file or its lines are not in `snapshot`; the report lists it.
+/// - A source's content digest is the digest of its whole file in `snapshot`. Its lines are kept. An unavailable or changed
+///   source retains its original digest so later passing checks cannot silently renew its support.
 ///
 /// Fails with [`ReviseError::Internal`] when a source that is not in `missing` has no file in `snapshot`, and for a result,
 /// which is never re-stamped.

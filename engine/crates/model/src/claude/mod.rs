@@ -41,6 +41,29 @@ pub struct ClaudeProvider {
     resolve: Resolve,
 }
 
+/// Encodes the exact request body without credentials or a network connection.
+pub fn encode_claude(request: &Request) -> Result<Vec<u8>, ProviderError> {
+    let messages: Vec<Value> = request.messages.iter().map(message_value).collect();
+    let mut body = json!({
+        "model": request.model.as_str(),
+        "max_tokens": request.max_output_tokens,
+        "messages": messages,
+        "stream": true,
+    });
+    if !request.system.is_empty() {
+        body["system"] = Value::from(request.system.as_str());
+    }
+    if let Some(schema) = &request.schema {
+        body["output_config"] = json!({
+            "format": { "type": "json_schema", "schema": schema::strip_unsupported(schema) },
+        });
+    }
+    serde_json::to_vec(&body).map_err(|_| ProviderError::InvalidRequest {
+        status: None,
+        message: "the request cannot be encoded".to_owned(),
+    })
+}
+
 impl ClaudeProvider {
     /// A provider for the Anthropic API at `https://api.anthropic.com`, signed with `key`, with a 300-second limit on the
     /// send and the reply of each attempt.
@@ -138,25 +161,7 @@ impl Provider for ClaudeProvider {
     }
 
     fn encode(&self, request: &Request) -> Result<Vec<u8>, ProviderError> {
-        let messages: Vec<Value> = request.messages.iter().map(message_value).collect();
-        let mut body = json!({
-            "model": request.model.as_str(),
-            "max_tokens": request.max_output_tokens,
-            "messages": messages,
-            "stream": true,
-        });
-        if !request.system.is_empty() {
-            body["system"] = Value::from(request.system.as_str());
-        }
-        if let Some(schema) = &request.schema {
-            body["output_config"] = json!({
-                "format": { "type": "json_schema", "schema": schema::strip_unsupported(schema) },
-            });
-        }
-        serde_json::to_vec(&body).map_err(|_| ProviderError::InvalidRequest {
-            status: None,
-            message: "the request cannot be encoded".to_owned(),
-        })
+        encode_claude(request)
     }
 
     fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, Box<Failure>> {

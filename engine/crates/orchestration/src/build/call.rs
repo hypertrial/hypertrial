@@ -139,6 +139,17 @@ impl Run<'_> {
             }
             return Ok(Asked::Cut);
         }
+        // A lost response may already have been billed. Do not send a new request until its
+        // transfer has been reconciled. Indexed replies above can settle themselves safely.
+        self.environment_ready()?;
+        if let Some(call) = self.store.unsettled_call()? {
+            return Err(Halt::Stop {
+                stage,
+                reason: format!(
+                    "call {call} has an unresolved charge; reconcile it before sending another request"
+                ),
+            });
+        }
         let call = self.next_call()?;
         if request.call != call {
             return Err(Halt::Failed(BuildError::Invariant(format!(
@@ -268,6 +279,16 @@ impl Run<'_> {
                 Err(Halt::Stop {
                     stage,
                     reason: format!("call {call} failed: {CUT_REASON}"),
+                })
+            }
+            Err(ModelCallError::Uncertain { call: echoed, .. }) => {
+                check_echo(&call, &echoed)?;
+                // Do not settle an uncertain transfer: retaining the intent blocks future sends.
+                Err(Halt::Stop {
+                    stage,
+                    reason: format!(
+                        "call {call} has an unresolved charge; reconcile the transfer log before resuming"
+                    ),
                 })
             }
             Err(ModelCallError::NotSent {
@@ -709,7 +730,7 @@ pub(crate) mod tests {
     use crate::prompt::check_review;
     use crate::prompt::checks_change;
     use crate::prompt::{Prompt, Repair};
-    use crate::store::Store;
+    use crate::store::{JournalEntry, Store};
     use hypertrial_contracts::{Cost, RecordId, Revision, Text};
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -780,7 +801,15 @@ pub(crate) mod tests {
         malformed_is_final: bool,
     ) -> Run<'a> {
         let dir = store.run_dir(run).expect("the run directory");
-        let index = Index::open(&dir).expect("the index");
+        let mut index = Index::open(&dir).expect("the index");
+        if index.build().is_none() {
+            index
+                .append(
+                    &dir,
+                    &json!({"kind":"run", "run":run.as_str(), "build":"test", "search":"off"}),
+                )
+                .expect("run entry");
+        }
         Run {
             store,
             models,
@@ -794,6 +823,67 @@ pub(crate) mod tests {
             mismatch: None,
             malformed_is_final,
         }
+    }
+
+    #[test]
+    fn an_unsettled_call_holds_new_requests_until_reconciled() {
+        let (_dir, store) = store();
+        let model = FakeModel::new();
+        model.script("test-stage", reply(json!({"ok": "yes"})));
+        let (checks, nonces) = (FakeStubs::new(), CounterNonce::default());
+        let run = store.allocate_id(IdKind::Run).expect("run");
+        let mut build = open(&store, &run, &model, &checks, &nonces, false);
+        let old_call = RecordId::new("call-run-0001-1").expect("call");
+        build
+            .dir
+            .append_journal(&JournalEntry::Intent {
+                call: old_call,
+                stage: Text::new("test-stage").expect("stage"),
+                worst_case: Cost::from_micro_dollars(2000),
+            })
+            .expect("intent");
+        let request = prompt()
+            .request(build.next_call().expect("next call"))
+            .expect("request");
+        let result = build.ask("test-stage", &request);
+        assert!(
+            matches!(result, Err(Halt::Stop { ref reason, .. }) if reason.contains("unresolved charge"))
+        );
+        assert!(model.requests().is_empty());
+    }
+
+    #[test]
+    fn a_transfer_log_failure_keeps_the_intent_and_refuses_a_second_send() {
+        let (_dir, store) = store();
+        let model = FakeModel::new();
+        model.set_worst_case(Cost::from_micro_dollars(2_000));
+        model.script(
+            "test-stage",
+            Err(ModelCallError::Uncertain {
+                call: RecordId::new("placeholder").expect("id"),
+                reported_cost: Cost::from_micro_dollars(3_000),
+            }),
+        );
+        model.script("test-stage", reply(json!({"ok": "later"})));
+        let (checks, nonces) = (FakeStubs::new(), CounterNonce::default());
+        let run = store.allocate_id(IdKind::Run).expect("run");
+        let mut build = open(&store, &run, &model, &checks, &nonces, false);
+        let first = prompt()
+            .request(build.next_call().expect("next call"))
+            .expect("request");
+        assert!(matches!(
+            build.ask("test-stage", &first),
+            Err(Halt::Stop { .. })
+        ));
+        assert_eq!(build.dir.journal_entries().expect("journal").len(), 1);
+        let second = prompt()
+            .request(build.next_call().expect("next call"))
+            .expect("request");
+        assert!(
+            matches!(build.ask("test-stage", &second), Err(Halt::Stop { ref reason, .. }) if reason.contains("unresolved charge"))
+        );
+        assert_eq!(model.requests().len(), 1);
+        assert_eq!(build.dir.journal_entries().expect("journal").len(), 1);
     }
 
     #[test]

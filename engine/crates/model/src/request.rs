@@ -141,6 +141,10 @@ pub struct InvalidRequest {
 }
 
 impl InvalidRequest {
+    pub(crate) const UNAPPROVED_BODY: Self = Self {
+        reason: "encoded request is outside the approved transfer policy",
+    };
+
     /// What the request got wrong, in a fixed phrase.
     pub fn reason(&self) -> &'static str {
         self.reason

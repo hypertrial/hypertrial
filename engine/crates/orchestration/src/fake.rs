@@ -132,6 +132,10 @@ fn echo(
             charged,
             reason,
         }),
+        Err(ModelCallError::Uncertain { reported_cost, .. }) => Err(ModelCallError::Uncertain {
+            call: request.call.clone(),
+            reported_cost,
+        }),
         Err(ModelCallError::NotSent { reason, .. }) => Err(ModelCallError::NotSent {
             call: request.call.clone(),
             reason,

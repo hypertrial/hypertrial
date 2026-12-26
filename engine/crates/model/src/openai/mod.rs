@@ -54,6 +54,53 @@ pub struct Diagnostics {
     error_code: Option<String>,
 }
 
+/// Encodes the exact request body without credentials or a network connection.
+pub fn encode_openai(request: &Request) -> Result<Vec<u8>, ProviderError> {
+    let schema = request
+        .schema
+        .as_ref()
+        .map(|schema| {
+            let sent = crate::schema::strip_unsupported(schema);
+            strict_schema::check(&sent)
+                .map(|()| sent)
+                .map_err(|reason| ProviderError::InvalidRequest {
+                    status: None,
+                    message: reason.to_owned(),
+                })
+        })
+        .transpose()?;
+    let mut input = Vec::new();
+    if !request.system.is_empty() {
+        input.push(json!({ "role": "developer", "content": request.system }));
+    }
+    for message in &request.messages {
+        let role = match message.role {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+        };
+        input.push(json!({ "role": role, "content": message.content() }));
+    }
+    let mut body = json!({
+        "input": input,
+        "max_output_tokens": u64::from(request.max_output_tokens).saturating_add(REASONING_ALLOWANCE),
+        "model": request.model.as_str(),
+        "prompt_cache_options": { "mode": "explicit" },
+        "reasoning": { "effort": EFFORT },
+        "service_tier": "default",
+        "store": false,
+        "stream": true,
+    });
+    if let Some(schema) = schema {
+        body["text"] = json!({
+            "format": { "type": "json_schema", "name": "answer", "strict": true, "schema": schema },
+        });
+    }
+    serde_json::to_vec(&body).map_err(|_| ProviderError::InvalidRequest {
+        status: None,
+        message: "the request cannot be encoded".to_owned(),
+    })
+}
+
 impl Diagnostics {
     /// The model the reply named.
     pub fn model(&self) -> Option<&str> {
@@ -236,49 +283,7 @@ impl Provider for OpenAiProvider {
     }
 
     fn encode(&self, request: &Request) -> Result<Vec<u8>, ProviderError> {
-        let schema = request
-            .schema
-            .as_ref()
-            .map(|schema| {
-                let sent = crate::schema::strip_unsupported(schema);
-                strict_schema::check(&sent)
-                    .map(|()| sent)
-                    .map_err(|reason| ProviderError::InvalidRequest {
-                        status: None,
-                        message: reason.to_owned(),
-                    })
-            })
-            .transpose()?;
-        let mut input = Vec::new();
-        if !request.system.is_empty() {
-            input.push(json!({ "role": "developer", "content": request.system }));
-        }
-        for message in &request.messages {
-            let role = match message.role {
-                Role::User => "user",
-                Role::Assistant => "assistant",
-            };
-            input.push(json!({ "role": role, "content": message.content() }));
-        }
-        let mut body = json!({
-            "input": input,
-            "max_output_tokens": self.max_output_tokens(request),
-            "model": request.model.as_str(),
-            "prompt_cache_options": { "mode": "explicit" },
-            "reasoning": { "effort": EFFORT },
-            "service_tier": "default",
-            "store": false,
-            "stream": true,
-        });
-        if let Some(schema) = schema {
-            body["text"] = json!({
-                "format": { "type": "json_schema", "name": "answer", "strict": true, "schema": schema },
-            });
-        }
-        serde_json::to_vec(&body).map_err(|_| ProviderError::InvalidRequest {
-            status: None,
-            message: "the request cannot be encoded".to_owned(),
-        })
+        encode_openai(request)
     }
 
     fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, Box<Failure>> {

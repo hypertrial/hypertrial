@@ -1,0 +1,7 @@
+# Local preparation of model requests
+
+A build or revision may stop before an unapproved model request. The maintainer can run the same command with `--model-mode prepare` and the same run pins to write the provider-encoded body to a private file under `STATE/transfer-prepared/TARGET/PROVIDER/MODEL-DIGEST/BODY-DIGEST.json`. Preparation performs no provider calls and reads no credentials. It does not authorize a transfer. The file is create-only, bounded, and its content must hash to its name. Repeating a preparation verifies the existing file. The model path component is a digest rather than user-controlled path text.
+
+The maintainer inspects those exact bytes locally and explicitly adds the digest to the matching target, provider and model policy. A live command with `--resume` repeats the run with the pinned model and inputs. The live gateway re-encodes the request and checks the exact digest. Any change in generated text, source, model, schema or provider produces a different body and needs separate authorization. The stop journal remains settled as not sent. Existing reply records are replayed before preparing a later missing call. No preparation clears an unsettled charge or raises a budget cap.
+
+Test both providers against their production encoders, permissions and malformed paths, repeat preparation and substitution detection, and exercise a prepare, refusal, explicit policy update and resume using test ports only. Tests must not call the Keychain, a real model provider or execute target code on the host.

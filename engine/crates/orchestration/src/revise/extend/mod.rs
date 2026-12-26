@@ -45,6 +45,8 @@ pub struct Extend<'a> {
     pub models: &'a dyn ModelCalls,
     /// The package under review, such as `waiting_queue`.
     pub package: &'a str,
+    /// Cumulative target spending cap, pinned for every resume.
+    pub max_cost: hypertrial_contracts::Cost,
     /// The most obligations asked for (O95). The rest are counted as not asked.
     pub max_new_obligations: usize,
     /// The run of an earlier attempt to resume: one that ended before its commit, or whose head moved without its `complete`
@@ -391,23 +393,22 @@ pub(super) fn logged(run: &Run<'_>) -> Result<Option<Logged>, ReviseError> {
     }))
 }
 
-/// The key of a step (O96): the base revision and network, the changed revision and snapshot, the package and the cap. A
-/// resume whose run was started with another key is refused, so a changed cap changes nothing that is already paid for.
+/// Identifies one revision step by its base, changed snapshot and package. Caps are recorded separately in the run,
+/// so changing one cannot disguise a fresh duplicate and a resume must preserve both caps.
 pub(super) fn key(
     base: &Revision,
     base_network: &Digest,
     changed: &Revision,
     snapshot: &Digest,
     package: &str,
-    cap: usize,
+    _cap: usize,
 ) -> Result<String, ReviseError> {
     let value = json!({
-        "format": "hypertrial-revise/1",
+        "format": "hypertrial-revise/2",
         "base": {"revision": base.as_str(), "network": base_network.to_string()},
         "revision": changed.as_str(),
         "snapshot": snapshot.to_string(),
         "package": package,
-        "max_new_obligations": cap,
     });
     let bytes = serde_json_canonicalizer::to_vec(&value)
         .map_err(|error| ReviseError::Internal(format!("the step key: {error}")))?;
@@ -419,6 +420,7 @@ pub(super) fn key(
 pub(super) fn open<'a>(
     extend: &Extend<'a>,
     base: &Revision,
+    changed: &Revision,
     key: &str,
     checks: &'a dyn CheckRunner,
     nonces: &'a dyn NonceSource,
@@ -429,7 +431,10 @@ pub(super) fn open<'a>(
         checks,
         nonces,
         base,
+        changed,
         key,
+        extend.max_cost,
+        extend.max_new_obligations,
         extend.resume,
     )
     .map_err(|halt| match halt {
@@ -505,6 +510,20 @@ pub(super) fn plan(
     languages: &[&dyn Language],
     logged: Option<&Logged>,
 ) -> Result<Planned, ReviseError> {
+    if let Some(logged) = logged
+        && let Some(stopped) = &logged.stopped
+        && matches!(
+            stopped.stage.as_str(),
+            crate::prompt::claims_inferred::STAGE
+                | crate::prompt::obligations::STAGE
+                | crate::prompt::fidelity::STAGE
+        )
+        && (logged.filled || logged.groups != 0)
+    {
+        return Err(ReviseError::Resume {
+            reason: "a fill-stage stop does not fit a completed fill or finished group".to_owned(),
+        });
+    }
     let input = super::select::Input {
         package: extend.package,
         base,
@@ -739,6 +758,15 @@ pub(super) fn sources(
                 stopped: found.stopped,
                 cut_off: found.out.sources_cut_off,
             };
+            // Do not finalize an incomplete stage. Completed calls remain available for replay.
+            if let Some((stage, reason)) = &log.stopped {
+                return Err(ReviseError::Stopped {
+                    run: run.dir.id().clone(),
+                    stage: stage.clone(),
+                    reason: reason.clone(),
+                    provider: run.models.identity().provider,
+                });
+            }
             let bytes = serde_json_canonicalizer::to_vec(&log)
                 .map_err(|error| ReviseError::Internal(format!("the sources log: {error}")))?;
             let stored = run.store.put_log(&bytes)?;

@@ -400,6 +400,7 @@ pub struct Gateway {
     allow: AllowRule,
     sink: Arc<dyn TransferSink>,
     retry: RetryPolicy,
+    only_presend_retries: bool,
     sleeper: Arc<dyn Sleeper>,
     clock: Arc<dyn MonotonicClock>,
     state: Mutex<State>,
@@ -521,6 +522,7 @@ impl Gateway {
             allow,
             sink,
             retry: RetryPolicy::default(),
+            only_presend_retries: false,
             sleeper: Arc::new(ThreadSleeper),
             clock: Arc::new(SystemMonotonic {
                 origin: Instant::now(),
@@ -544,6 +546,12 @@ impl Gateway {
     /// The same gateway with a different retry policy.
     pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
         self.retry = retry;
+        self
+    }
+
+    /// Restrict automatic retries to failures known to occur before sending any request bytes.
+    pub fn with_presend_retries_only(mut self) -> Self {
+        self.only_presend_retries = true;
         self
     }
 
@@ -684,6 +692,13 @@ impl Gateway {
         if let Err(refused) = self.allow.check(&request.inclusions()) {
             return Err(Box::new(Refusal {
                 error: CallError::NotAllowed(refused),
+                outcome: Outcome::Refused(RefusalReason::NotAllowed),
+                body,
+            }));
+        }
+        if !self.allow.permits_body(&body) {
+            return Err(Box::new(Refusal {
+                error: CallError::InvalidRequest(InvalidRequest::UNAPPROVED_BODY),
                 outcome: Outcome::Refused(RefusalReason::NotAllowed),
                 body,
             }));
@@ -840,8 +855,19 @@ impl Gateway {
                     entry.elapsed_ms = Some(elapsed_ms);
                     entry.cause = Some(error.phrase().to_owned());
                     let seed = jitter_seed(&call.base.call_id, number);
-                    let wait =
-                        self.retry_wait(error.retry(), number, seed, accounted, call.time_limit);
+                    let retry = if self.only_presend_retries
+                        && !matches!(
+                            error,
+                            ProviderError::Transport {
+                                before_send: true,
+                                ..
+                            }
+                        ) {
+                        Retry::Never
+                    } else {
+                        error.retry()
+                    };
+                    let wait = self.retry_wait(retry, number, seed, accounted, call.time_limit);
                     // The next attempt's reservation is taken before this outcome is written, so a retry is never
                     // started without the budget for its worst case.
                     let next = wait.and_then(|_| self.budget.reserve(call.worst).ok());

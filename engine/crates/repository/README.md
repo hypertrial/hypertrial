@@ -66,6 +66,29 @@ an error are shown the same way.
 
 **Minimum Git version: not established.** The crate was tested only with Git 2.54.0. Older versions are untested.
 
+## Go package indexing
+
+The `Go` language is an indexing component, not yet connected to orchestration or a Go execution harness. It uses
+`tree-sitter` 0.25.10 and `tree-sitter-go` 0.25.0, both pinned. Building this crate now needs a C compiler. Parsing
+does not execute target code. Inputs over 1 MiB and parses exceeding the parser progress bound are reported as faults.
+
+- Scan `.go` files for the fixed `linux/arm64` configuration with cgo disabled. Exclude other OS/architecture filename
+  variants, `_test.go`, hidden or underscore directories, `vendor` and `testdata`. Files with `//go:build` or
+  `// +build` expressions are reported as faults until those expressions can be evaluated against a pinned toolchain.
+- Name packages `go` followed by snapshot-relative directory components. An unrepresentable path or identifier is a
+  fault. This namespace is internal to this index, not a Go import path. Collisions with Python modules in a combined
+  index are reported as faults instead of silently selecting a definition.
+- Index top-level functions, named types and methods, including pointer and generic receivers. Go named types use
+  `GoType`, not Python's `Class`. Type aliases and package variables are bindings, not definitions. Missing members
+  of types, interfaces and aliases are uncertain because fields and embedded/promoted methods are not indexed.
+- A syntax fault, cgo import, unsupported constraint or conflicting package clause makes every sibling's symbols
+  unresolved and removes their signatures. The source paths remain visible. Multiple definitions are ambiguous.
+- Signatures retain a SHA-256 digest of each complete source line, including comments and layout, because Go inserts semicolons at line
+  endings. A line shared by declarations belongs to each of them. Go outside-code comparison retains the entire file.
+  This can report extra changes for a comment edit or a shared line. It must not hide a change because lines were merged.
+- A package file exceeding 100,000 definition-by-line comparisons is faulted before signatures are built, bounding
+  both comparison work and retained signature data.
+
 ## Parser choice and its limits
 
 Python is parsed with `rustpython-parser` 0.4.0 (pinned exactly; its AST crate `rustpython-ast` is pinned to the same
@@ -169,8 +192,10 @@ a function is not followed; that is out of scope. A binding inside a block (`if`
 - **Memory.** The size limits above bound each file and each snapshot. Each file is read once per index build.
 - **Empty directories** are not part of a snapshot, and so not of its digest.
 - **Re-export cycles and ambiguity** are reported as unresolved. A re-export chain that runs past the fixed number of hops, or cycles, is `Unresolved::TooManyHops`, not `NoSuchSymbol`.
-- **No language but Python** is implemented. Go is added by implementing `Language` (Phase 5). The `Language` trait
-  scans one file at a time; it does not yet receive the package's file list.
+- **Go execution and integration** are not implemented. The scanner has the conservative limits above; it does not
+  resolve Go imports, type-check packages, evaluate build tags or model generated files. A production caller must not
+  interpret unindexed code as checked. The engine continues to use Python until Go orchestration and a pinned harness
+  are independently verified.
 
 ## What is left to other crates
 

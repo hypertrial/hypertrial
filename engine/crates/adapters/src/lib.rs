@@ -9,7 +9,9 @@
 #![warn(missing_docs)]
 
 mod error;
+pub mod go_trace;
 mod harness;
+pub mod lean;
 mod report;
 mod run;
 mod stub;

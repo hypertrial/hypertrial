@@ -1,0 +1,72 @@
+:root{font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#15273c;--muted:#536578;--line:#dce2eb;--fog:#f5f7fa;--accent:#314bc1;--rust:#983a19}
+*{box-sizing:border-box}
+body{display:grid;grid-template-columns:235px minmax(0,1fr);margin:0;min-height:100vh}
+aside{background:var(--fog);border-right:1px solid var(--line);padding:0 16px 22px;display:flex;flex-direction:column}
+.brand,header{height:77px;display:flex;gap:12px;align-items:center}
+.brand{font-size:21px;font-weight:700;letter-spacing:-.7px;padding:0 12px}
+header{padding:0 5%;border-bottom:1px solid var(--line)}
+header button{margin-left:auto}
+button,input,select{font:inherit;color:inherit;background:white;border:1px solid #b6c2d1;border-radius:6px;padding:8px 14px;min-height:40px}
+button,summary,select{cursor:pointer}
+button{font-weight:550;font-size:14px}
+button:hover,summary:hover{background:var(--fog);color:var(--accent)}
+:focus-visible{outline:3px solid #5875e0;outline-offset:2px}
+nav{margin-top:23px}
+nav button{display:flex;width:100%;gap:13px;text-align:left;border:0;margin:3px 0;background:transparent;font-weight:500;align-items:center;padding:12px}
+nav span,.local,.eyebrow,.head{font-size:12px;color:var(--muted);font-weight:600;letter-spacing:.06em}
+nav [aria-current]{background:#e4e9fd;color:#243caa;font-weight:650}
+nav [aria-current] span{color:inherit}
+.local{margin-top:auto;padding:18px 12px 0}
+.local:before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:8px;background:#116456}
+main{max-width:1100px;margin:0 auto;padding:49px 5% 80px;overflow-wrap:anywhere}
+h1,h2,p{margin:0 0 14px}
+h1{font-size:clamp(29px,3vw,38px);letter-spacing:-.04em;line-height:1.25;margin:3px 0 26px;outline:none!important}
+h2{font-size:19px;letter-spacing:-.02em;margin-top:32px}
+.eyebrow,.head{text-transform:uppercase}
+.eyebrow,.link,.arrow{color:var(--accent)}
+.arrow{font-size:22px}
+.link{padding:0;border:0}
+.lead{font-size:18px}
+header code,.muted{color:var(--muted)}
+code,pre{font:13px/1.55 ui-monospace,monospace}
+pre,.note,[role=alert]{background:var(--fog);padding:14px 16px;white-space:pre-wrap;overflow-wrap:anywhere;border-radius:4px}
+.note{border-left:3px solid var(--accent)}
+.warning,[role=alert]{color:var(--rust);border-color:var(--rust)}
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);border:1px solid var(--line);border-radius:9px;padding:24px 0}
+.metrics div{display:grid;gap:1px;padding:0 14%;border-right:1px solid var(--line);color:var(--muted);font-size:14px}
+.metrics div:last-child{border:none}
+.metrics strong{font-size:27px;font-weight:600;line-height:1.3;color:#15273c;font-variant-numeric:tabular-nums}
+.claim,.row{display:grid;align-items:center;gap:14px;width:100%;border:0;border-bottom:1px solid var(--line);border-radius:0;text-align:left;padding:18px 10px;font-weight:400}
+.claim{grid-template-columns:minmax(0,1fr) 128px 104px 16px}
+.claim code{display:block;font-weight:600;margin-bottom:5px}
+.claim>span+span:first-letter{text-transform:uppercase}
+.head{background:var(--fog);padding:10px;font-weight:600}
+.row{grid-template-columns:minmax(110px,1fr) 2fr}
+.row strong{font-weight:550}
+details{border-top:1px solid var(--line)}
+summary{padding:14px 4px;font-weight:500}
+form{border-top:1px solid var(--line);margin-top:32px}
+form label,input{display:block;width:100%;margin:8px 0 14px}
+form button{margin:4px 0 4px 10px}
+.primary,.primary:hover{background:var(--accent);color:white;border-color:transparent}
+.primary:disabled{opacity:.65}
+@media(max-width:950px){
+body{display:block}
+aside{padding:0 4% 8px;border:0}
+nav{display:flex;gap:4px;margin:0;flex-wrap:wrap}
+nav button{width:auto;margin:0;padding:7px 10px}
+nav span,.local{display:none}
+.brand,header{height:60px}
+main{padding-top:28px}
+}
+@media(max-width:650px){
+.claim{grid-template-columns:1fr 1fr 16px;gap:7px}
+.claim>span:first-child{grid-column:1/-1}
+.head{display:none}
+.metrics{grid-template-columns:1fr 1fr;row-gap:18px}
+.metrics div:nth-child(2){border:0}
+header{font-size:14px;gap:8px}
+header code{font-size:11px}
+header button{padding:5px 10px}
+form button,select{width:100%;margin:4px 0}
+}

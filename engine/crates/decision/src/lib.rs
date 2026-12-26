@@ -15,6 +15,8 @@ mod carry;
 mod error;
 mod finding;
 mod index;
+mod preservation;
+pub mod review;
 mod search;
 mod status;
 mod succeeds;
@@ -32,6 +34,9 @@ pub use error::DecisionError;
 pub use finding::{
     Candidate, ChangedCheck, Finding, carry_findings, source_candidates, source_candidates_where,
     survivor_findings,
+};
+pub use preservation::{
+    ClaimPair, PreservationHold, PreservationReport, SupportKind, compare_preservation,
 };
 pub use search::{ImplementationRuns, SearchOutcome, SearchVerdict, judge_search};
 pub use status::{

@@ -1010,3 +1010,52 @@ fn an_accepted_reply_from_a_provider_with_no_request_id_still_logs_its_digest_an
         Some(u64::try_from(completion.response.text.len()).expect("fits"))
     );
 }
+
+#[test]
+fn approved_wire_bytes_cover_free_text_sources_and_schema_before_send() {
+    let stub = Stub::start(vec![haiku_answer("{\"answer\": true}", 100, 20)]);
+    let provider = ClaudeProvider::with_loopback_base_url_for_tests(key(), &stub.base_url).unwrap();
+    let allow = AllowRule::with_globs(&["src/**"]).unwrap().restrict_bodies(
+        [Digest::of_bytes(GOLDEN_BODY.as_bytes())]
+            .into_iter()
+            .collect(),
+    );
+    let sink = Arc::new(MemorySink::new());
+    let gateway = Gateway::new(
+        Box::new(provider),
+        prices(),
+        Cost::from_micro_dollars(ONE_DOLLAR),
+        allow,
+        sink.clone(),
+        &[],
+    )
+    .unwrap();
+    let mut injected = request();
+    injected.call_id = RecordId::new("call-injected").unwrap();
+    injected.system.push_str("unapproved instruction");
+    assert!(matches!(
+        gateway.call(&injected),
+        Err(CallError::InvalidRequest(_))
+    ));
+    let mut changed = request();
+    changed.call_id = RecordId::new("call-changed").unwrap();
+    changed.messages[0]
+        .parts
+        .push(hypertrial_model::Part::Source {
+            source: Included::Path("src/allowed.py".into()),
+            bytes: "unapproved generated content".into(),
+        });
+    assert!(matches!(
+        gateway.call(&changed),
+        Err(CallError::InvalidRequest(_))
+    ));
+    assert_eq!(gateway.budget_handle().spent().micro_dollars(), 0);
+    assert!(stub.received().is_empty());
+    assert!(
+        sink.entries()
+            .iter()
+            .all(|e| e.outcome == Outcome::Refused(RefusalReason::NotAllowed))
+    );
+    gateway.call(&request()).unwrap();
+    assert_eq!(stub.received().len(), 1);
+}

@@ -8,7 +8,7 @@ use crate::error::RepositoryError;
 use crate::language::{Binding, BindingRole, Definition, FileFault, Language, SymbolKind};
 use crate::lines::LineIndex;
 use crate::snapshot::Snapshot;
-use hypertrial_contracts::{RelPath, Symbol};
+use hypertrial_contracts::{Digest, RelPath, Symbol};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The most names one resolution examines, so the most imports it follows is `MAX_HOPS - 1`. The loop in `resolve` runs
@@ -33,6 +33,15 @@ pub struct SymbolIndex {
     faulted_paths: BTreeSet<RelPath>,
     faulted_modules: BTreeMap<String, RelPath>,
     dynamic_modules: BTreeMap<String, DynamicModule>,
+    atomic_scopes: BTreeMap<String, AtomicScope>,
+}
+
+/// A package spans files. A fault in any file makes every resolution in it uncertain.
+#[derive(Debug, Clone, Default)]
+struct AtomicScope {
+    identity: Option<String>,
+    fault: Option<RelPath>,
+    members: BTreeSet<RelPath>,
 }
 
 /// A module that may bind names this index does not read: it has a star import, or a module-level `__getattr__`.
@@ -101,6 +110,8 @@ pub enum AmbiguityReason {
     RebindByAssignment,
     /// Bindings in more than one file for the same module name.
     SeveralFiles,
+    /// A package declares the same name more than once in one file.
+    MultipleDefinitions,
 }
 
 /// The effective binding of one name, after the rules of the last runtime binding.
@@ -157,6 +168,13 @@ impl SymbolIndex {
                     message: "the file is not UTF-8 text".to_owned(),
                 });
                 index.faulted_paths.insert(path.clone());
+                for language in &readers {
+                    if let Some(scope) = language.atomic_scope(path) {
+                        let state = index.atomic_scopes.entry(scope.to_string()).or_default();
+                        state.members.insert(path.clone());
+                        state.fault.get_or_insert_with(|| path.clone());
+                    }
+                }
                 continue;
             };
             for language in readers {
@@ -170,6 +188,30 @@ impl SymbolIndex {
     /// Adds one language's scan of one file.
     fn add_scan(&mut self, path: &RelPath, text: &str, language: &dyn Language) {
         let scan = language.scan(path, text);
+        if let Some(scope) = language.atomic_scope(path) {
+            let state = self.atomic_scopes.entry(scope.to_string()).or_default();
+            state.members.insert(path.clone());
+            if !scan.faults.is_empty() {
+                state.fault.get_or_insert_with(|| path.clone());
+            }
+            if let Some(identity) = language.package_identity(text) {
+                if state
+                    .identity
+                    .as_ref()
+                    .is_some_and(|first| first != &identity)
+                {
+                    state.fault.get_or_insert_with(|| path.clone());
+                    self.faults.push(FileFault {
+                        path: path.clone(),
+                        line: None,
+                        message: "conflicting package declarations in one directory".to_owned(),
+                    });
+                    self.faulted_paths.insert(path.clone());
+                } else {
+                    state.identity = Some(identity);
+                }
+            }
+        }
         if !scan.faults.is_empty() {
             self.faulted_paths.insert(path.clone());
             // A faulted file may have names it did not read, so a name it would define is not reported as missing.
@@ -205,6 +247,23 @@ impl SymbolIndex {
             let mut bodies: Vec<(Option<u32>, String)> =
                 vec![(None, String::new()); scan.definitions.len()];
             for token in &tokens {
+                if language.atomic_scope(path).is_some() {
+                    // A line may contain multiple Go declarations. Retain it for every overlapping
+                    // definition so that changing either declaration cannot go unnoticed.
+                    let line_digest = Digest::of_bytes(token.text.as_bytes());
+                    for (index, definition) in scan.definitions.iter().enumerate() {
+                        if definition.kind != SymbolKind::Module
+                            && definition.lines.start() <= token.line
+                            && token.line <= definition.lines.end()
+                        {
+                            let (base, body) = &mut bodies[index];
+                            let base = *base.get_or_insert(token.depth);
+                            let relative = i64::from(token.depth) - i64::from(base);
+                            body.push_str(&format!("{relative}|{line_digest}\n"));
+                        }
+                    }
+                    continue;
+                }
                 if let Some(Some(owner)) = owners.get(token.line as usize) {
                     let (base, body) = &mut bodies[*owner];
                     let base = *base.get_or_insert(token.depth);
@@ -241,6 +300,57 @@ impl SymbolIndex {
 
     /// Sorts each name's definitions and bindings by file and line, and the faults by file and line.
     fn finish(&mut self) {
+        let modules: Vec<_> = self
+            .definitions
+            .values()
+            .flatten()
+            .filter(|definition| definition.kind == SymbolKind::Module)
+            .map(|definition| (definition.symbol.to_string(), definition.path.clone()))
+            .collect();
+        for (name, scope) in &mut self.atomic_scopes {
+            // A sibling package's namespace can also be a type or function in its parent. The shared dotted symbol
+            // would mean two different things; never infer which one the caller intended.
+            if let Some(path) = self
+                .bindings
+                .get(name)
+                .and_then(|bindings| bindings.first())
+                .map(|binding| binding.path.clone())
+            {
+                scope.fault.get_or_insert_with(|| path.clone());
+                self.faults.push(FileFault {
+                    path,
+                    line: None,
+                    message: format!("Go package namespace {name} collides with a declaration"),
+                });
+            }
+            if let Some((_, path)) = modules.iter().find(|(module, _)| {
+                module == name
+                    || module
+                        .strip_prefix(name.as_str())
+                        .is_some_and(|rest| rest.starts_with('.'))
+                    || name
+                        .strip_prefix(module.as_str())
+                        .is_some_and(|rest| rest.starts_with('.'))
+            }) {
+                scope.fault.get_or_insert_with(|| path.clone());
+                self.faults.push(FileFault {
+                    path: path.clone(),
+                    line: None,
+                    message: format!("module collides with Go package namespace {name}"),
+                });
+            }
+        }
+        // A broken Go file can alter package-level definitions in any sibling. Never give callers a body
+        // signature from the affected package as if its resolution had been established.
+        for scope in self
+            .atomic_scopes
+            .values()
+            .filter(|scope| scope.fault.is_some())
+        {
+            self.faulted_paths.extend(scope.members.iter().cloned());
+        }
+        self.signatures
+            .retain(|key, _| !self.faulted_paths.contains(&key.path));
         for definitions in self.definitions.values_mut() {
             definitions.sort_by(|left, right| {
                 (&left.path, left.lines.start()).cmp(&(&right.path, right.lines.start()))
@@ -273,6 +383,42 @@ impl SymbolIndex {
         &self.faulted_paths
     }
 
+    /// Members of a faulted package affected by a changed package file. A fault can make unchanged siblings unsafe
+    /// to compare, because another file may introduce or remove package-level declarations.
+    pub(crate) fn affected_package_members(
+        &self,
+        differing: &BTreeSet<&RelPath>,
+    ) -> BTreeSet<RelPath> {
+        self.atomic_scopes
+            .values()
+            .filter(|scope| {
+                scope.fault.is_some() && scope.members.iter().any(|path| differing.contains(path))
+            })
+            .flat_map(|scope| scope.members.iter().cloned())
+            .collect()
+    }
+
+    /// The originating package fault for an affected member, including a fault in another file.
+    pub(crate) fn package_fault_for_member(&self, path: &RelPath) -> Option<FileFault> {
+        let source = self
+            .atomic_scopes
+            .values()
+            .find(|scope| scope.members.contains(path) && scope.fault.is_some())?
+            .fault
+            .as_ref()?;
+        self.faults
+            .iter()
+            .find(|fault| &fault.path == source)
+            .cloned()
+            .or_else(|| {
+                Some(FileFault {
+                    path: source.clone(),
+                    line: None,
+                    message: "another package member could not be read".to_owned(),
+                })
+            })
+    }
+
     /// The token signature of a definition: its own tokens in order, with comments, blank lines and the tokens of
     /// nested definitions left out. `None` when the definition's file has a fault or the definition is not indexed.
     pub fn signature(&self, definition: &Definition) -> Option<&str> {
@@ -295,6 +441,9 @@ impl SymbolIndex {
         // Still true when the hops run out, which is a chain longer than the engine follows, or a cycle.
         let mut exhausted = true;
         for _ in 0..MAX_HOPS {
+            if let Some(path) = self.atomic_fault(&current) {
+                return Resolution::Unresolved(Unresolved::ModuleDoesNotParse { path });
+            }
             if let Some(unresolved) = self.ambiguous_container(&current) {
                 return Resolution::Unresolved(unresolved);
             }
@@ -351,6 +500,9 @@ impl SymbolIndex {
         }
         if bindings.iter().any(|binding| binding.path != first.path) {
             return Effective::Ambiguous(AmbiguityReason::SeveralFiles, bindings.clone());
+        }
+        if bindings.len() > 1 && self.atomic_scope_of(name).is_some() {
+            return Effective::Ambiguous(AmbiguityReason::MultipleDefinitions, bindings.clone());
         }
         // A binding inside a branch or loop may not run, so it never settles the name alone.
         if bindings.iter().any(|binding| binding.conditional) {
@@ -449,6 +601,16 @@ impl SymbolIndex {
                 Effective::Ambiguous(reason, bindings) => {
                     return Prefix::Stop(Unresolved::Ambiguous { reason, bindings });
                 }
+                // Go can add members through embedding, interfaces, type aliases or values. Those members are not
+                // indexed, so an absent member cannot be asserted missing just from this file's declarations.
+                Effective::Found(definition) if definition.kind == SymbolKind::GoType => {
+                    return Prefix::Stop(Unresolved::DynamicModule {
+                        path: definition.path,
+                    });
+                }
+                Effective::NotDefinition(path, _) if self.atomic_scope_of(&prefix).is_some() => {
+                    return Prefix::Stop(Unresolved::DynamicModule { path });
+                }
                 Effective::Found(_) | Effective::NotDefinition(..) => return Prefix::None,
             }
         }
@@ -476,6 +638,24 @@ impl SymbolIndex {
         (1..=parts.len())
             .rev()
             .find_map(|count| self.faulted_modules.get(&parts[..count].join(".")).cloned())
+    }
+
+    fn atomic_scope_of(&self, name: &str) -> Option<&AtomicScope> {
+        self.atomic_scopes
+            .iter()
+            .filter(|(scope, _)| {
+                name == scope.as_str()
+                    || name
+                        .strip_prefix(scope.as_str())
+                        .is_some_and(|rest| rest.starts_with('.'))
+            })
+            .max_by_key(|(scope, _)| scope.len())
+            .map(|(_, scope)| scope)
+    }
+
+    fn atomic_fault(&self, name: &str) -> Option<RelPath> {
+        self.atomic_scope_of(name)
+            .and_then(|scope| scope.fault.clone())
     }
 }
 

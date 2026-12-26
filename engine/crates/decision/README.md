@@ -266,3 +266,9 @@ it is not counted.
   reached) creates no `CheckFailed` hold, so a claim can still corroborate on another check's counting chain. At a revision with a
   base it does create one (O93). When it is the claim's only result, the obligation stays
   unsatisfied and is listed as an obligation hold.
+
+## Declared support across revisions
+
+`compare_preservation` compares supplied `ClaimPair` values against both validated networks and returns one `PreservationReport` per pair. Each report has sorted `PreservationHold` reasons for an unverified successor, changed claim, changed support edge or changed support record. The traversal includes all transitive claim dependencies, assumptions, citations, obligations and their checks. Existing record identifiers match the support. A changed claim identifier is held for separate identity review.
+
+This is a conservative comparison. An empty hold list says only that the declared records were unchanged. It neither approves a claim nor establishes complete provenance, current evidence, preservation of meaning, or owner consent. Changed support also does not establish weakening. The caller must check evidence and perform personal authorization independently. See `docs/v2-adequacy.md`.

@@ -2,6 +2,8 @@
 
 use crate::request::Included;
 use glob::{MatchOptions, Pattern};
+use hypertrial_contracts::Digest;
+use std::collections::BTreeSet;
 use std::fmt;
 
 const OPTIONS: MatchOptions = MatchOptions {
@@ -27,6 +29,7 @@ type Predicate = Box<dyn Fn(&Included) -> bool + Send + Sync>;
 pub struct AllowRule {
     patterns: Vec<Pattern>,
     predicate: Option<Predicate>,
+    bodies: Option<BTreeSet<Digest>>,
 }
 
 impl AllowRule {
@@ -43,6 +46,7 @@ impl AllowRule {
         Ok(Self {
             patterns,
             predicate: None,
+            bodies: None,
         })
     }
 
@@ -53,6 +57,22 @@ impl AllowRule {
     ) -> Self {
         self.predicate = Some(Box::new(predicate));
         self
+    }
+
+    /// Restricts the existing source policy to these exact encoded provider
+    /// bodies. An empty set denies all bodies, including text-only messages.
+    pub fn restrict_bodies(mut self, bodies: BTreeSet<Digest>) -> Self {
+        self.bodies = Some(match self.bodies {
+            Some(previous) => previous.intersection(&bodies).copied().collect(),
+            None => bodies,
+        });
+        self
+    }
+
+    pub(crate) fn permits_body(&self, bytes: &[u8]) -> bool {
+        self.bodies
+            .as_ref()
+            .is_none_or(|pins| pins.contains(&Digest::of_bytes(bytes)))
     }
 
     /// Checks every declared inclusion. Returns the first one the rule refuses.

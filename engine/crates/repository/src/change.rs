@@ -211,6 +211,18 @@ fn outside_code(
     if !scan.faults.is_empty() {
         return Ok(None);
     }
+    if language.atomic_scope(path).is_some() {
+        // A package-level declaration can share a line with a function. Retain the entire file as
+        // outside code so the line-based comparison never misses a package-level change.
+        return Ok(Some(BTreeMap::from([(
+            None,
+            language
+                .significant_tokens(&text)
+                .into_iter()
+                .map(|t| (t.depth, t.text))
+                .collect(),
+        )])));
+    }
     let line_count = u32::try_from(text.lines().count()).unwrap_or(u32::MAX);
     // One owner per line, so each token is looked up in constant time.
     let owners = owners_by_line(&scan.definitions, line_count);
@@ -337,13 +349,16 @@ fn symbol_changes(
         .iter()
         .chain(changed_index.faulted_paths())
         .collect();
+    let mut affected_members = base_index.affected_package_members(&differing);
+    affected_members.extend(changed_index.affected_package_members(&differing));
     let base_entries = entries(base_index);
     let changed_entries = entries(changed_index);
 
     let mut changes = Vec::new();
     let mut unknown_seen: BTreeSet<(Symbol, RelPath)> = BTreeSet::new();
     for entry in base_entries.iter().chain(&changed_entries) {
-        let unknown = faulted.contains(&entry.path) && differing.contains(&entry.path);
+        let unknown = faulted.contains(&entry.path)
+            && (differing.contains(&entry.path) || affected_members.contains(&entry.path));
         if unknown && unknown_seen.insert((entry.symbol.clone(), entry.path.clone())) {
             changes.push(SymbolChange {
                 symbol: entry.symbol.clone(),
@@ -405,4 +420,6 @@ fn fault_for(path: &RelPath, changed: &SymbolIndex, base: &SymbolIndex) -> Optio
         .chain(base.faults())
         .find(|fault| &fault.path == path)
         .cloned()
+        .or_else(|| changed.package_fault_for_member(path))
+        .or_else(|| base.package_fault_for_member(path))
 }

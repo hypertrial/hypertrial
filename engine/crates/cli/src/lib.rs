@@ -15,10 +15,17 @@ mod env;
 mod model;
 mod output;
 mod ports;
+mod preparation;
+mod recovery_status;
+mod review;
+mod transfer_policy;
 
 pub use commands::{Failure, Finish, Outcome};
 #[cfg(feature = "test-seam")]
-pub use commands::{live_port_for_tests, live_preflight_for_tests, replay_port_for_tests};
+pub use commands::{
+    live_port_for_tests, live_preflight_for_tests, policy_port_for_tests, prepare_port_for_tests,
+    replay_port_for_tests,
+};
 pub use env::{Environment, ModelSetup, Production};
 #[cfg(feature = "test-seam")]
 pub use model::LiveCredential;
@@ -31,6 +38,15 @@ use std::process::ExitCode;
 /// Runs the command line `args` (without the program name) with the production ports, and returns the exit code.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let args: Vec<OsString> = args.into_iter().collect();
+    if args.first().is_some_and(|a| a == "recovery-status") {
+        return recovery_status::run(&args);
+    }
+    if args
+        .first()
+        .is_some_and(|a| a == "api" || a == "reproduce" || a == "serve" || a == "owner")
+    {
+        return review::run(&args);
+    }
     match execute_with(&args, &Production) {
         Ok(finish) => {
             if let Some(stdout) = &finish.stdout {

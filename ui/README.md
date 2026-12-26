@@ -1,0 +1,15 @@
+# Local review
+
+A maintainer starts with one pinned change, follows a claim to its citation and executed checks, then records a reasoned decision. The review stays advisory. All dynamic text is data. No remote resources, stored browser secrets, telemetry or untrusted markup.
+
+    Hypertrial      | repository / short revision          Refresh
+    Change review   | page name                          advisory
+    Decision inbox  | counts and holds
+    Claim detail    | subject and condition | evidence | owner
+    Trusted base    | → cited lines, obligations, checks and control
+    Settings        | → decision and reason
+    Ledger          | → activity at this pin
+
+Use dark navy ink on white, a fog sidebar, indigo actions, teal for observed passes and rust for holds. Use the system typeface, with monospace for identifiers and source. Rows, aligned rules and compact labels keep a long list scannable. The navigation moves above content on narrow screens. Keyboard focus follows navigation. Never rely on color alone.
+
+Use pnpm install --frozen-lockfile and pnpm check in this directory. Run pnpm build before rebuilding the CLI after a TypeScript change. Browser assets are committed for offline cargo builds. The tests check for stale generated output, untrusted text, empty and stale states, and keyboard operation.
