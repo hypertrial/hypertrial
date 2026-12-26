@@ -93,3 +93,26 @@ Made and marked on 2026-12-26. The rule was fixed at `29ebc69f`, before the 12 c
 | Totals | `31f027a761529a7ff97cf031c585588240649a3a2df3bfa778b72cf4c153bbd8` |
 
 **The review of this text.** One independent review rebuilt every main number from the marks, the map and the logs, and found them right. It found the first version wrong or too strong in what it said about the harmless changes, the pattern in the set, what the test says about the engine, and the stored checks (it had counted defect 1 as shown by them, without saying that the seven `behavior_changed` findings on it were marked untrue in the paid run). These were corrected. The reviewer looked at the changed lines once more and asked for five smaller corrections. Four were made as asked. The fifth, on what the orchestrator had seen, did not match the message it got, and that sentence was made clearer instead. By the owner's rule for document-only changes there was no third review.
+
+## The free test of the stored checks
+
+Rule, result and plan: "Recommended: one free test of the kept checks" and what follows it in [`v2-phase-2.md`](v2-phase-2.md).
+
+**The runs.** `revise` without a model flag, engine `84a69b11`, each on its own fresh copy of the stored base, on changes 1, 2, 3, 4, 6, 7, 8, 9, 10 and 12 in that order. They ran from 15:56:18 to 16:35:08 on 2026-12-26. The last change to the rule was committed at 15:56:14 (`1a362edc`), four seconds before the first run. One trial run before that, on the easier defect 2, gave the same report as its earlier free run. The script refuses a model or key setting and stops at the first run that is not right. After each run it checks that $0 was spent and no call was made.
+
+**The review beforehand.** One independent review passed the run script. It found that the script for the totals would have accepted a series whose last `verify` failed. That was fixed and checked again before the runs ended. The totals were made by that script from two empty lists of marks, as there was no finding to mark.
+
+**The try with a commit.** In a scratch folder: a clone at `246b8b2f` with practice change 3 as a commit; `revise` with that commit on a copy of the stored base (exit 0, 40 checks passed, no finding); then `revise` with that commit as the base and the easier defect 1 as the change (exit 0, 40 checks run, 16 failed, 8 findings). The findings are those of the earlier free run of this defect on the original. No model, no key, $0. By the engine's source, a review of a commit with a model stores the kept checks in the same network, and a later review runs every check of the network it starts from.
+
+**Change 3 as a base.** Four paid reviews and the free run found no difference between change 3 and the original. The operator, reading its two small edits, saw two outside ordinary use: the `QueueEmpty` error carries a hidden `IndexError` as its context, and two threads that race for the last item can get a different error. The class says that it is not thread-safe.
+
+| File, kept with the evaluator in `measure-revise/kept/` | SHA-256 |
+| --- | --- |
+| `free.sh` | `81cb0e424e4ec53bcd34af1a45602d3d7663098e45e886cd5dda71f3c611de79` |
+| `free.py` | `0dc829f59aa42093c1e8a394851cb19da7ec7867c7277b77d7e5a04e908e8b79` |
+| `pinned.json` | `f5ada3ce3afde6c8647f0617a74391cc07148fba6bea7156e9a3e2f2013ddb47` |
+| `mark.py` | `893509fb157989e6374901013c8d3d8444e1ae70c51b028c50e0aa8948d4689a` |
+| `RULE.md` | `05329e2fbb0a34058c9650aecb29ea3e15b22aa8d07d8c9e54ab619a46bbe113` |
+| `reach.py`, which counts the steps of the checks | `28eb097f27403af4d381585082d81a85d8c6e353789c1fe9909ad40649e8ea21` |
+| `runs/series.log` | `304d2610615a22920af49d1940454dd1034505711374fdb8bfafd7b66bf6e996` |
+| The ten reports (`cat runs/c-*.json \| shasum -a 256`) | `1cdf50017bf9d9038dd0a9c0098fd3c92f39a5dc021dcae7e4901d65b87ff125` |

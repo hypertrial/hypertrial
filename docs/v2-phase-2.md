@@ -714,9 +714,38 @@ What limits it:
 - *If the series stops for a reason outside the engine and the change,* such as the VM going down, what is on disk is kept and the whole series is made once more from the start. If the engine itself fails on a change, that run stays as it is and shows nothing, and the series ends there and goes to the owner.
 - *Otherwise it is not passed, and kept checks stay untested.* To test them, the engine would first need a change that lets it reuse them. The owner decides whether that is worth it or whether the engine stops.
 
-Set B stays unopened. Phase 2B and the later phases do not start: [the plan](v2-plan.md) says that nothing else starts until the new checks for changed code pass, and they have not. The $2.91 left of the $5.00 is not spent.
+**Result of the free test (2026-12-26): not passed.** The 40 stored checks showed 0 of the 8 defects.
 
-**Next decision, the owner's:** whether to run the free test, or to stop the engine now. How the test was made and marked is in [`v2-phase-2-evidence.md`](v2-phase-2-evidence.md#the-harder-practice-test).
+| 10 runs with the 40 stored checks | Result |
+| --- | --- |
+| Defects shown, `step_changed` counted (this decides) | 0 of 8 |
+| Defects shown, without `step_changed` | 0 of 8 |
+| False findings on changes 2 and 6 | 0 |
+| Findings of any kind | 0 |
+| Cost | $0, no model call |
+
+- All 10 runs ended with exit 0, each with 40 checks run, and `verify` was clean each time. They took 39 minutes, one at a time. With no finding there was nothing to mark, so no agent marked.
+- *A likely reason, not tested:* the stored checks are short. 22 of the 40 have one or two steps, and in none do more than 3 items wait in the queue.
+- *This says nothing about kept checks.* The 23 of `fix-3` are longer: 21 have five steps or more, the longest has 32, and up to 8 items wait.
+
+**Kept checks can be used without changing the engine.** The rule above said that the engine would first need a change. That was wrong. A review of a *commit* stores its checks under that commit, and a later `revise` can name it as its base. This was tried without a model: practice change 3 was committed and reviewed as a commit, and then the easier defect 1 was reviewed on top of it. Both runs ended with exit 0, and the second gave the same 8 findings as on the original code. That a later review also runs *newly kept* checks follows from the code, but no run has shown it yet.
+
+**Next step, put to the owner: one last small test of kept checks, in two parts.** Nothing of it has run. No engine code changes.
+
+1. *First, for $0: can such checks catch these defects at all?* A small script, not the engine, runs the 23 checks of `fix-3` in the VM on the original code, on change 3 and on the ten changes. The script counts only if it agrees with the engine on what is known: all 23 pass on the original and on change 3, and of the 40 stored checks the same 16 fail on the easier defect 1.
+   - A defect counts when at least one of the 23 checks fails on it. All 23 pass on the original, so a failure shows a real difference. No finding is judged here, so this count favours the engine.
+   - *Drop line:* fewer than 4 of the 8 defects, or a failure on change 2 or 6 that is not a true break which a caller can see in ordinary use. Then the paid part is not made, and the recommendation is to stop the engine.
+2. *Only if the first part passes, at most $1.50 of OpenAI credit:* the engine reviews change 3 as a commit, with Terra and the settings of `fix-3`, on a fresh copy of the stored base. The two earlier paid reviews of change 3 by Terra cost $0.61 and $0.69. Then `revise` runs without a model on the ten changes, with that commit as the base, for about one hour and $0.
+   - Marking, the meaning of "shown", "false finding" and "ordinary use", and the drop line are those of the free test. `step_changed` counts.
+   - The paid review is made once. If it stops early, what it kept is used. If it keeps no check, the test is not passed.
+
+*What a pass would mean:* that checks kept from the review of a harmless change can catch later defects in the same code. It would be practice evidence only, on one small package and on defects we already know. The plain read found all 8 of them for about $0.06 a change, so a pass would give the engine a place beside the read, not instead of it.
+
+*If either part fails,* the recommendation is to stop building the engine and keep the plain read.
+
+Set B stays unopened. Phase 2B and the later phases do not start: [the plan](v2-plan.md) says that nothing else starts until the new checks for changed code pass, and they have not. The $2.91 left of the $5.00 for the harder test is not spent. The $1.50 would be a new approval.
+
+**Next decision, the owner's:** whether to make this last test, or to stop the engine now. How the tests were made and marked is in [`v2-phase-2-evidence.md`](v2-phase-2-evidence.md#the-harder-practice-test).
 
 **Set B replaces set A for the next gate** (owner's decision, 2026-12-25, given while the five runs above were going and before any of their findings was marked). The marking rule changed after set A's results were in. Set A's results stay on record. No engine run on set B is made before the owner has seen its plan and price and said yes to them.
 
