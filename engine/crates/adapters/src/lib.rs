@@ -17,6 +17,7 @@ mod harness;
 pub mod lean;
 mod report;
 mod run;
+pub mod spec_trial;
 mod stub;
 mod trace_file;
 mod tree;

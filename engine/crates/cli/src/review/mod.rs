@@ -4,6 +4,7 @@ mod dossier;
 mod graph;
 mod journal;
 mod lineage;
+mod proof_plan;
 mod replay;
 mod reproduce;
 mod server;
@@ -120,6 +121,8 @@ struct Request {
     claim: Option<String>,
     operation: Operation,
     #[serde(default)]
+    proof_policy: Option<proof_plan::Policy>,
+    #[serde(default)]
     reason: Option<String>,
     #[serde(default)]
     expected_log: Option<String>,
@@ -128,6 +131,7 @@ struct Request {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Operation {
+    PlanProofs,
     ReplayHistory,
     GetGuarantees,
     GetTrustGraph,
@@ -153,6 +157,9 @@ fn handle(scope: &Scope, input: &[u8], owner: Option<&str>) -> Result<Value> {
         return Err("request too large".into());
     }
     let req: Request = serde_json::from_slice(input)?;
+    if req.proof_policy.is_some() != (req.operation == Operation::PlanProofs) {
+        return Err("proof policy must accompany only plan_proofs".into());
+    }
     if req.format != FORMAT {
         return Err("unsupported request format".into());
     }
@@ -171,7 +178,8 @@ fn handle(scope: &Scope, input: &[u8], owner: Option<&str>) -> Result<Value> {
     use Operation::*;
     if matches!(
         req.operation,
-        ReplayHistory
+        PlanProofs
+            | ReplayHistory
             | GetGuarantees
             | GetTrustGraph
             | GetEvidence
@@ -182,15 +190,21 @@ fn handle(scope: &Scope, input: &[u8], owner: Option<&str>) -> Result<Value> {
         || (claim.is_some()
             && matches!(
                 req.operation,
-                ReplayHistory | GetGuarantees | GetTrustGraph | ChallengeSpecification
+                PlanProofs | ReplayHistory | GetGuarantees | GetTrustGraph | ChallengeSpecification
             )))
     {
         return Err("unexpected read parameters".into());
     }
     let mut data = match req.operation {
+        PlanProofs => proof_plan::plan(
+            req.proof_policy.as_ref().ok_or("missing proof policy")?,
+            &review,
+            scope.revision.as_str(),
+            &scope.network.to_string(),
+        )?,
         ReplayHistory => replay::history(scope, &pin)?,
         GetGuarantees => {
-            json!({"claims":review.claims,"findings":review.report["findings"],"gaps":review.report["gaps"],"unchecked":review.report["unchecked"],"missing_sources":review.report["missing_sources"],"suspected":review.report["suspected"],"new_checks":review.report["new_checks"],"limits":review.report["limits"],"environment":review.report["environment"],"spent_usd":review.report["spent_usd"],"previous":review.previous})
+            json!({"claims":review.claims,"findings":review.report["findings"],"gaps":review.report["gaps"],"unchecked":review.report["unchecked"],"missing_sources":review.report["missing_sources"],"sources_cut_off":review.report["sources_cut_off"],"suspected":review.report["suspected"],"new_checks":review.report["new_checks"],"limits":review.report["limits"],"environment":review.report["environment"],"spent_usd":review.report["spent_usd"],"previous":review.previous})
         }
         GetTrustGraph => json!({"claims":review.claims}),
         GetEvidence => review.evidence(claim.ok_or("claim is required")?),

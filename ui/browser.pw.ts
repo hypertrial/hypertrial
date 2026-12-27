@@ -95,3 +95,53 @@ test("unavailable history leaves the decision ledger usable",async({page})=>{
   await expect(page.getByRole("heading",{name:"Owner decisions and requests"})).toBeVisible()
   await expect(page.getByText("request ruling · c")).toBeVisible()
 })
+
+test("review scope separates observations and links only existing claims",async({page})=>{
+  await page.route("**/review",async route=>{
+    const req=route.request().postDataJSON()
+    if (req.operation!=="get_guarantees") return route.fallback()
+    const cutoff={claims:["c","missing"],sources:["one.py","two.py"]}
+    return route.fulfill({json:{operation:req.operation,format:req.format,target:"queue",network:"n",revision:"abc",log:"before",
+      owner_session:true,permitted_to_block:false,holds:["sources_cut_off"],ledger:[],data:{claims:{c:claim},
+      findings:[{kind:"behavior_changed",claim:"c",sentence:attack},{kind:"step_changed",operation:"queue.put",change:"raised"}],
+      gaps:[{kind:"unreached_symbol",symbol:"queue.remove"},{kind:"claim_without_obligation",id:"missing"}],
+      unchecked:[{claim:"missing",sentence:"Not reached",operation:"put",change:"raised"}],
+      missing_sources:[{path:attack,reason:"content_changed",claims:["c","missing"]}],sources_cut_off:[cutoff],
+      new_checks:{sources_cut_off:[cutoff]}}}})
+  })
+  await page.goto(origin+"/#"+key)
+  await expect(page.getByText("These are recorded observations. Gaps and unchecked cases are not findings.")).toBeVisible()
+  const scope=page.locator(".scope-section")
+  await expect(scope).toHaveCount(5)
+  await expect(scope.nth(0)).toContainText("Behavior changed · "+attack)
+  await expect(scope.nth(0)).toContainText("Step changed · queue.put · raised")
+  await expect(scope.nth(1)).toContainText("No current evidence reaches queue.remove")
+  await expect(scope.nth(2)).toContainText("Not reached · put · raised")
+  await expect(scope.nth(3)).toContainText(attack+" · content changed")
+  await expect(scope.nth(4).locator("li")).toHaveCount(1)
+  await expect(scope.nth(4)).toContainText("one.py ↔ two.py")
+  await expect(page.getByRole("button",{name:"View claim missing"})).toHaveCount(0)
+  expect(await page.locator("img").count()).toBe(0)
+  await scope.nth(0).getByText("Record details").first().press("Enter")
+  expect(JSON.parse(await scope.nth(0).locator("pre").first().innerText()).sentence).toBe(attack)
+  await scope.nth(3).getByRole("button",{name:"View claim c"}).press("Enter")
+  await expect(page.getByRole("heading",{name:"Claim detail"})).toBeVisible()
+  await expect(page.getByText("Undecided")).toHaveCount(0)
+  await expect(page.getByText("Personally approved",{exact:false})).toHaveCount(0)
+})
+
+test("unavailable review fields do not appear as empty results",async({page})=>{
+  await page.route("**/review",async route=>{
+    const req=route.request().postDataJSON()
+    if (req.operation!=="get_guarantees") return route.fallback()
+    return route.fulfill({json:{operation:req.operation,format:req.format,target:"queue",network:"n",revision:"abc",log:"before",
+      owner_session:true,permitted_to_block:false,holds:[],ledger:[],data:{claims:{c:claim},findings:"malformed",gaps:[],unchecked:null,missing_sources:null,new_checks:null}}})
+  })
+  await page.goto(origin+"/#"+key)
+  const sections=page.locator(".scope-section")
+  await expect(page.locator(".metrics div").nth(1)).toHaveText("—Findings")
+  await expect(sections.nth(0)).toContainText("Not available in this review")
+  await expect(sections.nth(1)).toContainText("No records")
+  for (const i of [2,3,4]) await expect(sections.nth(i)).toContainText("Not available in this review")
+  await expect(page.getByRole("heading",{name:"Change review"})).toBeVisible()
+})

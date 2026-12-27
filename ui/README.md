@@ -13,3 +13,7 @@ A maintainer starts with one pinned change, follows a claim to its citation and 
 Use dark navy ink on white, a fog sidebar, indigo actions, teal for observed passes and rust for holds. Use the system typeface, with monospace for identifiers and source. Rows, aligned rules and compact labels keep a long list scannable. The navigation moves above content on narrow screens. Keyboard focus follows navigation. Never rely on color alone.
 
 Use pnpm install --frozen-lockfile and pnpm check in this directory. Run pnpm build before rebuilding the CLI after a TypeScript change. Browser assets are committed for offline cargo builds. The tests check for stale generated output, untrusted text, empty and stale states, and keyboard operation.
+
+## Review scope
+
+The change review lists findings, evidence gaps, unchecked cases, missing sources and cut-off source comparisons separately. Each recorded item has a concise summary, the original record remains available, and links open a claim only when its ID exists in the current review. Missing or malformed categories stay unavailable rather than appearing empty. Cut-off comparisons can come from the main report or new checks; duplicate records appear once. These lists show stored observations and never create an approval or finding. Text from records is rendered as text.

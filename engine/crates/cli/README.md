@@ -7,6 +7,17 @@ the Git repository, the Docker check runner, the model gateway, the system clock
 the store. The library `hypertrial_cli` holds the argument parser, the port adapters and the output shapes. `src/main.rs`
 only calls it.
 
+## One Review per Commit
+
+An agent reviews each commit against its immediate parent. Use Hypertrial to check the requirements, evidence and gaps before reaching a conclusion. A previous pass describes the recorded example at its pinned revision. Read the change even when every stored check passes.
+
+1. With no claim network, start with [existing Python tests](#start-with-existing-python-tests) or [inspect a Go package](../../../docs/v2-go-cli.md). Review the intended behavior independently and propose checks for what the tests miss
+2. With a network, call [get_guarantees](#pinned-local-review) on the exact revision. Inspect holds and changed behavior. Follow affected claims to their evidence and the first unsupported link. Keep questions and gaps separate from findings
+3. Run an explicit [Python sweep](../../../docs/v2-sweep.md) or [reproduce a candidate](#reproduce-a-stored-behavior-change) in isolation. Use the [review coordinator](../../../docs/v2-confirmation.md) to keep the first judgment blind and check both submissions against a retained receipt
+4. Ask the owner for a ruling on disputed intent. An agent can propose a change, but a delegated quote cannot establish personal approval. Report remaining uncertainty even if no checks fail
+
+These commands cover local advisory work. Running a live model, approving intent, publishing or enforcing a finding requires separate authority.
+
 ## Commands
 
 | Command | Purpose |
@@ -17,6 +28,12 @@ only calls it.
 | `revise` | Applies a change to a base revision that has a network, and runs every check at the changed revision. |
 | `check` | Runs every check of the network at one revision, against that revision's own snapshot, and prints the engine report. |
 | `report` | Prints the engine report stored for one revision. Read only: no runner, repository, key or model. |
+| `observe-tests` | Observe explicit unittest IDs in a pinned Python commit |
+| `inspect-go` and `observe-go` | Inspect a root module, then execute a reviewed structured trace in isolation |
+| `queue-proof describe` and `queue-proof check` | Inspect or check the [fixed Lean queue model](../../../docs/v2-queue-proof.md). Implementation correspondence remains unverified |
+| `api`, `serve` and `owner` | Review one revision through JSON, a local browser or an interactive terminal |
+| `sweep`, `reproduce` and `review-stage` | Rerun Python checks, reproduce an observation or coordinate independent reviews |
+| `recovery-status` | [Inspect interrupted work](../../../docs/v2-recovery-status.md) before explicitly resuming |
 
 ### Flags
 
@@ -484,6 +501,9 @@ The API accepts one JSON object up to 16 KiB and returns one JSON response. Erro
 | Operation | Extra fields | Result |
 | --- | --- | --- |
 | get_guarantees | none | Claims with stored status, evidence counts, holds, questions, findings and gaps |
+| get_trust_graph | none | Evidence paths, assumptions and reverse dependencies |
+| replay_history | none | Recorded reports through the pinned revision |
+| plan_proofs | proof_policy | [Hypothetical proof queue](../../../docs/v2-proof-planning.md) under a proposed cap. No execution or spending |
 | get_evidence | claim | Dependency closure, cited text, obligations, check steps and results |
 | change_impact | claim | Affected claims, including the selected claim, and matching information |
 | challenge_specification | none | Stored search and proposals. No search is launched |
@@ -493,7 +513,7 @@ The API accepts one JSON object up to 16 KiB and returns one JSON response. Erro
 
 The interactive owner enters a name and opens the private loopback link printed to the terminal. The link grants access to this review for this process and expires after one hour. Keep it out of logs, agent tools and browser sync. Stop with Ctrl-C. A refresh within the page rechecks the store and snapshot. A browser reload requires the original link. Each personal action separately requires fresh macOS biometric confirmation. On unsupported systems personal actions fail closed. The owner can record intent, approve an eligible claim or revoke approval. The advisory ledger in `STATE/review-v1` is separate from engine history and scoped to the exact target and network. No entry enables enforcement.
 
-This assumes control of the local OS account and storage. A process with permission to rewrite the ledger or installed application can falsify local history. The name is attribution, not authentication. Keep untrusted agents and target code outside that boundary. The settings screen currently displays session policy. Cross-revision approvals, delegated approvals, ranking and changes to policy are outside this initial interface.
+This assumes control of the local OS account and storage. A process with permission to rewrite the ledger or installed application can falsify local history. The name is attribution, not authentication. Keep untrusted agents and target code outside that boundary. The settings screen currently displays session policy. The ledger distinguishes inherited personal decisions from delegated quotes. The settings view cannot edit the policy.
 
 ## Live transfer policy
 

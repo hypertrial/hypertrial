@@ -334,6 +334,7 @@ mod tests {
         let mut req = Request {
             format: super::super::FORMAT.into(),
             operation: Operation::Approve,
+            proof_policy: None,
             claim: Some("claim".into()),
             reason: Some("Synthetic test".into()),
             expected_log: Some(read(&scope, &view.history).unwrap().digest.to_string()),

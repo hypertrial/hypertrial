@@ -1,4 +1,4 @@
-import {format, historyCount, inbox, sameReview, screens, validHistory, type Claim, type Evidence, type ResponseBody, type Screen, type Summary} from "./state.js"
+import {cutoffRecords, format, historyCount, inbox, sameReview, screens, validHistory, type Claim, type Evidence, type ResponseBody, type Screen, type Summary} from "./state.js"
 
 const secret = location.hash.slice(1)
 history.replaceState(null, "", "/")
@@ -30,6 +30,57 @@ function row(label:string, value:string) {
   const line = node("div", "", "row")
   line.append(node("span",label,"muted"), node("strong",value))
   return line
+}
+type ScopeKind = "finding" | "gap" | "unchecked" | "missing source" | "cut-off source comparison"
+function recordObject(value:unknown): Record<string,unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string,unknown> : {}
+}
+function recordText(value:unknown): string { return typeof value === "string" ? value : "" }
+function recordIds(value:unknown): string[] { return Array.isArray(value) ? value.filter((v):v is string=>typeof v === "string") : [] }
+function scopeSummary(kind:ScopeKind, value:unknown): string {
+  const item = recordObject(value)
+  const word = (v:unknown)=>recordText(v).replaceAll("_"," ")
+  if (kind === "finding") {
+    if (item.kind === "behavior_changed") return "Behavior changed · " + (recordText(item.sentence) || "Claim detail unavailable")
+    if (item.kind === "step_changed") return "Step changed · " + ([recordText(item.operation),word(item.change)].filter(Boolean).join(" · ") || "Details unavailable")
+  }
+  if (kind === "gap") {
+    if (item.kind === "unreached_symbol") return "No current evidence reaches " + (recordText(item.symbol) || "this symbol")
+    if (item.kind === "obligation_without_check") return "Obligation has no check · " + (recordText(item.id) || "Unknown ID")
+    if (item.kind === "check_without_result") return "Check has no result · " + (recordText(item.id) || "Unknown ID")
+    if (item.kind === "claim_without_obligation") return "Claim has no obligation · " + (recordText(item.id) || "Unknown ID")
+    if (typeof item.implementation === "string") return "Surviving implementation · " + item.implementation
+  }
+  if (kind === "unchecked") return (recordText(item.sentence) || "Claim was not checked") + ([recordText(item.operation),word(item.change)].filter(Boolean).length ? " · " + [recordText(item.operation),word(item.change)].filter(Boolean).join(" · ") : "")
+  if (kind === "missing source") return (recordText(item.path) || "Source path unavailable") + (word(item.reason) ? " · " + word(item.reason) : "")
+  if (kind === "cut-off source comparison") return recordIds(item.sources).join(" ↔ ") || "Source paths unavailable"
+  return recordText(value) || "Record details available below"
+}
+function scopeSection(title:string, kind:ScopeKind, value:unknown, claims:Record<string,Claim>) {
+  const section = node("section", "", "scope-section")
+  section.append(node("h3",title))
+  if (!Array.isArray(value)) {
+    section.append(node("p","Not available in this review","muted"))
+  } else if (!value.length) {
+    section.append(node("p","No records","muted"))
+  } else {
+    const list = node("ul", "", "scope-list")
+    for (const item of value) {
+      const entry = node("li")
+      const obj = recordObject(item)
+      entry.append(node("p",scopeSummary(kind,item)))
+      const ids = [recordText(obj.claim),...recordIds(obj.claims),...(obj.kind === "claim_without_obligation" ? [recordText(obj.id)] : [])]
+      const unique = [...new Set(ids)].filter(id=>Object.hasOwn(claims,id) && claims[id]?.id === id)
+      for (const id of unique) {
+        const claim = claims[id]!
+        entry.append(button("View claim " + id,()=>showClaim(claim),"link scope-link"))
+      }
+      entry.append(fold("Record details",item))
+      list.append(entry)
+    }
+    section.append(list)
+  }
+  return section
 }
 async function api<T>(operation:string, fields:Record<string,string> = {}):Promise<ResponseBody<T>> {
   if (!/^[a-f0-9]{64}$/.test(secret)) throw Error()
@@ -181,7 +232,7 @@ async function render(next: Screen) {
     switch (next) {
       case "Change review": {
         const metrics = node("div","","metrics")
-        for (const [n,label] of [[claims.length,"Claims"],[d.findings?.length,"Findings"],[d.gaps?.length,"Gaps"],[inbox(view.ledger).size,"Awaiting decision"]] as const) {
+        for (const [n,label] of [[claims.length,"Claims"],[Array.isArray(d.findings) ? d.findings.length : undefined,"Findings"],[Array.isArray(d.gaps) ? d.gaps.length : undefined,"Gaps"],[inbox(view.ledger).size,"Awaiting decision"]] as const) {
           const m = node("div")
           m.append(node("strong",n?.toString() ?? "—"),node("span",label))
           metrics.append(m)
@@ -192,8 +243,14 @@ async function render(next: Screen) {
           head.append(node("span","Behavior"),node("span","Evidence"),node("span","Approval"))
           panel.append(head,...claims.map(claimRow))
         } else panel.append(node("p","No claims recorded"))
-        panel.append(node("h2","Review scope"),fold("Findings",d.findings),fold("Specification gaps",d.gaps),
-          fold("Questions", d.suspected), fold("Missing sources",d.missing_sources),fold("Unchecked cases",d.unchecked),fold("New checks",d.new_checks),fold("Search limits",d.limits),fold("Previous network",d.previous))
+        panel.append(node("h2","Review scope"),
+          node("p","These are recorded observations. Gaps and unchecked cases are not findings.","muted"),
+          scopeSection("Findings","finding",d.findings,d.claims),
+          scopeSection("Gaps","gap",d.gaps,d.claims),
+          scopeSection("Unchecked cases","unchecked",d.unchecked,d.claims),
+          scopeSection("Missing sources","missing source",d.missing_sources,d.claims),
+          scopeSection("Cut-off source comparisons","cut-off source comparison",cutoffRecords(d.sources_cut_off,d.new_checks),d.claims),
+          fold("Questions", d.suspected),fold("New checks",d.new_checks),fold("Search limits",d.limits),fold("Previous network",d.previous))
         break
       }
       case "Decision inbox": {
