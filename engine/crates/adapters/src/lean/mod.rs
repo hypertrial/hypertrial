@@ -362,7 +362,42 @@ mod tests {
                     duration: Duration::ZERO,
                 }));
             }
-            let result = check_queue(&runner, &image(), approved(), CAPACITY_PROOF, 1, &[1, 1]);
+            use crate::checker::{Checker, QueueProof};
+            let result = QueueProof {
+                image: &image(),
+                challenge: approved(),
+                script: CAPACITY_PROOF,
+                capacity: 1,
+                sizes: &[1, 1],
+            }
+            .execute(&runner);
+            if let Ok(observation) = &result {
+                let value = serde_json::to_value(observation.receipt()).unwrap();
+                assert_eq!(value["artifact"], "model");
+                assert_eq!(value["method"], "proof");
+                assert_eq!(value["correspondence"], "unknown");
+                assert_eq!(observation.evidence()["implementation_verified"], false);
+                let mut pins: crate::checker::Pins =
+                    serde_json::from_value(value["pins"].clone()).unwrap();
+                for k in [
+                    "lean/Parser.lean",
+                    "lean/Audit.lean",
+                    "lean/Exporter.lean",
+                    "lean/Queue.lean",
+                    "runner_configuration",
+                    "challenge",
+                    "model",
+                    "policy",
+                    "checker",
+                    "image",
+                    "trace",
+                    "solution",
+                ] {
+                    let earlier = pins.insert(k.into(), "changed".into()).unwrap();
+                    assert_eq!(observation.receipt().changed_inputs(&pins), [k]);
+                    pins.insert(k.into(), earlier);
+                }
+            }
             assert_eq!(result.is_ok(), fault == 13);
             assert_eq!(runner.requests().len(), (fault + 1).min(13));
         }

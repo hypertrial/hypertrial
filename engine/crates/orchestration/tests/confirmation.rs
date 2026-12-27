@@ -317,3 +317,205 @@ fn stored_mismatch_must_match_the_fresh_run() {
     assert!(confirm_matching(&f.request(&runner), &stored).is_err());
     assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
 }
+
+fn reviewed(
+    reviewer: &str,
+    evidence: Digest,
+    view: Digest,
+    verdict: hypertrial_orchestration::confirmation::reviews::Verdict,
+    impact: hypertrial_orchestration::confirmation::reviews::Impact,
+) -> hypertrial_orchestration::confirmation::reviews::Review {
+    hypertrial_orchestration::confirmation::reviews::Review::new(
+        reviewer,
+        evidence,
+        view,
+        verdict,
+        impact,
+        "Checked the execution",
+        "Reject the new item",
+    )
+    .unwrap()
+}
+
+#[test]
+fn two_bound_reviews_in_sequence_prepare_an_owner_review() {
+    use hypertrial_orchestration::confirmation::reviews::{BlindStage, Impact, Verdict};
+    let fixture = Fixture::new();
+    let packet = confirm(&fixture.request(&Runner::new(None))).unwrap();
+    let first = BlindStage::new(&packet).unwrap();
+    let blind: Value = serde_json::from_slice(first.view()).unwrap();
+    assert_eq!(first.view_digest(), Digest::of_bytes(first.view()));
+    assert_eq!(blind["evidence"], packet.digest().to_string());
+    for excluded in [
+        "triage",
+        "original_check",
+        "original_log",
+        "stored_result",
+        "reviews",
+    ] {
+        assert!(blind.get(excluded).is_none(), "{excluded}");
+    }
+    assert_eq!(blind["fresh_result"]["outcome"], "failed");
+    for secret in [
+        "claude-haiku-5-5",
+        "claim-v1",
+        "check-v1",
+        "call-claim-full",
+        "call-check-full",
+        "0.012345",
+        "0.004000",
+        "provenance",
+        "observed",
+    ] {
+        assert!(!blind.to_string().contains(secret), "leaked {secret}");
+    }
+    assert!(blind["claim"].get("status").is_none());
+    assert!(blind["minimized_check"].get("provenance").is_none());
+    let review = reviewed(
+        "Alice",
+        first.evidence_digest(),
+        first.view_digest(),
+        Verdict::CodeViolation,
+        Impact::High,
+    );
+    assert!(first.record(review.clone(), false).is_err());
+    let second = first.record(review, true).unwrap();
+    let second_view: Value = serde_json::from_slice(second.view()).unwrap();
+    assert_eq!(second_view["first_review"]["reviewer"], "alice");
+    let same = reviewed(
+        "ALICE",
+        second.evidence_digest(),
+        second.view_digest(),
+        Verdict::CodeViolation,
+        Impact::High,
+    );
+    assert!(second.record(same).is_err());
+    let wrong_pin = reviewed(
+        "bob",
+        Digest::of_bytes(b"different"),
+        second.view_digest(),
+        Verdict::CodeViolation,
+        Impact::High,
+    );
+    assert!(second.record(wrong_pin).is_err());
+    let stale_view = reviewed(
+        "bob",
+        second.evidence_digest(),
+        first.view_digest(),
+        Verdict::CodeViolation,
+        Impact::High,
+    );
+    assert!(second.record(stale_view).is_err());
+    let review = reviewed(
+        "bob",
+        second.evidence_digest(),
+        second.view_digest(),
+        Verdict::CodeViolation,
+        Impact::High,
+    );
+    let outcome = second.record(review).unwrap();
+    assert!(outcome.eligible_for_owner_review());
+    assert_eq!(outcome.priority(), Some(2));
+    let bytes = outcome.bytes().unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(serde_json_canonicalizer::to_vec(&value).unwrap(), bytes);
+    assert_eq!(value["first_blind_attested_by_caller"], true);
+    assert_eq!(value["permitted_to_publish"], false);
+    assert_eq!(value["permitted_to_block"], false);
+}
+
+#[test]
+fn disagreement_unresolved_and_incorrect_pins_never_become_ready() {
+    use hypertrial_orchestration::confirmation::reviews::{BlindStage, Impact, Review, Verdict};
+    let fixture = Fixture::new();
+    let packet = confirm(&fixture.request(&Runner::new(None))).unwrap();
+    let stage = BlindStage::new(&packet).unwrap();
+    let wrong = reviewed(
+        "alice",
+        Digest::of_bytes(b"other"),
+        stage.view_digest(),
+        Verdict::CodeViolation,
+        Impact::Low,
+    );
+    assert!(stage.record(wrong, true).is_err());
+    let incomplete = Review::new(
+        "alice",
+        stage.evidence_digest(),
+        stage.view_digest(),
+        Verdict::CodeViolation,
+        Impact::Low,
+        "reason",
+        " ",
+    )
+    .unwrap();
+    let second = stage.record(incomplete, true).unwrap();
+    let decision = second
+        .record(reviewed(
+            "bob",
+            second.evidence_digest(),
+            second.view_digest(),
+            Verdict::CodeViolation,
+            Impact::Low,
+        ))
+        .unwrap();
+    assert!(!decision.eligible_for_owner_review());
+    assert_eq!(decision.hold(), Some("both reviews must suggest a fix"));
+    assert!(
+        Review::new(
+            "alice\n",
+            stage.evidence_digest(),
+            stage.view_digest(),
+            Verdict::CodeViolation,
+            Impact::Low,
+            "reason",
+            "fix"
+        )
+        .is_err()
+    );
+    for (first_verdict, second_verdict, first_impact, second_impact) in [
+        (
+            Verdict::Unresolved,
+            Verdict::CodeViolation,
+            Impact::Low,
+            Impact::Low,
+        ),
+        (
+            Verdict::CodeViolation,
+            Verdict::ModelOrRequirement,
+            Impact::Low,
+            Impact::Low,
+        ),
+        (
+            Verdict::CodeViolation,
+            Verdict::HarnessOrMapping,
+            Impact::Low,
+            Impact::Low,
+        ),
+        (
+            Verdict::CodeViolation,
+            Verdict::CodeViolation,
+            Impact::Low,
+            Impact::High,
+        ),
+    ] {
+        let first = reviewed(
+            "alice",
+            stage.evidence_digest(),
+            stage.view_digest(),
+            first_verdict,
+            first_impact,
+        );
+        let second = stage.record(first, true).unwrap();
+        let verdict = reviewed(
+            "bob",
+            second.evidence_digest(),
+            second.view_digest(),
+            second_verdict,
+            second_impact,
+        );
+        let outcome = second.record(verdict).unwrap();
+        assert!(!outcome.eligible_for_owner_review());
+        assert!(outcome.hold().is_some());
+        assert_eq!(outcome.priority(), None);
+    }
+}

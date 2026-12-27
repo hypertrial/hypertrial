@@ -616,6 +616,37 @@ impl DockerRunner {
 }
 
 impl Runner for DockerRunner {
+    fn configuration_digest(&self) -> Option<hypertrial_contracts::Digest> {
+        use hypertrial_contracts::Digest;
+        // Executable paths are operator configuration. Only the digest leaves
+        // this layer. This does not attest the VM or the executable bytes.
+        let parts: &[&[u8]] = &[
+            b"hypertrial-docker-runner/1",
+            self.docker.as_os_str().as_encoded_bytes(),
+            self.colima.as_os_str().as_encoded_bytes(),
+            &[self.vm_check as u8],
+            include_bytes!("args.rs"),
+            include_bytes!("cancel.rs"),
+            include_bytes!("colima.rs"),
+            include_bytes!("docker.rs"),
+            include_bytes!("error.rs"),
+            include_bytes!("gate.rs"),
+            include_bytes!("image.rs"),
+            include_bytes!("lib.rs"),
+            include_bytes!("process.rs"),
+            include_bytes!("request.rs"),
+            include_bytes!("result.rs"),
+            include_bytes!("runner.rs"),
+            include_bytes!("staging.rs"),
+        ];
+        let mut bytes = Vec::new();
+        for part in parts {
+            bytes.extend_from_slice(&(part.len() as u64).to_be_bytes());
+            bytes.extend_from_slice(part);
+        }
+        Some(Digest::of_bytes(&bytes))
+    }
+
     fn availability(&self) -> Result<(), Unavailable> {
         if self.vm_check {
             colima::check_vm(self)?;
@@ -980,5 +1011,23 @@ mod tests {
             }
             other => panic!("the verdict must be kept with the cleanup error, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    #[test]
+    fn runner_configuration_is_separate_from_ambient_vm_trust() {
+        let a = DockerRunner::with_binaries("/one", "/two");
+        let b = DockerRunner::with_binaries("/one", "/other");
+        let c = DockerRunner::with_binaries("/other", "/two");
+        assert!(a.configuration_digest().is_some());
+        assert_ne!(a.configuration_digest(), b.configuration_digest());
+        assert_ne!(a.configuration_digest(), c.configuration_digest());
+        assert_ne!(
+            a.configuration_digest(),
+            DockerRunner::with_program("/one").configuration_digest()
+        );
     }
 }

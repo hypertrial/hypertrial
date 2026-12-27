@@ -1,4 +1,4 @@
-import { format, inbox, sameReview, screens } from "./state.js";
+import { format, historyCount, inbox, sameReview, screens, validHistory } from "./state.js";
 const secret = location.hash.slice(1);
 history.replaceState(null, "", "/");
 const content = document.querySelector("#content");
@@ -136,6 +136,31 @@ function warn(message) {
     alertBox.hidden = false;
     alertBox.textContent = message;
 }
+async function showHistory(panel, view) {
+    panel.append(node("h2", "Revision history"), node("p", "Stored observations for these revisions. They do not record owner decisions or establish a new check result.", "muted"));
+    try {
+        const history = await api("replay_history");
+        if (!sameReview(view, history) || !validHistory(history.data, view.revision, view.network))
+            throw Error();
+        if (history.data.older)
+            panel.append(node("p", "Earlier revisions are available outside this page. This history is incomplete.", "note warning"));
+        const list = node("ol", "", "history");
+        list.setAttribute("aria-label", "Revision history, oldest first");
+        for (const entry of history.data.entries) {
+            const item = node("li");
+            const current = entry.revision === view.revision && entry.network === view.network;
+            const title = node("strong", current ? "Current revision" : "Earlier revision");
+            item.append(title, node("code", entry.revision), node("p", `Findings ${entry.findings} · Gaps ${entry.gaps} · Questions ${entry.questions}`), node("p", `Missing sources ${historyCount(entry.missing_sources)} · Unchecked ${historyCount(entry.unchecked)} · Sources cut off ${historyCount(entry.sources_cut_off)}`, entry.missing_sources !== null && entry.missing_sources > 0 ? "warning" : "muted"));
+            if (entry.stopped)
+                item.append(node("p", "Review stopped before completion", "warning"));
+            list.append(item);
+        }
+        panel.append(list);
+    }
+    catch {
+        panel.append(node("p", "Revision history is unavailable or changed. Refresh to try again.", "note warning"));
+    }
+}
 async function render(next) {
     screen = next;
     const ticket = ++generation;
@@ -213,11 +238,13 @@ async function render(next) {
                 panel.append(node("p", "Session policy is read-only"), row("Access", "Local owner"), row("Enforcement", "Disabled"), row("Model calls", "Disabled in this session"), row("Review scope", "One revision and network"), row("Recorded model spend (USD)", d.spent_usd ?? "Unavailable"), fold("Stored run limits", d.limits));
                 break;
             case "Ledger":
+                panel.append(node("h2", "Owner decisions and requests"));
                 if (!view.ledger.length)
                     panel.append(node("p", "No decisions or requests at this revision"));
                 for (const entry of [...view.ledger].reverse()) {
                     panel.append(row(entry.at, entry.actor), node("p", entry.operation.replaceAll("_", " ") + " · " + entry.claim), node("p", entry.reason, "note"));
                 }
+                await showHistory(panel, view);
         }
         if (ticket !== generation)
             return;

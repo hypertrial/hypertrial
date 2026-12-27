@@ -461,3 +461,6 @@ fn confirm_inner(req: &Request<'_>, stored: Option<&CheckOutcome>) -> Result<Pac
     let digest = Digest::of_bytes(&bytes);
     Ok(Packet { bytes, digest })
 }
+
+/// Review of a completed reproduction. No owner authority is granted here.
+pub mod reviews;

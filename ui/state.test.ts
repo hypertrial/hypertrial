@@ -1,7 +1,7 @@
 import {expect,test} from "vitest"
 import ts from "typescript"
 import {readFileSync} from "node:fs"
-import {inbox, sameReview} from "./state"
+import {historyCount, inbox, sameReview, validHistory} from "./state"
 
 test("same revision requires the expected log, target and network",()=>{
   const p = {target:"t",network:"n",revision:"r",log:"l"}
@@ -29,4 +29,15 @@ test("a delegated quote cannot settle a personal ruling request",()=>{
   const pending=[request,{...request,operation:"delegate_quote"},{...request,operation:"approve_quote"}]
   expect(inbox(pending).has("a")).toBe(true)
   expect(inbox([...pending,{...request,operation:"approve_intent"}]).has("a")).toBe(false)
+})
+test("history requires matching pins and preserves absent counts",()=>{
+  const entry={revision:"r",network:"n",findings:0,gaps:0,questions:0,unchecked:null,missing_sources:0,sources_cut_off:null,stopped:false}
+  const history={basis:"stored_reports_only",rerun:false,older:null,entries:[entry]}
+  expect(validHistory(history,"r","n")).toBe(true)
+  expect(historyCount(null)).toBe("Unknown")
+  expect(historyCount(0)).toBe("0")
+  expect(validHistory(history,"other","n")).toBe(false)
+  expect(validHistory({...history,entries:[{...entry,missing_sources:undefined}]},"r","n")).toBe(false)
+  expect(validHistory({...history,entries:[{...entry,unchecked:-1}]},"r","n")).toBe(false)
+  expect(validHistory({...history,older:{}},"r","n")).toBe(false)
 })

@@ -7,6 +7,12 @@ use crate::result::RunResult;
 
 /// Runs one command in an isolated container against a target snapshot.
 pub trait Runner {
+    /// Optional identity of the local implementation and runner configuration.
+    /// Absence precludes cross-run evidence reuse. This is no VM attestation.
+    fn configuration_digest(&self) -> Option<hypertrial_contracts::Digest> {
+        None
+    }
+
     /// Whether this runner can run containers now. An error names the reason.
     fn availability(&self) -> Result<(), Unavailable>;
 
