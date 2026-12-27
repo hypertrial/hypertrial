@@ -116,8 +116,7 @@ fn refusal_reason(error: &CallError) -> Option<&'static str> {
 ///
 /// The charge is the total the gateway reports for the call. The one case the variants do not settle is `Log`, which can
 /// come from the intent write (nothing sent, cost zero) or from the outcome write after a reply (sent, and charged). It
-/// is mapped to `Failed` with the reported cost, never to `not_sent`, so the journal does not record a charge-free call
-/// that may have been sent. The gateway refuses every later call once a log write has failed, so nothing else is sent by
+/// is mapped to `Uncertain`, so the run journal retains an unsettled intent and refuses another send. The gateway refuses every later call once a log write has failed, so nothing else is sent by
 /// this process.
 pub fn map_call_error(
     error: CallError,
@@ -136,6 +135,30 @@ pub fn map_call_error(
         } => ModelCallError::Refused {
             call: call.clone(),
             charged: cost,
+        },
+        // Production retries only failures before any bytes were sent. A zero-charge
+        // final pre-send failure therefore proves that all attempts were unsent.
+        CallError::Provider {
+            error:
+                ProviderError::Transport {
+                    before_send: true,
+                    message,
+                },
+            cost,
+            ..
+        } if cost.micro_dollars() == 0 => ModelCallError::NotSent {
+            call: call.clone(),
+            reason: message,
+        },
+        CallError::RetryOverBudget {
+            error: ProviderError::Transport {
+                before_send: true, ..
+            },
+            cost,
+            ..
+        } if cost.micro_dollars() == 0 => ModelCallError::NotSent {
+            call: call.clone(),
+            reason: BUDGET_RETRY_REASON,
         },
         // The only attempt was the one whose credential could not be read, so nothing was sent and nothing was charged.
         CallError::Provider {
@@ -174,6 +197,62 @@ pub fn map_call_error(
             call: call.clone(),
             reason: BUDGET_RETRY_REASON,
         },
+        CallError::Provider {
+            error:
+                ProviderError::Auth { .. }
+                | ProviderError::InvalidRequest {
+                    status: Some(_), ..
+                },
+            cost,
+            ..
+        }
+        | CallError::RetryOverBudget {
+            error:
+                ProviderError::Auth { .. }
+                | ProviderError::InvalidRequest {
+                    status: Some(_), ..
+                },
+            cost,
+            ..
+        } if cost.micro_dollars() > 0 => ModelCallError::Uncertain {
+            call: call.clone(),
+            reported_cost: cost,
+        },
+        CallError::Provider { attempts, cost, .. } if attempts > 1 => ModelCallError::Uncertain {
+            call: call.clone(),
+            reported_cost: cost,
+        },
+        CallError::Provider { error, cost, .. }
+        | CallError::RetryOverBudget { error, cost, .. }
+            if matches!(
+                &error,
+                ProviderError::Timeout
+                    | ProviderError::RateLimited { .. }
+                    | ProviderError::Overloaded { .. }
+                    | ProviderError::Transport {
+                        before_send: false,
+                        ..
+                    }
+                    | ProviderError::Api { .. }
+                    | ProviderError::SpendLimit { .. }
+            ) || matches!(
+                &error,
+                ProviderError::Refused { usage: None, .. }
+                    | ProviderError::Truncated { usage: None, .. }
+                    | ProviderError::Malformed { usage: None, .. }
+            ) =>
+        {
+            ModelCallError::Uncertain {
+                call: call.clone(),
+                reported_cost: cost,
+            }
+        }
+        CallError::RetryOverBudget { cost, attempts, .. } if attempts > 1 => {
+            ModelCallError::Uncertain {
+                call: call.clone(),
+                reported_cost: cost,
+            }
+        }
         CallError::RetryOverBudget { cost, .. } => ModelCallError::Failed {
             call: call.clone(),
             charged: cost,
@@ -201,10 +280,9 @@ pub fn map_call_error(
             charged: cost,
             reason: error.phrase(),
         },
-        CallError::Log { cost, .. } => ModelCallError::Failed {
+        CallError::Log { cost, .. } => ModelCallError::Uncertain {
             call: call.clone(),
-            charged: cost,
-            reason: "the transfer log could not be written",
+            reported_cost: cost,
         },
         CallError::BoundExceeded { actual, .. } => ModelCallError::Failed {
             call: call.clone(),
@@ -512,6 +590,7 @@ mod tests {
         BudgetStop(u64),
         Refused(u64),
         Failed(u64),
+        Uncertain(u64),
         NotSent,
         Truncated(u64),
     }
@@ -526,6 +605,13 @@ mod tests {
             ModelCallError::Failed { call, charged, .. } => {
                 assert_eq!(&call, expected_call, "a failure names its call");
                 Mapped::Failed(charged.micro_dollars())
+            }
+            ModelCallError::Uncertain {
+                call,
+                reported_cost,
+            } => {
+                assert_eq!(&call, expected_call, "an uncertain charge names its call");
+                Mapped::Uncertain(reported_cost.micro_dollars())
             }
             ModelCallError::NotSent { call, reason } => {
                 assert_eq!(&call, expected_call, "a call not sent names its call");
@@ -606,7 +692,7 @@ mod tests {
                     Vec::new(),
                     17,
                 ),
-                Mapped::Refused(17),
+                Mapped::Uncertain(17),
             ),
             (
                 "an answer that reached the output limit, charged its usage",
@@ -619,7 +705,7 @@ mod tests {
                     Vec::new(),
                     61,
                 ),
-                Mapped::Truncated(61),
+                Mapped::Uncertain(61),
             ),
             (
                 "a credential that could not be read before any send",
@@ -643,7 +729,7 @@ mod tests {
                     vec![Duration::from_secs(1)],
                     5_508,
                 ),
-                Mapped::Failed(5_508),
+                Mapped::Uncertain(5_508),
             ),
             (
                 "a connection refused on the only attempt, before any send",
@@ -682,7 +768,7 @@ mod tests {
                     waits: Vec::new(),
                     cost: Cost::from_micro_dollars(7),
                 },
-                Mapped::Failed(7),
+                Mapped::Uncertain(7),
             ),
             (
                 "a connection refused after retries, each charged nothing",
@@ -699,7 +785,7 @@ mod tests {
                     ],
                     0,
                 ),
-                Mapped::Failed(0),
+                Mapped::NotSent,
             ),
             (
                 "a provider failure after retries",
@@ -711,12 +797,51 @@ mod tests {
                     vec![Duration::from_secs(1), Duration::from_secs(2)],
                     90,
                 ),
-                Mapped::Failed(90),
+                Mapped::Uncertain(90),
+            ),
+            (
+                "an HTTP authentication failure with an unconfirmed charge",
+                attempts(
+                    ProviderError::Auth {
+                        status: 401,
+                        message: "rejected".into(),
+                    },
+                    1,
+                    Vec::new(),
+                    7,
+                ),
+                Mapped::Uncertain(7),
+            ),
+            (
+                "an HTTP invalid request with an unconfirmed charge",
+                attempts(
+                    ProviderError::InvalidRequest {
+                        status: Some(400),
+                        message: "rejected".into(),
+                    },
+                    1,
+                    Vec::new(),
+                    7,
+                ),
+                Mapped::Uncertain(7),
+            ),
+            (
+                "multiple pre-send attempts with zero charge and no remaining retry budget",
+                CallError::RetryOverBudget {
+                    error: ProviderError::Transport {
+                        before_send: true,
+                        message: "refused",
+                    },
+                    attempts: 3,
+                    waits: Vec::new(),
+                    cost: Cost::from_micro_dollars(0),
+                },
+                Mapped::NotSent,
             ),
             (
                 "a timeout after one attempt",
                 attempts(ProviderError::Timeout, 1, Vec::new(), 42),
-                Mapped::Failed(42),
+                Mapped::Uncertain(42),
             ),
             (
                 "a log write that failed before any send, which charged nothing",
@@ -724,7 +849,7 @@ mod tests {
                     error: SinkError::new("disk full"),
                     cost: Cost::from_micro_dollars(0),
                 },
-                Mapped::Failed(0),
+                Mapped::Uncertain(0),
             ),
             (
                 "a log write that failed after a billed reply",
@@ -732,7 +857,7 @@ mod tests {
                     error: SinkError::new("disk full"),
                     cost: Cost::from_micro_dollars(13),
                 },
-                Mapped::Failed(13),
+                Mapped::Uncertain(13),
             ),
             (
                 "a reply above its reservation, charged its actual cost",
@@ -782,12 +907,11 @@ mod tests {
                 &id,
                 spent
             ),
-            ModelCallError::Failed {
+            ModelCallError::NotSent {
                 call: id.clone(),
-                charged: Cost::from_micro_dollars(0),
                 reason: "the connection was refused",
             },
-            "a call with earlier attempts is failed, not not-sent, so its attempts keep their charge"
+            "all attempts failed before sending"
         );
         assert_eq!(
             map_call_error(
@@ -795,10 +919,9 @@ mod tests {
                 &id,
                 spent
             ),
-            ModelCallError::Failed {
+            ModelCallError::Uncertain {
                 call: id.clone(),
-                charged: Cost::from_micro_dollars(9),
-                reason: "the connection was reset or closed",
+                reported_cost: Cost::from_micro_dollars(9),
             },
             "a failure after the send is charged what its attempt cost"
         );
@@ -904,10 +1027,9 @@ mod tests {
         // The first attempt was sent and is charged its worst case, so the call is failed, not not-sent.
         assert_eq!(
             models.call(&request("call-run-0001-1")),
-            Err(ModelCallError::Failed {
+            Err(ModelCallError::Uncertain {
                 call: call("call-run-0001-1"),
-                charged: worst,
-                reason: "the budget could not cover a retry",
+                reported_cost: worst,
             })
         );
         assert_eq!(budget.spent(), worst);
@@ -1142,14 +1264,17 @@ mod tests {
             .call(&request("call-run-0001-1"))
             .expect_err("refused");
         match error {
-            ModelCallError::Refused { call, charged } => {
+            ModelCallError::Uncertain {
+                call,
+                reported_cost,
+            } => {
                 assert_eq!(call, self::call("call-run-0001-1"));
                 assert!(
-                    charged.micro_dollars() > 0,
-                    "a refused attempt that was sent is charged"
+                    reported_cost.micro_dollars() > 0,
+                    "a refused attempt has an unconfirmed charge"
                 );
             }
-            other => panic!("expected a refusal, got {other:?}"),
+            other => panic!("expected an uncertain charge, got {other:?}"),
         }
     }
 
@@ -1216,16 +1341,17 @@ mod tests {
             Rc::clone(&failed),
         );
         match models.call(&request("call-run-0001-1")) {
-            Err(ModelCallError::Failed {
+            Err(ModelCallError::Uncertain {
                 call,
-                charged,
-                reason,
+                reported_cost,
             }) => {
                 assert_eq!(call, self::call("call-run-0001-1"));
-                assert_eq!(reason, "the provider refused the credential");
-                assert!(charged.micro_dollars() > 0, "the rejected attempt was sent");
+                assert!(
+                    reported_cost.micro_dollars() > 0,
+                    "the rejected attempt was sent"
+                );
             }
-            other => panic!("expected a failed call, got {other:?}"),
+            other => panic!("expected an uncertain charge, got {other:?}"),
         }
         assert_eq!(*failed.borrow(), Some(CredentialFailure::Rejected(401)));
         assert_eq!(
@@ -1353,12 +1479,11 @@ mod tests {
             .expect_err("the log refuses");
         assert_eq!(
             error,
-            ModelCallError::Failed {
+            ModelCallError::Uncertain {
                 call: call("call-run-0001-1"),
-                charged: Cost::from_micro_dollars(0),
-                reason: "the transfer log could not be written",
+                reported_cost: Cost::from_micro_dollars(0),
             },
-            "the intent write failed, so nothing was sent and nothing was charged"
+            "a transfer log failure requires reconciliation"
         );
     }
 

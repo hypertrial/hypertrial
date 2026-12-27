@@ -1,0 +1,328 @@
+//! Pinned, advisory review of an existing network. No model, runner or credential access.
+mod confirmation;
+mod graph;
+mod journal;
+mod lineage;
+mod replay;
+mod reproduce;
+mod server;
+
+use hypertrial_contracts::{Digest, Revision};
+use hypertrial_orchestration::{report::stored_report, store::Store};
+use hypertrial_repository::{Repository, Snapshot};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    ffi::OsString,
+    io::{self, IsTerminal, Read},
+    path::PathBuf,
+    process::ExitCode,
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const FORMAT: &str = "hypertrial-review/1";
+const MAX_REQUEST: u64 = 16 * 1024;
+
+#[derive(Clone)]
+struct Scope {
+    state: PathBuf,
+    target: String,
+    revision: Revision,
+    network: Digest,
+    source: PathBuf,
+    repo: bool,
+    claim_count: usize,
+}
+
+impl Scope {
+    fn parse(args: &[OsString]) -> Result<Self> {
+        let [_, state, target, revision, network, kind, source] = args else {
+            return Err(
+                "usage: hypertrial api|serve|owner STATE TARGET REVISION NETWORK --repo|--snapshot PATH"
+                    .into(),
+            );
+        };
+        if kind != "--repo" && kind != "--snapshot" {
+            return Err("expected --repo or --snapshot".into());
+        }
+        let target = target.to_str().ok_or("invalid target")?;
+        super::commands::valid_target(target).map_err(|e| e.message)?;
+        Ok(Self {
+            state: state.into(),
+            target: target.into(),
+            revision: Revision::new(revision.to_str().ok_or("invalid revision")?)?,
+            network: Digest::from_hex(network.to_str().ok_or("invalid digest")?)?,
+            source: source.into(),
+            repo: kind == "--repo",
+            claim_count: 0,
+        })
+    }
+    fn pinned(&self) -> Result<Store> {
+        let store = Store::open_read_only(&self.state, &self.target)?;
+        if store.head(&self.revision)? != Some(self.network) {
+            return Err("network pin does not match current head for this revision".into());
+        }
+        Ok(store)
+    }
+    fn snapshot(&self, root: &std::path::Path) -> Result<Snapshot> {
+        if self.repo {
+            Ok(Repository::open(&self.source)?.export(&self.revision, root)?)
+        } else {
+            Ok(Snapshot::copy_directory(&self.source, root)?)
+        }
+    }
+    fn load(&self, store: &Store) -> Result<graph::Review> {
+        let verified = store.verify();
+        if !verified.ok() || verified.notices.iter().any(|n| n.path == ".lock") {
+            return Err("store failed integrity verification".into());
+        }
+        let (network, manifest) = store.load_network(&self.revision)?;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("snapshot");
+        let snapshot = self.snapshot(&root)?;
+        if snapshot.digest() != manifest.snapshot_digest {
+            return Err("source snapshot does not match the reviewed network".into());
+        }
+        let report: Value = serde_json::from_slice(&stored_report(store, &self.revision)?)?;
+        if report["revision"] != self.revision.as_str()
+            || report["network"] != self.network.to_string()
+            || report["format"] != hypertrial_orchestration::report::FORMAT
+        {
+            return Err("stored report does not match review pins".into());
+        }
+        let mut review = graph::Review::read(&network, &snapshot, report, |digest| {
+            store.get_log(digest).ok()
+        })?;
+        if !verified.notices.is_empty() {
+            review.holds.insert("store_notices".into());
+        }
+        review.history = lineage::History::load(self, store, network, &mut review.claims)?;
+        if let Some(prev) = manifest.previous {
+            let previous = store.network_manifest(&prev.network)?;
+            if previous.revision != prev.revision {
+                return Err("predecessor mismatch".into());
+            }
+            review.previous = Some(json!({"revision":prev.revision,"network":prev.network}));
+            if prev.revision != self.revision && store.head(&prev.revision)? != Some(prev.network) {
+                review.holds.insert("predecessor_changed".into());
+            }
+        }
+        Ok(review)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    format: String,
+    #[serde(default)]
+    claim: Option<String>,
+    operation: Operation,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    expected_log: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Operation {
+    ReplayHistory,
+    GetGuarantees,
+    GetTrustGraph,
+    GetEvidence,
+    ChangeImpact,
+    ChallengeSpecification,
+    RequestRuling,
+    ProposeAmendment,
+    Approve,
+    ApproveIntent,
+    DelegateQuote,
+    ApproveQuote,
+    Reject,
+    Revoke,
+    Intended,
+    Bug,
+    Fix,
+    NotUseful,
+}
+
+fn handle(scope: &Scope, input: &[u8], owner: Option<&str>) -> Result<Value> {
+    if input.len() > MAX_REQUEST as usize {
+        return Err("request too large".into());
+    }
+    let req: Request = serde_json::from_slice(input)?;
+    if req.format != FORMAT {
+        return Err("unsupported request format".into());
+    }
+    // Hold the shared store lock until the response and any journal change are complete.
+    let pin = scope.pinned()?;
+    let review = scope.load(&pin)?;
+    let mut context = scope.clone();
+    context.claim_count = review.claims.len();
+    let scope = &context;
+    let claim = req.claim.as_deref();
+    if let Some(id) = claim
+        && !review.claims.contains_key(id)
+    {
+        return Err("unknown claim".into());
+    }
+    use Operation::*;
+    if matches!(
+        req.operation,
+        ReplayHistory
+            | GetGuarantees
+            | GetTrustGraph
+            | GetEvidence
+            | ChangeImpact
+            | ChallengeSpecification
+    ) && (req.reason.is_some()
+        || req.expected_log.is_some()
+        || (claim.is_some()
+            && matches!(
+                req.operation,
+                ReplayHistory | GetGuarantees | GetTrustGraph | ChallengeSpecification
+            )))
+    {
+        return Err("unexpected read parameters".into());
+    }
+    let mut data = match req.operation {
+        ReplayHistory => replay::history(scope, &pin)?,
+        GetGuarantees => {
+            json!({"claims":review.claims,"findings":review.report["findings"],"gaps":review.report["gaps"],"unchecked":review.report["unchecked"],"missing_sources":review.report["missing_sources"],"suspected":review.report["suspected"],"new_checks":review.report["new_checks"],"limits":review.report["limits"],"environment":review.report["environment"],"spent_usd":review.report["spent_usd"],"previous":review.previous})
+        }
+        GetTrustGraph => json!({"claims":review.claims}),
+        GetEvidence => review.evidence(claim.ok_or("claim is required")?),
+        ChangeImpact => {
+            json!({"affected":review.impact(claim.ok_or("claim is required")?),"identity":review.report["identity"]})
+        }
+        ChallengeSpecification => {
+            json!({"search":review.report["search"],"missing_claims":review.report["missing_claims"],"gaps":review.report["gaps"]})
+        }
+        _ => {
+            journal::record(scope, &review, &req, owner)?;
+            json!({"recorded":req.operation})
+        }
+    };
+    let log = journal::read(scope, &review.history)?;
+    let annotate = |claim: &mut Value| {
+        let id = claim["id"].as_str().unwrap_or_default().to_string();
+        let origin = log.origin(&id);
+        let delegated = log.delegation(&id);
+        claim["intent_ruling"] = json!(log.intent(&id));
+        claim["quote_available"] = json!(
+            review.direct_quote(&id).is_some()
+                && review.holds.is_empty()
+                && claim["approval_ready"] == true
+        );
+        claim["delegation_active"] = json!(delegated.is_some());
+        claim["delegated_approval"] =
+            json!(origin.is_none() && delegated == Some(true) && claim["quote_available"] == true);
+        let recorded = origin.is_some();
+        claim["approval_origin"] = json!(origin);
+        annotate_approval(claim, recorded, !review.holds.is_empty());
+    };
+    if let Some(claims) = data.get_mut("claims").and_then(Value::as_object_mut) {
+        for c in claims.values_mut() {
+            annotate(c);
+        }
+    }
+    if matches!(req.operation, GetGuarantees | GetTrustGraph) {
+        let trust = review.trust(&data["claims"]);
+        if req.operation == GetTrustGraph {
+            data = trust;
+        } else {
+            data["trust"] = trust;
+        }
+    }
+    if let Some(c) = data.get_mut("claim") {
+        annotate(c);
+    }
+    Ok(
+        json!({"format":FORMAT,"target":scope.target,"revision":scope.revision,"network":scope.network,"operation":req.operation,"data":data,"holds":review.holds,"permitted_to_block":false,"ledger":log.entries,"log":log.digest,"owner_session":owner.is_some()}),
+    )
+}
+
+fn execute(args: &[OsString]) -> Result<()> {
+    if args[0] == "reproduce" {
+        return reproduce::run(args);
+    }
+    let scope = Scope::parse(args)?;
+
+    if args[0] == "serve" {
+        if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+            return Err("owner review requires an interactive terminal".into());
+        }
+        return server::serve(scope);
+    }
+    if args[0] == "owner" {
+        if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+            return Err("personal decisions require a terminal".into());
+        }
+        eprintln!("Personal decision. Enter your name for attribution.");
+        let mut name = String::new();
+        io::stdin().read_line(&mut name)?;
+        let name = name.trim();
+        if name.is_empty() || name.len() > 80 || name.chars().any(char::is_control) {
+            return Err("invalid owner name".into());
+        }
+        eprintln!("Paste one review request. The system will ask for confirmation.");
+        let mut line = String::new();
+        io::stdin().read_line(&mut line)?;
+        println!(
+            "{}",
+            handle(&scope, line.as_bytes(), Some(&format!("owner/{name}")))?
+        );
+        return Ok(());
+    }
+    let mut buf = Vec::new();
+    io::stdin().take(MAX_REQUEST + 1).read_to_end(&mut buf)?;
+    println!("{}", handle(&scope, &buf, None)?);
+    Ok(())
+}
+pub(super) fn run(args: &[OsString]) -> ExitCode {
+    match execute(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{}", json!({"format":FORMAT,"error":error.to_string()}));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn annotate_approval(claim: &mut Value, recorded: bool, hold: bool) {
+    let ready = !hold
+        && claim["approval_ready"] == true
+        && claim["status"] == "corroborated"
+        && claim["unqualified_records"]
+            .as_array()
+            .is_some_and(Vec::is_empty);
+    claim["approval_ready"] = json!(ready);
+    claim["recorded_approval"] = json!(recorded);
+    claim["personal_approval"] = json!(recorded && ready);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn holds_suspend_approval_without_erasing_the_act() {
+        for (recorded, hold, expected) in [
+            (true, false, true),
+            (true, true, false),
+            (true, false, true),
+            (false, true, false),
+            (false, false, false),
+        ] {
+            let mut claim =
+                json!({"status":"corroborated","approval_ready":true,"unqualified_records":[]});
+            annotate_approval(&mut claim, recorded, hold);
+            assert_eq!(claim["recorded_approval"], recorded);
+            assert_eq!(claim["personal_approval"], expected);
+        }
+        let mut claim = json!({"status":"corroborated","approval_ready":true,"unqualified_records":["lost_source"]});
+        annotate_approval(&mut claim, true, false);
+        assert_eq!(claim["personal_approval"], false);
+    }
+}

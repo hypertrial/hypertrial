@@ -136,6 +136,7 @@ impl Fixture {
             state: &self.state,
             target: TARGET,
             resume: None,
+            max_cost: Cost::from_micro_dollars(5_000_000),
             models,
             checks,
             nonces,
@@ -569,6 +570,7 @@ fn run_on(
         state: &fixture.state,
         target: TARGET,
         resume,
+        max_cost: Cost::from_micro_dollars(5_000_000),
         models,
         checks,
         nonces,
@@ -3685,6 +3687,7 @@ fn run_searching(
         state: &fixture.state,
         target: TARGET,
         resume,
+        max_cost: Cost::from_micro_dollars(5_000_000),
         models,
         checks,
         nonces,
@@ -4763,7 +4766,7 @@ fn end_to_end_a_crash_inside_the_search_resumes_to_the_same_network() {
 }
 
 #[test]
-fn end_to_end_a_crash_at_the_start_of_sources_disagree_resumes_to_the_same_network() {
+fn a_crash_during_sources_disagree_holds_the_unresolved_charge() {
     let uninterrupted = sources_fixture();
     let expected = run_searching(
         &uninterrupted,
@@ -4798,6 +4801,7 @@ fn end_to_end_a_crash_at_the_start_of_sources_disagree_resumes_to_the_same_netwo
     }));
     assert!(crashed.is_err(), "the build was killed");
     let run = only_run(&fixture);
+    let calls = model.requests().len();
     let resumed = run_searching(
         &fixture,
         &model,
@@ -4806,11 +4810,20 @@ fn end_to_end_a_crash_at_the_start_of_sources_disagree_resumes_to_the_same_netwo
         Some(&run),
         Search::Off,
     )
-    .expect("resumed");
-    assert_eq!(resumed.network, expected.network, "the same network");
+    .expect("the resume reports the unresolved call");
+    assert!(
+        resumed.network.is_none(),
+        "a partial run must not publish a network"
+    );
+    let stopped = resumed
+        .stopped
+        .expect("the unresolved charge holds the run");
+    assert_eq!(stopped.stage, "sources-disagree");
+    assert!(stopped.reason.contains("unresolved charge"), "{stopped:?}");
     assert_eq!(
-        resumed.suspected, expected.suspected,
-        "the same suspected items"
+        model.requests().len(),
+        calls,
+        "the interrupted call is never repeated"
     );
     assert_verifies(fixture);
     assert_verifies(uninterrupted);
@@ -5390,7 +5403,7 @@ fn two_stated_claims_citing_one_file_are_not_sent_to_sources_disagree() {
 }
 
 #[test]
-fn a_resumed_run_that_makes_another_network_than_the_head_is_refused_and_moves_nothing() {
+fn an_outage_requires_resume_instead_of_starting_a_second_build() {
     let fixture = Fixture::new(&[]);
     let inner = Runner::default();
     let outage = Outage {
@@ -5408,33 +5421,20 @@ fn a_resumed_run_that_makes_another_network_than_the_head_is_refused_and_moves_n
     .expect("a stop is a report");
     assert!(older.stopped.is_some(), "the older run stopped");
 
-    let newer = run(&fixture, &happy_model(), &Runner::default()).expect("the newer build");
-    let head = newer.network.expect("the newer build has a network");
-    assert_eq!(
-        fixture.store.head(&fixture.revision()).expect("head"),
-        Some(head)
-    );
-
     let before = tree_bytes(&fixture.state);
-    let error = run_on(
-        &fixture,
-        &happy_model(),
-        &Runner::default(),
-        &CounterNonce::default(),
-        Some(&older.run),
-    )
-    .expect_err("the older run is refused");
-    assert!(matches!(error, BuildError::HeadMoved { .. }), "got {error}");
+    let model = happy_model();
+    let error =
+        run(&fixture, &model, &Runner::default()).expect_err("a fresh duplicate is refused");
+    assert!(error.to_string().contains(older.run.as_str()), "{error}");
+    assert!(error.to_string().contains("resume"), "{error}");
+    assert!(model.requests().is_empty(), "no additional request is sent");
     assert_eq!(
         tree_bytes(&fixture.state),
         before,
-        "the refused resume leaves the whole store as it was"
+        "the refused build changes no state"
     );
-    assert_eq!(
-        fixture.store.head(&fixture.revision()).expect("head"),
-        Some(head),
-        "the head is not moved back"
-    );
+    assert_eq!(fixture.store.head(&fixture.revision()).expect("head"), None);
+
     assert_verifies(fixture);
 }
 
@@ -6837,7 +6837,7 @@ fn a_torn_transfer_at_the_journal_tail_is_settled_at_the_recorded_cost_when_the_
 }
 
 #[test]
-fn a_torn_reply_line_is_charged_worst_case_and_its_stage_is_asked_again_under_new_ids() {
+fn a_torn_reply_line_holds_without_repeating_the_call() {
     let fixture = Fixture::new(&[]);
     let run_id = stopped_build(&fixture);
     let index = index_path(&fixture, &run_id);
@@ -6866,46 +6866,27 @@ fn a_torn_reply_line_is_charged_worst_case_and_its_stage_is_asked_again_under_ne
         .to_owned();
     fs::write(&journal, format!("{intent}\n")).expect("only the intent");
 
-    let resumed = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
-        .expect("the resume asks the stage again and finishes");
-    assert_eq!(resumed.stopped, None);
-    assert!(
-        resumed
-            .notices
-            .iter()
-            .any(|notice| notice.path == "runs/run-0001/index.jsonl"),
-        "{:?}",
-        resumed.notices
-    );
+    let model = happy_model();
+    let resumed = run_with(&fixture, &model, &Runner::default(), Some(&run_id))
+        .expect("the resume reports its hold");
+    let stopped = resumed.stopped.expect("an uncertain charge holds the run");
+    assert_eq!(stopped.stage, "claims-stated");
+    assert!(stopped.reason.contains("unresolved charge"), "{stopped:?}");
+    assert!(model.requests().is_empty(), "no second call is sent");
+    assert!(resumed.network.is_none());
     let entries = journal_of(&fixture, &run_id);
-    let asked: Vec<&RecordId> = entries
-        .iter()
-        .filter_map(|entry| match entry {
-            JournalEntry::Intent { call, stage, .. } if stage.as_str() == "claims-stated" => {
-                Some(call)
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(asked.len(), 2, "the stage is asked again: {asked:?}");
-    assert_ne!(asked[0], asked[1], "the new call has a new id");
-    assert_eq!(*asked[0], first_call);
-    let interrupted = entries
-        .iter()
-        .any(|entry| matches!(entry, JournalEntry::Transfer { call, .. } if *call == first_call));
-    assert!(!interrupted, "the interrupted call keeps no transfer");
-    assert!(
-        resumed.model_cost.micro_dollars() >= worst_case,
-        "the interrupted call stays charged at its worst case"
-    );
     assert_eq!(
-        resumed.model_cost.micro_dollars(),
-        journal_charged(&entries) + worst_case
+        entries.len(),
+        1,
+        "the original intent remains the only entry"
+    );
+    assert!(
+        matches!(&entries[0], JournalEntry::Intent { call, worst_case: cost, .. } if *call == first_call && cost.micro_dollars() == worst_case)
     );
 }
 
 #[test]
-fn a_torn_failed_transfer_is_charged_its_worst_case_which_is_a_lower_bound_for_a_charge_above_it() {
+fn a_torn_failed_transfer_holds_before_any_further_call() {
     let fixture = Fixture::new(&[]);
     let first = FakeModel::new();
     first.set_worst_case(Cost::from_micro_dollars(5_000));
@@ -6938,24 +6919,19 @@ fn a_torn_failed_transfer_is_charged_its_worst_case_which_is_a_lower_bound_for_a
     )
     .expect("tear");
 
-    let resumed = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
-        .expect("the resume finishes the run");
-    assert_eq!(resumed.stopped, None);
-    assert!(
-        resumed
-            .notices
-            .iter()
-            .any(|notice| notice.path == "runs/run-0001/journal.jsonl"),
-        "{:?}",
-        resumed.notices
-    );
-    // The interrupted call is charged its worst case, 5,000, and not the 9,000 its failed transfer recorded: the run ledger
-    // is a lower bound here. The gateway transfer log is the authority for spend and the cap.
-    let entries = journal_of(&fixture, &run_id);
+    let before = fs::read(&journal).expect("read torn journal");
+    let model = happy_model();
+    let resumed = run_with(&fixture, &model, &Runner::default(), Some(&run_id))
+        .expect("the resume reports its hold");
+    let stopped = resumed.stopped.expect("an uncertain charge holds the run");
+    assert_eq!(stopped.stage, "claims-inferred");
+    assert!(stopped.reason.contains("unresolved charge"), "{stopped:?}");
+    assert!(model.requests().is_empty(), "no second call is sent");
+    assert!(resumed.network.is_none());
     assert_eq!(
-        resumed.model_cost.micro_dollars(),
-        journal_charged(&entries) + 5_000,
-        "{entries:?}"
+        fs::read(&journal).unwrap(),
+        before,
+        "the failed call remains unresolved"
     );
 }
 
@@ -10930,4 +10906,130 @@ fn a_pair_refused_twice_leaves_one_rejected_entry_and_a_pair_judged_after_a_refu
         4,
         "four of the six pairs are judged"
     );
+}
+
+#[test]
+fn an_interrupted_build_refuses_a_fresh_duplicate_and_a_changed_cap_before_model_calls() {
+    let fixture = Fixture::new(&[]);
+    let run_id = stopped_build(&fixture);
+    let model = happy_model();
+    let runner = Runner::default();
+    let nonces = CounterNonce::default();
+    let fresh = build(&fixture.input(&model, &runner, &nonces));
+    assert!(
+        fresh.is_err(),
+        "a fresh duplicate must be refused: {fresh:?}"
+    );
+    assert!(fresh.unwrap_err().to_string().contains("resume"));
+    assert!(model.requests().is_empty());
+
+    let different_cap = build(&BuildInput {
+        resume: Some(&run_id),
+        max_cost: Cost::from_micro_dollars(5_000_001),
+        ..fixture.input(&model, &runner, &nonces)
+    });
+    let error = different_cap.expect_err("a changed cap must be refused");
+    assert!(error.to_string().contains("spending cap"), "{error}");
+    assert!(model.requests().is_empty(), "the cap check precedes calls");
+}
+
+/// A second local commit makes a distinct build key in the same evidence store.
+fn next_revision(fixture: &Fixture) -> String {
+    fs::write(
+        fixture.repo.join("new-file.txt"),
+        "second fixture revision\n",
+    )
+    .unwrap();
+    git(&fixture.repo, &["add", "new-file.txt"]);
+    git(
+        &fixture.repo,
+        &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "second"],
+    );
+    git(&fixture.repo, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn an_unresolved_charge_in_another_run_holds_a_new_revision_before_provider_calls() {
+    let fixture = Fixture::new(&[]);
+    let run_id = stopped_build(&fixture);
+    let journal = run_journal(&fixture, &run_id);
+    let content = fs::read_to_string(&journal).unwrap();
+    let intent = content.lines().next().unwrap();
+    fs::write(&journal, format!("{intent}\n")).unwrap();
+    let revision = next_revision(&fixture);
+    let model = happy_model();
+    let runner = Runner::default();
+    let nonces = CounterNonce::default();
+    let result = build(&BuildInput {
+        revision: &revision,
+        ..fixture.input(&model, &runner, &nonces)
+    });
+    match result {
+        Ok(report) => {
+            let stopped = report.stopped.expect("unresolved charge must stop the run");
+            assert!(stopped.reason.contains("unresolved charge"), "{stopped:?}");
+            assert!(report.network.is_none());
+        }
+        Err(error) => assert!(error.to_string().contains("unresolved"), "{error}"),
+    }
+    assert!(
+        model.requests().is_empty(),
+        "an unrelated revision must not trigger a provider call"
+    );
+}
+
+#[test]
+fn a_run_with_journal_entries_and_a_missing_or_torn_run_index_fails_closed() {
+    for torn in [false, true] {
+        let fixture = Fixture::new(&[]);
+        let run_id = stopped_build(&fixture);
+        let index = index_path(&fixture, &run_id);
+        if torn {
+            fs::write(&index, b"{\"kind\":\"run\"").unwrap();
+        } else {
+            fs::remove_file(&index).unwrap();
+        }
+        let revision = next_revision(&fixture);
+        let model = happy_model();
+        let runner = Runner::default();
+        let nonces = CounterNonce::default();
+        let result = build(&BuildInput {
+            revision: &revision,
+            ..fixture.input(&model, &runner, &nonces)
+        });
+        assert!(
+            matches!(result, Err(BuildError::Store(_))),
+            "torn={torn}: {result:?}"
+        );
+        assert!(model.requests().is_empty(), "torn={torn}: no model request");
+    }
+}
+
+#[test]
+fn a_torn_transfer_in_another_run_keeps_its_intent_unsettled() {
+    let fixture = Fixture::new(&[]);
+    let run_id = stopped_build(&fixture);
+    let journal = run_journal(&fixture, &run_id);
+    let text = fs::read_to_string(&journal).unwrap();
+    let intent = text.lines().next().unwrap();
+    fs::write(&journal, format!("{intent}\n{{\"kind\":\"transfer\"")).unwrap();
+    let revision = next_revision(&fixture);
+    let model = happy_model();
+    let runner = Runner::default();
+    let nonces = CounterNonce::default();
+    let result = build(&BuildInput {
+        revision: &revision,
+        ..fixture.input(&model, &runner, &nonces)
+    });
+    match result {
+        Ok(report) => {
+            let stopped = report
+                .stopped
+                .expect("the torn transfer leaves an unresolved charge");
+            assert!(stopped.reason.contains("unresolved charge"), "{stopped:?}");
+            assert!(report.network.is_none());
+        }
+        Err(error) => assert!(error.to_string().contains("unresolved"), "{error}"),
+    }
+    assert!(model.requests().is_empty());
 }

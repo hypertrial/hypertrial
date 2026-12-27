@@ -7,6 +7,8 @@
 //! The usage and exit-code cases at the end run the real binary, which takes the production ports. They never reach the
 //! runner or the model, because they are refused while the arguments are checked.
 
+mod review_cases;
+
 use hypertrial_cli::args::{Credentials, ModelMode};
 use hypertrial_cli::{
     Environment, Failure, Finish, LiveCredential, ModelSetup, Production, execute_with,
@@ -106,6 +108,7 @@ type PortSetup = (ModelMode, Option<String>);
 struct Fakes {
     /// The reason the runner is unavailable at the gate, when it is.
     gate: Option<String>,
+    enforce_test_policy: bool,
     /// The model steps.
     script: Vec<Scripted>,
     /// Whether every check fails to run.
@@ -352,6 +355,9 @@ impl Environment for Fakes {
             setup.provider,
             Text::new(setup.model).map_err(|error| format!("--model: {error}"))?,
         );
+        if setup.mode == ModelMode::Prepare {
+            return hypertrial_cli::prepare_port_for_tests(setup);
+        }
         match credential {
             // An `ant` sign-in is the live port over a loopback provider, so its calls go to the stub and never to the
             // Anthropic endpoint. The production provider is built only by a unit test in commands.rs, which sends nothing.
@@ -362,7 +368,11 @@ impl Environment for Fakes {
                     url,
                 )
                 .map_err(|error| format!("the loopback stub: {error}"))?;
-                live_port_for_tests(setup, Box::new(provider))
+                if self.enforce_test_policy {
+                    hypertrial_cli::policy_port_for_tests(setup, Box::new(provider))
+                } else {
+                    live_port_for_tests(setup, Box::new(provider))
+                }
             }
             // A keychain key is sent to the loopback stub only when a test names one, so the scripted model answers otherwise.
             Some(LiveCredential::Claude(key @ Credential::ApiKey(_)))
@@ -1033,8 +1043,6 @@ fn a_build_stops_at_the_budget_and_resumes_then_check_and_verify_pass() {
 fn a_no_op_revision_writes_nothing_and_reports_the_base_network() {
     let sandbox = Sandbox::new();
     let network = built(&sandbox);
-    let unchanged = sandbox.root.join("unchanged");
-    write_tree(&unchanged, &fixture_files());
     let before = tree(&sandbox.state);
 
     let run = call(
@@ -1043,8 +1051,8 @@ fn a_no_op_revision_writes_nothing_and_reports_the_base_network() {
             &[
                 "--base",
                 &sandbox.revision,
-                "--change-dir",
-                path(&unchanged),
+                "--change-commit",
+                &sandbox.revision,
             ],
         ),
         &Fakes::resumed_run(),
@@ -1079,6 +1087,48 @@ fn a_no_op_revision_writes_nothing_and_reports_the_base_network() {
     assert_eq!(stored.code, 0, "stderr: {:?}", stored.stderr);
     assert!(stdout_of(&stored)["report"]["identity"].is_null());
     assert!(report["identity"].is_object());
+}
+
+#[test]
+fn an_identical_directory_has_its_own_revision_and_can_be_replayed() {
+    let sandbox = Sandbox::new();
+    let base_network = built(&sandbox);
+    let unchanged = sandbox.root.join("unchanged");
+    write_tree(&unchanged, &fixture_files());
+    let run = || {
+        call(
+            &sandbox.args(
+                "revise",
+                &[
+                    "--base",
+                    &sandbox.revision,
+                    "--change-dir",
+                    path(&unchanged),
+                ],
+            ),
+            &Fakes::resumed_run(),
+        )
+    };
+    let first = run();
+    assert_eq!(first.code, 0, "{:?}", first.stderr);
+    let first = stdout_of(&first);
+    let revision = first["report"]["revision"].as_str().unwrap();
+    let network = first["report"]["network"].as_str().unwrap();
+    assert_ne!(revision, sandbox.revision);
+    assert_ne!(network, base_network);
+    assert_eq!(first["already_applied"], false);
+    assert_eq!(first["check_runs"], 1);
+    assert_eq!(first["report"]["spent_usd"], "0.000000");
+    let before = tree(&sandbox.state);
+    let second = run();
+    assert_eq!(second.code, 0, "{:?}", second.stderr);
+    let second = stdout_of(&second);
+    assert_eq!(second["report"]["revision"], revision);
+    assert_eq!(second["report"]["network"], network);
+    assert_eq!(second["already_applied"], true);
+    assert_eq!(second["check_runs"], 0);
+    assert_eq!(tree(&sandbox.state), before);
+    assert_eq!(sandbox.verify().code, 0);
 }
 
 #[test]
@@ -2227,6 +2277,10 @@ impl StubAnthropic {
         Self::serve_body(body, first)
     }
 
+    fn start_checks_and_reviews() -> Self {
+        Self::serve_body("fixture-checks-and-reviews".to_owned(), &[])
+    }
+
     fn serve_body(body: String, first: &[u16]) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         listener.set_nonblocking(true).expect("non-blocking");
@@ -2352,6 +2406,29 @@ fn serve(mut stream: TcpStream, status: u16, body: &str, seen: &Mutex<Vec<String
     seen.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push(header(&head, "authorization").unwrap_or_default());
+    // Status zero simulates the server closing after it received the full request.
+    if status == 0 {
+        return;
+    }
+    let dynamic;
+    let body = if body == "fixture-checks-and-reviews" {
+        let request: Value = serde_json::from_slice(&bytes[head_end..head_end + length]).unwrap();
+        let required = &request["output_config"]["format"]["schema"]["required"];
+        let reply = if required
+            .as_array()
+            .is_some_and(|values| values.contains(&json!("reviews")))
+        {
+            step_approve_reply(&[1])
+        } else {
+            step_checks_reply(&[1])
+        };
+        dynamic = event_stream(&json!({"id":"msg_stub","type":"message","model":MODEL,
+            "content":[{"type":"text","text":reply.to_string()}],"stop_reason":"end_turn",
+            "usage":{"input_tokens":3,"output_tokens":1}}));
+        dynamic.as_str()
+    } else {
+        body
+    };
     let (reason, retry_after) = match status {
         429 => ("Too Many Requests", "retry-after: 0\r\n"),
         _ => ("OK", ""),
@@ -2519,6 +2596,43 @@ fn a_live_build_whose_ant_cannot_sign_in_stops_at_its_first_call_with_the_hint_a
 const TOKEN: &str = "stub-ant-token-0123456789abcdef";
 
 #[test]
+fn a_connection_closed_after_dispatch_holds_a_reopened_build_without_another_send() {
+    let sandbox = Sandbox::new();
+    let stub = StubAnthropic::start(&stated_reply(), &[0]);
+    let env = Fakes {
+        ant: Ant::At(stand_in_token(&sandbox.root, TOKEN)),
+        stub_url: Some(stub.url.clone()),
+        ..Fakes::default()
+    };
+    let first = call(
+        &sandbox.build_args_in_mode("live", &["--credentials", "ant"]),
+        &env,
+    );
+    assert_ne!(
+        first.code, 0,
+        "a dropped response cannot complete the build"
+    );
+    assert_eq!(
+        stub.authorizations().len(),
+        1,
+        "the server received the request"
+    );
+    let resumed = call(
+        &sandbox.build_args_in_mode("live", &["--credentials", "ant", "--resume", "run-0001"]),
+        &env,
+    );
+    assert_ne!(
+        resumed.code, 0,
+        "an uncertain charge requires reconciliation"
+    );
+    assert_eq!(
+        stub.authorizations().len(),
+        1,
+        "resume cannot send the same paid request again"
+    );
+}
+
+#[test]
 fn a_live_ant_build_sends_the_token_as_a_bearer_header_and_its_first_reply_is_accepted() {
     let sandbox = Sandbox::new();
     let stub = StubAnthropic::start(&stated_reply(), &[]);
@@ -2578,68 +2692,106 @@ fn a_live_ant_build_sends_the_token_as_a_bearer_header_and_its_first_reply_is_ac
 }
 
 #[test]
-fn a_sign_in_that_fails_on_a_retry_gives_the_hint_and_only_the_first_attempt_is_sent() {
+fn client_errors_with_unknown_charge_hold_after_reopen() {
+    for status in [400, 401] {
+        let sandbox = Sandbox::new();
+        let stub = StubAnthropic::start(&stated_reply(), &[status]);
+        let env = Fakes {
+            ant: Ant::At(stand_in_token(&sandbox.root, TOKEN)),
+            stub_url: Some(stub.url.clone()),
+            ..Fakes::default()
+        };
+        let first = call(
+            &sandbox.build_args_in_mode("live", &["--credentials", "ant"]),
+            &env,
+        );
+        assert_ne!(first.code, 0, "{status}: {:?}", first.stderr);
+        assert_eq!(stub.authorizations().len(), 1);
+        let resumed = call(
+            &sandbox.build_args_in_mode("live", &["--credentials", "ant", "--resume", "run-0001"]),
+            &env,
+        );
+        assert_ne!(resumed.code, 0, "{status}: {:?}", resumed.stderr);
+        assert_eq!(
+            stub.authorizations().len(),
+            1,
+            "status {status} has uncertain billing"
+        );
+    }
+}
+
+#[test]
+fn repeated_connections_refused_before_sending_allow_explicit_resume() {
     let sandbox = Sandbox::new();
-    // The first attempt is answered with a rate limit, so it was sent. The retry is the second attempt, and its sign-in fails.
-    let stub = StubAnthropic::start(&stated_reply(), &[429]);
-    // The first run of the stand-in prints the token. Its second run, the retry's, exits without one.
-    let runs = sandbox.root.join("runs.txt");
-    let ant = write_stand_in(
-        &sandbox.root,
-        &format!(
-            "if [ \"$(wc -l < '{}' | tr -d ' ')\" -gt 1 ]; then exit 1; fi\necho {TOKEN}\nexit 0\n",
-            runs.display()
-        ),
+    let ant = stand_in_token(&sandbox.root, TOKEN);
+    let down = Fakes {
+        ant: Ant::At(ant.clone()),
+        ..Fakes::default()
+    };
+    let first = call(
+        &sandbox.build_args_in_mode("live", &["--credentials", "ant"]),
+        &down,
     );
-    let env = Fakes {
+    assert_ne!(first.code, 0, "{:?}", first.stderr);
+    for _ in 0..2 {
+        let stopped = call(
+            &sandbox.build_args_in_mode("live", &["--credentials", "ant", "--resume", "run-0001"]),
+            &down,
+        );
+        assert_ne!(stopped.code, 0, "{:?}", stopped.stderr);
+    }
+    let stub = StubAnthropic::start(&stated_reply(), &[]);
+    let up = Fakes {
         ant: Ant::At(ant),
         stub_url: Some(stub.url.clone()),
         ..Fakes::default()
     };
+    let resumed = call(
+        &sandbox.build_args_in_mode("live", &["--credentials", "ant", "--resume", "run-0001"]),
+        &up,
+    );
+    assert!(
+        !stub.authorizations().is_empty(),
+        "a known pre-send failure must permit retry: {:?}",
+        resumed.stderr
+    );
+    assert_ne!(
+        stdout_of(&resumed)["report"]["error"]["stage"],
+        "claims-stated"
+    );
+}
 
-    let run = call(
-        &sandbox.build_args_in_mode("live", &["--credentials", "ant"]),
-        &env,
-    );
-
-    assert_eq!(run.code, 3, "{:?}", run.stderr);
-    assert_eq!(run.stderr.len(), 3, "{:?}", run.stderr);
-    assert!(
-        run.stderr[0].starts_with("stopped claims-stated: ")
-            && run.stderr[0]
-                .ends_with("; resume with --resume run-0001 --model-mode live --credentials ant"),
-        "{:?}",
-        run.stderr
-    );
-    assert!(
-        run.stderr[1]
-            .starts_with("cause: `ant auth print-credentials --access-token` exited with status 1"),
-        "{:?}",
-        run.stderr
-    );
-    assert!(
-        run.stderr[2].starts_with("hint: could not read the ant sign-in"),
-        "{:?}",
-        run.stderr
-    );
-    let report = &stdout_of(&run)["report"];
-    assert_eq!(report["error"]["stage"], "claims-stated");
-    // The rate-limited attempt was answered, so the gateway charges it the worst case until the price table confirms that
-    // a status costs nothing. The sign-in failure that followed was not sent and adds nothing to that charge. The worst case
-    // is priced on the request's bytes, so the sentences that claims-stated/2 and claims-stated/3 added to its instruction
-    // (30 bytes for 4 micro-dollars, then 232 bytes for 29, at the cache-write rate) are the whole change from 0.005508.
-    // The request's `"stream": true` field (14 bytes) adds the last 2 micro-dollars, from 0.005541 to 0.005543.
-    assert_eq!(report["error"]["spent"], "0.005543", "{report}");
-    assert_eq!(
-        stub.authorizations(),
-        [format!("Bearer {TOKEN}")],
-        "only the first attempt was sent; the retry was refused before its request"
-    );
-    assert_eq!(
-        stand_in_runs(&sandbox.root).len(),
-        2,
-        "the sign-in ran for each attempt"
-    );
+#[test]
+fn rate_limit_and_overload_hold_claude_without_an_automatic_or_resumed_send() {
+    for status in [429, 503] {
+        let sandbox = Sandbox::new();
+        let stub = StubAnthropic::start(&stated_reply(), &[status]);
+        let env = Fakes {
+            ant: Ant::At(stand_in_token(&sandbox.root, TOKEN)),
+            stub_url: Some(stub.url.clone()),
+            ..Fakes::default()
+        };
+        let first = call(
+            &sandbox.build_args_in_mode("live", &["--credentials", "ant"]),
+            &env,
+        );
+        assert_ne!(first.code, 0, "{status}: {:?}", first.stderr);
+        assert_eq!(
+            stub.authorizations().len(),
+            1,
+            "status {status} must not trigger a retry"
+        );
+        let resumed = call(
+            &sandbox.build_args_in_mode("live", &["--credentials", "ant", "--resume", "run-0001"]),
+            &env,
+        );
+        assert_ne!(resumed.code, 0, "{status}: {:?}", resumed.stderr);
+        assert_eq!(
+            stub.authorizations().len(),
+            1,
+            "status {status} must hold a resumed call"
+        );
+    }
 }
 
 #[test]
@@ -2714,7 +2866,7 @@ fn a_sign_in_stop_resumed_with_a_working_sign_in_sends_the_call_and_goes_past_th
 fn a_live_ant_build_whose_sign_in_is_rejected_prints_the_cause_and_the_hint_and_the_call_was_sent()
 {
     let sandbox = Sandbox::new();
-    // The stub refuses the first request with 401. That request was sent, so the call is charged for it.
+    // The stub refuses the first request with 401 after dispatch. Its cost remains reserved until reconciled.
     let stub = StubAnthropic::start(&stated_reply(), &[401]);
     let ant = stand_in_token(&sandbox.root, TOKEN);
     let env = Fakes {
@@ -2735,7 +2887,7 @@ fn a_live_ant_build_whose_sign_in_is_rejected_prints_the_cause_and_the_hint_and_
     assert_eq!(run.stderr.len(), 3, "{:?}", run.stderr);
     assert!(
         run.stderr[0]
-            .starts_with("stopped claims-stated: call call-run-0001-1 failed: the provider refused the credential; resume with"),
+            .starts_with("stopped claims-stated: call call-run-0001-1 has an unresolved charge; reconcile the transfer log before resuming; resume with"),
         "{:?}",
         run.stderr
     );
@@ -2755,7 +2907,7 @@ fn a_live_ant_build_whose_sign_in_is_rejected_prints_the_cause_and_the_hint_and_
     assert_eq!(report["error"]["stage"], "claims-stated");
     assert_ne!(
         report["error"]["spent"], "0.000000",
-        "the rejected request was sent, so it is charged"
+        "the sent request has an unresolved cost reservation"
     );
     assert_eq!(
         stub.authorizations(),
@@ -2782,7 +2934,7 @@ fn a_live_keychain_build_whose_key_is_rejected_prints_the_cause_without_the_ant_
     assert_eq!(run.stderr.len(), 2, "{:?}", run.stderr);
     assert!(
         run.stderr[0]
-            .starts_with("stopped claims-stated: call call-run-0001-1 failed: the provider refused the credential; resume with")
+            .starts_with("stopped claims-stated: call call-run-0001-1 has an unresolved charge; reconcile the transfer log before resuming; resume with")
             && run.stderr[0].ends_with("--model-mode live --credentials keychain"),
         "{:?}",
         run.stderr
@@ -4043,11 +4195,13 @@ fn a_silent_defect_that_only_a_new_check_finds_is_a_finding_and_the_revise_witho
 }
 
 #[test]
-fn a_stopped_step_exits_0_is_committed_as_it_stopped_and_a_repeat_returns_it_stored() {
+fn a_stopped_step_preserves_the_old_head_and_requires_explicit_resume() {
     let sandbox = Sandbox::new();
     built(&sandbox);
     let defect = sandbox.root.join("defect");
     write_tree(&defect, &defective_files());
+    let revisions = sandbox.target_dir().join("revisions");
+    let before = tree(&revisions);
     let stopped = Fakes {
         script: vec![Scripted::BudgetStop {
             stage: "checks-change",
@@ -4056,37 +4210,43 @@ fn a_stopped_step_exits_0_is_committed_as_it_stopped_and_a_repeat_returns_it_sto
     };
 
     let run = call(&revise_with(&sandbox, &defect, &STEP_FLAGS), &stopped);
-
-    assert_eq!(run.code, 0, "{:?}", run.stderr);
+    assert_eq!(run.code, 3, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
     assert!(
-        run.stderr
-            .iter()
-            .any(|line| line.starts_with("stopped checks-change: ")
-                && line.ends_with("the new checks of this revision are not resumed")),
+        run.stderr.iter().any(|line| line.contains("checks-change")
+            && line.contains("nothing was committed")
+            && line.contains("--resume run-0002")),
         "{:?}",
         run.stderr
     );
-    assert!(
-        run.stderr.iter().all(|line| !line.contains("--resume")),
-        "a stopped step names no resume: {:?}",
-        run.stderr
-    );
     assert_eq!(
-        stdout_of(&run)["report"]["new_checks"]["stopped"]["stage"],
-        "checks-change"
+        tree(&revisions),
+        before,
+        "an interruption cannot publish a new head"
     );
-    assert_eq!(sandbox.verify().code, 0, "the committed head verifies");
+    assert_eq!(sandbox.verify().code, 0);
 
-    // A repeat returns the revision as it was committed, and calls nothing.
-    let repeat = call(&revise_with(&sandbox, &defect, &STEP_FLAGS), &guard_step());
+    let fresh = call(&revise_with(&sandbox, &defect, &STEP_FLAGS), &guard_step());
+    assert_ne!(
+        fresh.code, 0,
+        "a fresh invocation must not restart an unfinished paid review"
+    );
+    assert!(fresh.stdout.is_none());
+    assert_eq!(tree(&revisions), before);
 
-    assert_eq!(repeat.code, 0, "{:?}", repeat.stderr);
-    let envelope = stdout_of(&repeat);
-    assert_eq!(envelope["already_applied"], true);
-    assert_eq!(envelope["check_runs"], 0);
+    let mut resume = STEP_FLAGS.to_vec();
+    resume.extend(["--resume", "run-0002"]);
+    let finished = call(&revise_with(&sandbox, &defect, &resume), &guard_step());
+    assert_eq!(finished.code, 0, "{:?}", finished.stderr);
     assert_eq!(
-        envelope["report"]["new_checks"]["stopped"]["stage"],
-        "checks-change"
+        stdout_of(&finished)["report"]["new_checks"]["run"],
+        "run-0002"
+    );
+    assert!(stdout_of(&finished)["report"]["new_checks"]["stopped"].is_null());
+    assert_ne!(
+        tree(&revisions),
+        before,
+        "the completed revision is published"
     );
 }
 
@@ -4322,17 +4482,17 @@ fn a_step_that_loses_the_runner_resumes_with_the_flags_its_message_names() {
     );
 }
 
-/// A live step whose `ant` sign-in the provider refuses stops with the cause, is committed, and a repeat says so on
-/// stderr. The ant profile reaches the port.
+/// A refused sign-in leaves the prior head intact and requires explicit resume.
 #[test]
-fn a_live_step_whose_sign_in_is_refused_names_its_cause_and_its_repeat_says_so() {
+fn a_live_step_whose_sign_in_is_refused_names_its_cause_and_requires_resume() {
     let sandbox = Sandbox::new();
     built(&sandbox);
-    // The stub refuses the first request with 401.
     let stub = StubAnthropic::start(&stated_reply(), &[401]);
     let ant = stand_in_token(&sandbox.root, TOKEN);
     let defect = sandbox.root.join("defect");
     write_tree(&defect, &defective_files());
+    let revisions = sandbox.target_dir().join("revisions");
+    let before = tree(&revisions);
     let env = Fakes {
         ant: Ant::At(ant),
         stub_url: Some(stub.url.clone()),
@@ -4350,10 +4510,16 @@ fn a_live_step_whose_sign_in_is_refused_names_its_cause_and_its_repeat_says_so()
         "--ant-profile",
         "console",
     ];
-
     let run = call(&revise_with(&sandbox, &defect, &flags), &env);
-
-    assert_eq!(run.code, 0, "a stopped step is committed: {:?}", run.stderr);
+    assert_eq!(run.code, 3, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert!(
+        run.stderr
+            .iter()
+            .any(|line| line.contains("--resume run-0002")),
+        "{:?}",
+        run.stderr
+    );
     assert!(
         run.stderr
             .iter()
@@ -4363,22 +4529,21 @@ fn a_live_step_whose_sign_in_is_refused_names_its_cause_and_its_repeat_says_so()
     );
     assert_eq!(
         *env.setups.lock().unwrap(),
-        vec![(ModelMode::Live, Some("console".to_owned()))],
-        "the ant profile reaches the port"
+        vec![(ModelMode::Live, Some("console".to_owned()))]
     );
-
+    assert_eq!(tree(&revisions), before);
+    let sent = stub.authorizations().len();
     let repeat = call(&revise_with(&sandbox, &defect, &flags), &env);
-
-    assert_eq!(repeat.code, 0, "{:?}", repeat.stderr);
-    assert_eq!(stdout_of(&repeat)["already_applied"], true);
-    assert!(
-        repeat
-            .stderr
-            .iter()
-            .any(|line| line.starts_with("stopped ") && line.ends_with("are not resumed")),
-        "a repeat of a stopped revision says so: {:?}",
-        repeat.stderr
+    assert_ne!(
+        repeat.code, 0,
+        "a fresh run must not replace the stopped run"
     );
+    assert_eq!(
+        stub.authorizations().len(),
+        sent,
+        "a duplicate invocation must not send"
+    );
+    assert_eq!(tree(&revisions), before);
 }
 
 /// The flags of a live step with the `ant` sign-in and the profile `console`, at the cap `max` in dollars.
@@ -4413,10 +4578,11 @@ fn a_step_counts_the_spend_the_transfer_log_already_holds_against_its_cap() {
         .map(|name| {
             let dir = sandbox.root.join(name);
             write_tree(&dir, &dequeue_defective_files());
+            fs::write(dir.join("change-label.txt"), name).unwrap();
             dir
         })
         .collect();
-    let stub = StubAnthropic::start(&step_checks_reply(&[1]), &[]);
+    let stub = StubAnthropic::start_checks_and_reviews();
     let live = Fakes {
         ant: Ant::At(stand_in_token(&sandbox.root, TOKEN)),
         stub_url: Some(stub.url.clone()),
@@ -4425,13 +4591,9 @@ fn a_step_counts_the_spend_the_transfer_log_already_holds_against_its_cap() {
 
     // The steps spend through the gateway, which writes the target's transfer log: the cap is on the whole log. Their spend
     // is what the log holds. The boundary of a reopened budget, to the micro-dollar, is tested in the model crate.
-    let mut held = dollars_micro(
-        stdout_of(&call(
-            &revise_with(&sandbox, &defect, &ant_step_flags("1")),
-            &live,
-        ))["report"]["new_checks"]["cost_usd"]
-            .as_str(),
-    );
+    let first = call(&revise_with(&sandbox, &defect, &ant_step_flags("1")), &live);
+    assert_eq!(first.code, 0, "{:?}", first.stderr);
+    let mut held = dollars_micro(stdout_of(&first)["report"]["new_checks"]["cost_usd"].as_str());
     for change in &changes[..2] {
         let run = call(&revise_with(&sandbox, change, &ant_step_flags("1")), &live);
         assert_eq!(run.code, 0, "{:?}", run.stderr);
@@ -4445,12 +4607,15 @@ fn a_step_counts_the_spend_the_transfer_log_already_holds_against_its_cap() {
         &revise_with(&sandbox, &changes[2], &ant_step_flags(&dollars(held))),
         &live,
     );
-    assert_eq!(capped.code, 0, "{:?}", capped.stderr);
-    let checks = &stdout_of(&capped)["report"]["new_checks"];
-    assert!(checks["stopped"].is_object(), "{checks}");
+    assert_eq!(capped.code, 3, "{:?}", capped.stderr);
+    assert!(capped.stdout.is_none());
     assert!(
-        checks["checks"].as_array().is_some_and(Vec::is_empty),
-        "{checks}"
+        capped
+            .stderr
+            .iter()
+            .any(|line| line.contains("nothing was committed") && line.contains("--resume")),
+        "{:?}",
+        capped.stderr
     );
     assert_eq!(
         stub.authorizations().len(),
@@ -5413,6 +5578,20 @@ fn a_live_port_refuses_a_key_of_the_other_provider_and_is_made_for_its_own() {
     let dir = TempDir::new().expect("temp dir");
     let state = dir.path().join("state");
     fs::create_dir_all(&state).expect("state");
+    let policy_dir = state.join("transfer-policy");
+    fs::create_dir(&policy_dir).expect("policy directory");
+    fs::set_permissions(&policy_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    for (provider, model) in [("anthropic", MODEL), ("openai", OPENAI_MODEL)] {
+        let path = policy_dir.join(format!("{TARGET}.{provider}.json"));
+        fs::write(
+            &path,
+            json!({"format":"hypertrial-transfer/1", "target":TARGET,
+            "provider":provider, "model":model, "body_sha256":["0".repeat(64)]})
+            .to_string(),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let claude = live_setup(ModelProvider::Anthropic, MODEL, &state);
     let openai = live_setup(ModelProvider::OpenAi, OPENAI_MODEL, &state);
     let key_for = |setup: &ModelSetup<'_>| {
@@ -5435,10 +5614,7 @@ fn a_live_port_refuses_a_key_of_the_other_provider_and_is_made_for_its_own() {
 }
 
 #[test]
-fn an_openai_call_refused_with_a_rate_limit_is_sent_again_inside_the_openai_deadline() {
-    // The stub answers the first request with 429 and `retry-after: 0`, so the wait is zero and the test waits for nothing.
-    // The retry is allowed only when the deadline covers the first attempt's time limit twice: the OpenAI deadline of 3,600
-    // seconds does, the default of 1,200 seconds does not (O101).
+fn an_openai_rate_limit_holds_the_run_without_an_automatic_or_resumed_send() {
     let sandbox = Sandbox::new();
     let stub = StubAnthropic::start_openai(&stated_reply(), &[429]);
     let env = Fakes {
@@ -5446,21 +5622,18 @@ fn an_openai_call_refused_with_a_rate_limit_is_sent_again_inside_the_openai_dead
         stub_url: Some(stub.url.clone()),
         ..Fakes::default()
     };
-
-    let run = call(&openai_build_args(&sandbox, &[]), &env);
-
-    assert!(
-        stub.authorizations().len() >= 2,
-        "the rate-limited call was not sent again: {:?} {:?}",
-        stub.authorizations(),
-        run.stderr
+    let first = call(&openai_build_args(&sandbox, &[]), &env);
+    assert_ne!(first.code, 0, "{:?}", first.stderr);
+    assert_eq!(stub.authorizations().len(), 1);
+    let resumed = call(
+        &openai_build_args(&sandbox, &["--resume", "run-0001"]),
+        &env,
     );
-    assert!(
-        !run.stderr
-            .iter()
-            .any(|line| line.contains("the provider's rate limit was reached")),
-        "{:?}",
-        run.stderr
+    assert_ne!(resumed.code, 0, "{:?}", resumed.stderr);
+    assert_eq!(
+        stub.authorizations().len(),
+        1,
+        "resume requires reconciliation before sending"
     );
 }
 
@@ -6112,4 +6285,58 @@ fn a_plain_revise_with_a_blocked_check_names_its_step_and_its_unchecked_claim_an
     assert!(repeat.stderr.is_empty(), "{:?}", repeat.stderr);
     assert_eq!(stdout_of(&repeat)["already_applied"], true);
     assert_eq!(canonical(&stdout_of(&repeat)["report"]), canonical(report));
+}
+
+#[test]
+fn prepared_body_is_inspected_authorized_and_resumed_without_sending_earlier() {
+    let sandbox = Sandbox::new();
+    let prepare = Fakes::default();
+    let stopped = call(&sandbox.build_args_in_mode("prepare", &[]), &prepare);
+    assert_eq!(stopped.code, 3, "{:?}", stopped.stderr);
+    assert_eq!(stdout_of(&stopped)["report"]["run"], "run-0001");
+    assert_eq!(stdout_of(&stopped)["report"]["spent_usd"], "0.000000");
+    let model = Digest::of_bytes(MODEL.as_bytes()).to_string();
+    let folder = sandbox
+        .state
+        .join("transfer-prepared")
+        .join(TARGET)
+        .join("anthropic")
+        .join(model);
+    let paths: Vec<_> = fs::read_dir(&folder)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(paths.len(), 1);
+    let body = fs::read(&paths[0]).unwrap();
+    let digest = Digest::of_bytes(&body).to_string();
+    assert_eq!(paths[0].file_stem().unwrap().to_str().unwrap(), digest);
+    let policy_dir = sandbox.state.join("transfer-policy");
+    fs::create_dir(&policy_dir).unwrap();
+    fs::set_permissions(&policy_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let policy = policy_dir.join(format!("{TARGET}.anthropic.json"));
+    fs::write(&policy,json!({"format":"hypertrial-transfer/1","target":TARGET,"provider":"anthropic","model":MODEL,"body_sha256":["0".repeat(64)]}).to_string()).unwrap();
+    let stub = StubAnthropic::start(&stated_reply(), &[]);
+    let live = Fakes {
+        ant: Ant::At(stand_in_token(&sandbox.root, TOKEN)),
+        stub_url: Some(stub.url.clone()),
+        enforce_test_policy: true,
+        ..Fakes::default()
+    };
+    let resumed =
+        || sandbox.build_args_in_mode("live", &["--credentials", "ant", "--resume", "run-0001"]);
+    let denied = call(&resumed(), &live);
+    assert_eq!(denied.code, 3, "{:?}", denied.stderr);
+    assert!(stub.authorizations().is_empty());
+    fs::write(&policy,json!({"format":"hypertrial-transfer/1","target":TARGET,"provider":"anthropic","model":MODEL,"body_sha256":[digest]}).to_string()).unwrap();
+    let allowed = call(&resumed(), &live);
+    assert_eq!(allowed.code, 3, "{:?}", allowed.stderr);
+    assert_eq!(stub.authorizations().len(), 1);
+    assert_eq!(stdout_of(&allowed)["report"]["run"], "run-0001");
+    let next = call(
+        &sandbox.build_args_in_mode("prepare", &["--resume", "run-0001"]),
+        &prepare,
+    );
+    assert_eq!(next.code, 3, "{:?}", next.stderr);
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
+    assert_eq!(stub.authorizations().len(), 1);
 }

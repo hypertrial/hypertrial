@@ -7,7 +7,8 @@ use crate::Error;
 use crate::build::{BuildReport, CutOffPair, SearchReport, StageStatus, Stopped, Suspected};
 use crate::ports::RunEnvironment;
 use crate::revise::{
-    CheckReport, FindingEntry, Identity, NewChecksReport, ReviseReport, UncheckedEntry,
+    CheckReport, FindingEntry, Identity, MissingSourceEntry, NewChecksReport, ReviseReport,
+    UncheckedEntry,
 };
 use crate::store::Store;
 use hypertrial_contracts::{Cost, Digest, RecordId, Revision};
@@ -94,6 +95,9 @@ pub struct EngineReport {
     /// a report without them keeps its bytes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unchecked: Vec<UncheckedEntry>,
+    /// Sources whose support is unavailable, including dependent claims.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_sources: Vec<MissingSourceEntry>,
     /// The questions listed for a reader, which are never findings.
     pub suspected: Vec<Suspected>,
     /// The pairs of Sources Disagree that a build did not judge, because their answers were cut off at the output limit (O106).
@@ -140,6 +144,7 @@ impl EngineReport {
             spent_usd: report.model_cost,
             findings: Vec::new(),
             unchecked: Vec::new(),
+            missing_sources: Vec::new(),
             suspected: report.suspected.clone(),
             sources_cut_off: report.sources_cut_off.clone(),
             identity: None,
@@ -164,6 +169,7 @@ impl EngineReport {
             spent_usd: report.model_cost,
             findings: report.findings.clone(),
             unchecked: report.unchecked.clone(),
+            missing_sources: report.missing_sources.clone(),
             suspected: report.suspected.clone(),
             sources_cut_off: Vec::new(),
             identity: Some(report.identity.clone()),
@@ -188,6 +194,7 @@ impl EngineReport {
             spent_usd: Cost::from_micro_dollars(0),
             findings: Vec::new(),
             unchecked: Vec::new(),
+            missing_sources: report.missing_sources.clone(),
             suspected: Vec::new(),
             sources_cut_off: Vec::new(),
             identity: None,

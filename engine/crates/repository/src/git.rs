@@ -72,6 +72,36 @@ impl Repository {
         Ok(revision)
     }
 
+    /// Returns the immediate parents of a pinned commit in Git's recorded order.
+    pub fn parents(&self, revision: &Revision) -> Result<Vec<Revision>, RepositoryError> {
+        self.check_commit(revision)?;
+        let output = self.run(
+            "rev-list",
+            &["rev-list", "--parents", "-n", "1", revision.as_str()],
+        )?;
+        if !output.status.success() {
+            return Err(git_failure("rev-list", &output));
+        }
+        let line = std::str::from_utf8(&output.stdout).map_err(|_| RepositoryError::Git {
+            command: "rev-list",
+            detail: "commit parents are not UTF-8".to_owned(),
+        })?;
+        let mut ids = line.split_whitespace();
+        if ids.next() != Some(revision.as_str()) {
+            return Err(RepositoryError::Git {
+                command: "rev-list",
+                detail: "commit identity did not match the requested revision".to_owned(),
+            });
+        }
+        ids.map(|id| {
+            Revision::new(id).map_err(|_| RepositoryError::Git {
+                command: "rev-list",
+                detail: "invalid parent revision".to_owned(),
+            })
+        })
+        .collect()
+    }
+
     /// Exports the tree of `revision` (which must be pinned) into `out` and returns it as a snapshot.
     ///
     /// `out` must be missing or empty, and must not be inside the repository. The export refuses a tree that holds

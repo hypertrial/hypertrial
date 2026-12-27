@@ -605,6 +605,7 @@ fn sequence() -> Vec<(&'static str, Vec<u8>)> {
         store: &fixture.store,
         state: &fixture.state,
         target: TARGET,
+        max_cost: Cost::from_micro_dollars(5_000_000),
         resume: None,
         models: &search_model(),
         checks: &stubs,
@@ -672,19 +673,28 @@ fn sequence() -> Vec<(&'static str, Vec<u8>)> {
 
     // A no-op revise: the change is the base itself. It writes nothing, runs nothing and calls no model.
     let before = tree_bytes(&fixture.state);
-    let unchanged = change(&fixture, &work, "noop", |_| {});
+    let repository = Repository::open(&fixture.repo).expect("repository");
     let out = work.join("out-noop");
     let noop = revise(
         &fixture.store,
         &fixture.revision(),
         &base,
-        ChangeSource::Directory(&unchanged),
+        ChangeSource::Commit {
+            repository: &repository,
+            revision: &fixture.revision,
+        },
         &out,
         &ports,
         None,
     )
     .map(made)
     .expect("no-op revise");
+    assert_eq!(noop.revision, fixture.revision());
+    assert_eq!(
+        noop.network,
+        fixture.store.head(&fixture.revision()).unwrap().unwrap()
+    );
+    assert!(noop.already_applied);
     assert_eq!(noop.check_runs, 0);
     assert_eq!(noop.model_cost.micro_dollars(), 0, "no model call");
     assert_eq!(
@@ -713,7 +723,8 @@ fn sequence() -> Vec<(&'static str, Vec<u8>)> {
     assert_ne!(bytes, checked, "the no-op's own report is not stored");
     steps.push(("noop", bytes));
 
-    // An unrelated change: a comment at the end of the module. Every claim carries and nothing is found.
+    // A comment outside the cited lines leaves symbols intact. The whole-file citation still changes,
+    // so its directly and transitively dependent claims retain identity but lose current source support.
     let comment = change(&fixture, &work, "unrelated", |dir| {
         append(
             &dir.join("waiting_queue/__init__.py"),
@@ -738,6 +749,7 @@ fn sequence() -> Vec<(&'static str, Vec<u8>)> {
     .map(made)
     .expect("unrelated revise");
     assert_eq!(unrelated.check_runs, 1, "every check of the base runs once");
+    assert_changed_source(&unrelated);
     assert_eq!(unrelated.identity.carried, unrelated.identity.previous);
     assert!(unrelated.identity.orphans.is_empty());
     assert!(unrelated.findings.is_empty(), "{:?}", unrelated.findings);
@@ -783,6 +795,7 @@ fn sequence() -> Vec<(&'static str, Vec<u8>)> {
     )
     .map(made)
     .expect("defect revise");
+    assert_changed_source(&defected);
     assert_eq!(defected.findings.len(), 1, "{:?}", defected.findings);
     assert!(matches!(
         &defected.findings[0],
@@ -837,6 +850,7 @@ fn sequence() -> Vec<(&'static str, Vec<u8>)> {
     )
     .map(made)
     .expect("orphan revise");
+    assert_changed_source(&orphaned);
     // The stated claim about enqueue, and the missing claim the search proposed for it.
     let orphans: Vec<&str> = orphaned
         .identity
@@ -915,6 +929,14 @@ fn end_to_end_the_sequence_matches_its_golden_reports_and_is_byte_identical_from
     );
 }
 
+/// A source digest covers the full file, and its hold propagates through dependencies.
+fn assert_changed_source(report: &ReviseReport) {
+    assert_eq!(
+        serde_json::to_value(&report.missing_sources).expect("missing source report"),
+        json!([{ "path": "waiting_queue/__init__.py", "reason": "content_changed", "claims": ["clm-0001", "clm-0002"] }]),
+    );
+}
+
 /// A check runner under another harness: it checks as [`Runner`] does, and reports another harness digest.
 struct AnotherHarness(Runner);
 
@@ -951,6 +973,7 @@ fn a_base_whose_head_is_a_build_is_refused_under_another_harness_with_the_builds
         store: &fixture.store,
         state: &fixture.state,
         target: TARGET,
+        max_cost: Cost::from_micro_dollars(5_000_000),
         resume: None,
         models: &happy_model(),
         checks: &Runner::default(),
@@ -1029,6 +1052,7 @@ fn a_base_whose_head_is_a_build_is_revised_under_the_same_environment() {
         store: &fixture.store,
         state: &fixture.state,
         target: TARGET,
+        max_cost: Cost::from_micro_dollars(5_000_000),
         resume: None,
         models: &happy_model(),
         checks: &Runner::default(),
@@ -1068,3 +1092,6 @@ fn a_base_whose_head_is_a_build_is_revised_under_the_same_environment() {
     );
     assert_no_faults(&fixture.store, "the revise under the same environment");
 }
+
+#[path = "continuous/mod.rs"]
+mod continuous;

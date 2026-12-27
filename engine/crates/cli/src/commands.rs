@@ -9,7 +9,7 @@ use crate::args::{
 };
 use crate::checks::{UnavailableFlag, Watched};
 use crate::env::{Environment, ModelSetup};
-use crate::model::{CredentialFailure, LiveCredential, LiveModels, allow_rule};
+use crate::model::{CredentialFailure, LiveCredential, LiveModels};
 use crate::output;
 use crate::ports::{OsNonce, SystemClock};
 use hypertrial_contracts::{Revision, Text};
@@ -272,6 +272,7 @@ fn model_setup(
 /// the Keychain here, once, and the credential is returned for the port, so the port never reads it again. An `ant`
 /// sign-in is found on `PATH` once. Nothing is sent.
 pub fn live_preflight(setup: &ModelSetup<'_>) -> Result<Option<LiveCredential>, String> {
+    crate::transfer_policy::load(setup)?;
     live_preflight_with(&SystemStore::new(), setup)
 }
 
@@ -351,7 +352,7 @@ pub fn live_models(
             );
         }
     };
-    live_port(setup, provider)
+    live_port(setup, provider, crate::transfer_policy::load(setup)?)
 }
 
 /// The identity a call of `setup` carries: its provider and its model (O102).
@@ -370,6 +371,7 @@ const OPENAI_DEADLINE: Duration = Duration::from_secs(3600);
 fn live_port(
     setup: &ModelSetup<'_>,
     provider: Box<dyn Provider>,
+    allow: hypertrial_model::AllowRule,
 ) -> Result<Box<dyn ModelCalls>, String> {
     let identity = identity_of(setup)?;
     let prices = PriceTable::builtin().map_err(|error| format!("the price table: {error}"))?;
@@ -396,14 +398,9 @@ fn live_port(
     if let Some(dir) = log.parent() {
         create_dir_durably(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     }
-    let mut gateway = Gateway::open(
-        provider,
-        Arc::new(prices),
-        setup.max_cost,
-        allow_rule(),
-        &log,
-    )
-    .map_err(|error| format!("the transfer log {}: {error}", log.display()))?;
+    let mut gateway = Gateway::open(provider, Arc::new(prices), setup.max_cost, allow, &log)
+        .map_err(|error| format!("the transfer log {}: {error}", log.display()))?
+        .with_presend_retries_only();
     if setup.provider == ModelProvider::OpenAi {
         gateway = gateway.with_retry(RetryPolicy {
             deadline: OPENAI_DEADLINE,
@@ -433,7 +430,22 @@ pub fn live_port_for_tests(
     setup: &ModelSetup<'_>,
     provider: Box<dyn Provider>,
 ) -> Result<Box<dyn ModelCalls>, String> {
-    live_port(setup, provider)
+    live_port(setup, provider, crate::model::allow_rule())
+}
+
+/// Test-only preparation port; has no network or secret access.
+#[cfg(feature = "test-seam")]
+pub fn prepare_port_for_tests(setup: &ModelSetup<'_>) -> Result<Box<dyn ModelCalls>, String> {
+    Ok(Box::new(crate::preparation::PrepareModels::new(setup)?))
+}
+
+/// Test-only live port with the real owner policy and a caller-supplied loopback provider.
+#[cfg(feature = "test-seam")]
+pub fn policy_port_for_tests(
+    setup: &ModelSetup<'_>,
+    provider: Box<dyn Provider>,
+) -> Result<Box<dyn ModelCalls>, String> {
+    live_port(setup, provider, crate::transfer_policy::load(setup)?)
 }
 
 /// The flags a resume must give again. A run does not store the model mode or the credential, and a resume does not check
@@ -442,7 +454,7 @@ fn resume_flags(args: &Build, provider: ModelProvider) -> String {
     format!(
         "{}{}",
         provider_flag(provider),
-        credential_flags(args.credentials, args.ant_profile.as_deref())
+        credential_flags(args.mode, args.credentials, args.ant_profile.as_deref())
     )
 }
 
@@ -497,7 +509,14 @@ fn check_resume(
 }
 
 /// The credential flags a resume must give again, with a leading space, or nothing for a replay.
-fn credential_flags(credentials: Option<Credentials>, ant_profile: Option<&str>) -> String {
+fn credential_flags(
+    mode: ModelMode,
+    credentials: Option<Credentials>,
+    ant_profile: Option<&str>,
+) -> String {
+    if mode == ModelMode::Prepare {
+        return " --model-mode prepare".to_owned();
+    }
     match credentials {
         None => String::new(),
         Some(Credentials::Keychain) => " --model-mode live --credentials keychain".to_owned(),
@@ -531,6 +550,7 @@ fn revise_failure(
 ) -> Failure {
     match error {
         ReviseError::Unavailable { reason, run, .. } => {
+            let reason = output::safe_text(&reason);
             let flags = match (&run, step) {
                 (Some(run), Some(step)) => match identity::recorded_provider(store, run) {
                     Ok(provider) => revise_resume_flags(step, provider),
@@ -549,6 +569,23 @@ fn revise_failure(
                 notices: Vec::new(),
             }
         }
+        ReviseError::Stopped {
+            run,
+            stage,
+            reason,
+            provider,
+        } => {
+            let stage = output::safe_text(&stage);
+            let reason = output::safe_text(&reason);
+            let flags = step.map_or_else(String::new, |step| revise_resume_flags(step, provider));
+            Failure {
+                code: 3,
+                message: format!(
+                    "new checks stopped at {stage}: {reason}; nothing was committed; resume with --resume {run}{flags}"
+                ),
+                notices: Vec::new(),
+            }
+        }
         ReviseError::Store(error) => store_failure(error),
         other @ ReviseError::Resume { .. } => usage(format!("{stage}: {other}")),
         other => cannot_run(format!("{stage}: {other}")),
@@ -564,7 +601,7 @@ fn revise_resume_flags(step: &NewChecks, provider: ModelProvider) -> String {
         step.max_cost,
         step.max_new_obligations,
         provider_flag(provider),
-        credential_flags(step.credentials, step.ant_profile.as_deref())
+        credential_flags(step.mode, step.credentials, step.ant_profile.as_deref())
     )
 }
 
@@ -655,6 +692,7 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
         store: &store,
         state: &args.state,
         target: &args.target,
+        max_cost: args.max_cost,
         resume: args.resume.as_ref(),
         models: models.as_ref(),
         checks: &watched,
@@ -730,7 +768,7 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
 
 /// `revise`: applies the change to the base revision and commits the network at the changed revision. With the model flags it
 /// also runs the new-checks step (O96), whose calls are made as a build's are, under the target's cumulative budget. A step
-/// that stops is committed as it stopped, and exits 0 with its stop line: it is not resumed.
+/// that stops leaves the revision uncommitted and exits 3 with the run to resume.
 pub fn revise_command(env: &dyn Environment, args: &Revise) -> Outcome {
     valid_target(&args.target)?;
     if let Some(step) = &args.new_checks {
@@ -836,6 +874,7 @@ pub fn revise_command(env: &dyn Environment, args: &Revise) -> Outcome {
             store: &store,
             models: models.as_ref(),
             package: &args.package,
+            max_cost: step.max_cost,
             max_new_obligations: step.max_new_obligations,
             resume: step.resume.as_ref(),
         }),
@@ -850,7 +889,23 @@ pub fn revise_command(env: &dyn Environment, args: &Revise) -> Outcome {
         &ports,
         extend.as_ref(),
     )
-    .map_err(|error| revise_failure(error, "revise", args.new_checks.as_ref(), &store))?;
+    .map_err(|error| {
+        let stopped = matches!(error, ReviseError::Stopped { .. });
+        let mut failure = revise_failure(error, "revise", args.new_checks.as_ref(), &store);
+        failure
+            .notices
+            .extend(output::build_notice_lines(&store.take_repairs()));
+        if stopped
+            && let Some(step) = &args.new_checks
+            && let Some(cause) = sign_in_failed.borrow().clone()
+        {
+            let sign_in = step.credentials == Some(Credentials::Ant);
+            failure
+                .notices
+                .push(output::sign_in_cause(&cause.cause(sign_in)));
+        }
+        failure
+    })?;
     let (stdout, mut stderr) = match &revised {
         Revised::Made(report) => output::revise(report),
         Revised::Stored(stored) => output::stored_revise(stored),
@@ -864,9 +919,7 @@ pub fn revise_command(env: &dyn Environment, args: &Revise) -> Outcome {
         });
     };
     stderr.extend(output::new_checks_lines(report));
-    // A stopped step is final: the revise is committed with what the step kept, and nothing resumes it (the spec's "Stop,
-    // resume and repeat"). So a stop is a result, exit 0, and the line says so. The cause of a failed `ant` sign-in is
-    // printed as for a build.
+    // Older completed reports can contain a stopped step. Preserve their recorded notices when displayed.
     let stopped = report
         .new_checks
         .as_ref()
@@ -980,6 +1033,15 @@ mod tests {
     const FAKE_KEY: &str = "sk-ant-api03-0123456789abcdefghij";
 
     #[test]
+    fn resume_hints_preserve_no_send_preparation_mode() {
+        assert_eq!(
+            super::credential_flags(ModelMode::Prepare, None, None),
+            " --model-mode prepare"
+        );
+        assert_eq!(super::credential_flags(ModelMode::Replay, None, None), "");
+    }
+
+    #[test]
     fn the_production_ant_branch_builds_its_port_and_sends_nothing() {
         // The profile's program is never run here: a port is built, and no call is made, so no token is fetched and no
         // request leaves the machine. The path is absolute and does not exist, which `AntProfile::at` does not check.
@@ -997,6 +1059,7 @@ mod tests {
             ant_profile: Some("console"),
             sign_in_failed: Rc::default(),
         };
+        crate::transfer_policy::fixture(&setup);
         assert!(
             live_models(
                 &setup,
@@ -1022,6 +1085,32 @@ mod tests {
     }
 
     #[test]
+    fn transfer_policy_requires_exact_scope_and_refuses_links() {
+        let state = tempfile::tempdir().unwrap();
+        let mut setup = keychain_setup(state.path());
+        assert!(crate::transfer_policy::load(&setup).is_err());
+        crate::transfer_policy::fixture(&setup);
+        assert!(crate::transfer_policy::load(&setup).is_ok());
+        let dir = state.path().join("transfer-policy");
+        let policy = dir.join("waiting-queue.anthropic.json");
+        std::fs::copy(&policy, dir.join("waiting-queue.openai.json")).unwrap();
+        setup.provider = ModelProvider::OpenAi;
+        assert!(crate::transfer_policy::load(&setup).is_err());
+        setup.provider = ModelProvider::Anthropic;
+        setup.model = "other";
+        assert!(crate::transfer_policy::load(&setup).is_err());
+        setup.model = "claude-haiku-5-5";
+        setup.target = "different";
+        std::fs::copy(&policy, dir.join("different.anthropic.json")).unwrap();
+        assert!(crate::transfer_policy::load(&setup).is_err());
+        setup.target = "waiting-queue";
+        let moved = dir.join("elsewhere");
+        std::fs::rename(&policy, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &policy).unwrap();
+        assert!(crate::transfer_policy::load(&setup).is_err());
+    }
+
+    #[test]
     fn the_key_is_read_once_at_preflight_and_the_port_takes_that_credential() {
         let state = tempfile::TempDir::new().expect("temp dir");
         let store = FakeStore::holding(FAKE_KEY);
@@ -1035,6 +1124,7 @@ mod tests {
         ));
         assert_eq!(store.reads(), 1, "the key is read once, at preflight");
         // The port takes the credential as an argument and has no store to read, so it cannot read the key again.
+        crate::transfer_policy::fixture(&setup);
         assert!(live_models(&setup, Some(credential)).is_ok());
     }
 
@@ -1123,6 +1213,34 @@ mod tests {
         assert_eq!(usage_error.code, 2);
         assert_eq!(cannot_run("x").code, 1);
         assert_eq!(usage("x").code, 2);
+    }
+
+    #[test]
+    fn a_stopped_revise_returns_its_run_and_resume_flags() {
+        let state = tempfile::TempDir::new().expect("temp dir");
+        let store = Store::create(state.path(), "waiting-queue").expect("store");
+        let step = NewChecks {
+            provider: hypertrial_orchestration::ports::ModelProvider::Anthropic,
+            model: "test-model".into(),
+            max_cost: Cost::from_micro_dollars(5_000_000),
+            mode: ModelMode::Live,
+            credentials: Some(Credentials::Keychain),
+            ant_profile: None,
+            max_new_obligations: 40,
+            resume: None,
+        };
+        let error = ReviseError::Stopped {
+            run: RecordId::new("run-0001").expect("run"),
+            stage: "checks-change".into(),
+            reason: "budget\nforged".into(),
+            provider: hypertrial_orchestration::ports::ModelProvider::Anthropic,
+        };
+        let failure = revise_failure(error, "revise", Some(&step), &store);
+        assert_eq!(failure.code, 3);
+        assert!(failure.message.contains("--resume run-0001"));
+        assert!(failure.message.contains("--max-dollars 5"));
+        assert!(failure.message.contains("budget\\nforged"));
+        assert!(!failure.message.contains('\n'));
     }
 
     #[test]

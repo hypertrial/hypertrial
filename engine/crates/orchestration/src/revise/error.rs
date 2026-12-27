@@ -13,7 +13,7 @@ use std::fmt;
 /// The flags a resume of the new-checks step of an Anthropic run must give, with the values left to the operator: the
 /// engine does not know them. A resume must give the same base, change, package and `--max-new-obligations` as its run,
 /// and the provider, model and effort are checked against the run's (O102). The budget is not the run's: it is the target's
-/// cumulative budget, so a resume may give another `--max-dollars`. The live mode and the credential are needed for a call
+/// cumulative budget, and a resume must give the same `--max-dollars`. The live mode and credential are needed for a call
 /// to be sent.
 pub const STEP_RESUME_FLAGS: &str = "--model <id> --max-dollars <usd> --max-new-obligations <n> --model-mode live --credentials keychain|ant[ --ant-profile <name>]";
 
@@ -99,6 +99,17 @@ pub enum ReviseError {
         /// The fault of the build that made the step fail.
         source: Box<BuildError>,
         /// The provider of the run, which its resume must name.
+        provider: ModelProvider,
+    },
+    /// The step stopped before commit and requires an explicit resume.
+    Stopped {
+        /// Run to resume.
+        run: RecordId,
+        /// Stage where it stopped.
+        stage: String,
+        /// Reason for the stop.
+        reason: String,
+        /// Provider of the run.
         provider: ModelProvider,
     },
     /// `--resume` names a run that is not a run of this change, or was started with another cap, or cannot be resumed here.
@@ -192,6 +203,16 @@ impl fmt::Display for ReviseError {
             } => write!(
                 f,
                 "the new checks of run {run} failed, so nothing was committed: {source}; resume with --resume {run} {}",
+                step_resume_flags(*provider)
+            ),
+            Self::Stopped {
+                run,
+                stage,
+                reason,
+                provider,
+            } => write!(
+                f,
+                "the new checks of run {run} stopped at {stage}: {reason}; nothing was committed; resume with --resume {run} {}",
                 step_resume_flags(*provider)
             ),
             Self::Resume { reason } => write!(f, "cannot resume: {reason}"),

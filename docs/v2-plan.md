@@ -1,5 +1,7 @@
 # Hypertrial v2: end-to-end implementation plan
 
+> **2026-12-26 update.** Follow [the current build brief](v2-build.md) for scope and sequencing. Build all 24 release requirements before the scored gates. The earlier order and spending approvals below are historical.
+
 ## Context
 
 Approved by the owner on 2026-12-18. Replanned and approved by the owner on 2026-12-22. The 2026-12-22 order tests the main risk first, on real history, and builds the rest only if that test says "go". Where a 2026-12-22 decision replaces a 2026-12-18 decision, the table below says so.

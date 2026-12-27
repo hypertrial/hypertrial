@@ -11,6 +11,13 @@ use hypertrial_contracts::{Digest, Network, Record, RecordId, Revision};
 /// The order a loop calls them in is the commit order: records and logs first, then the manifest, then the head. The
 /// identifiers of results come from the same store, through [`IdSource`].
 pub trait Ledger: IdSource {
+    /// An unfinished step of this revision, if present. A ledger must not silently skip run enumeration.
+    fn unfinished_revision(
+        &self,
+        base: &Revision,
+        changed: &Revision,
+    ) -> Result<Option<RecordId>, Error>;
+
     /// The network digest that heads `revision`, or `None` when the revision has no head.
     fn head(&self, revision: &Revision) -> Result<Option<Digest>, Error>;
 
@@ -65,6 +72,14 @@ pub trait Ledger: IdSource {
 }
 
 impl Ledger for Store {
+    fn unfinished_revision(
+        &self,
+        base: &Revision,
+        changed: &Revision,
+    ) -> Result<Option<RecordId>, Error> {
+        Store::unfinished_revision(self, base, changed)
+    }
+
     fn head(&self, revision: &Revision) -> Result<Option<Digest>, Error> {
         Store::head(self, revision)
     }

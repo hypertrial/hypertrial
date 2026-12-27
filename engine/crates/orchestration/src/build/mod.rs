@@ -34,14 +34,14 @@ use crate::ports::{CheckRunner, IdKind, ModelCalls, NonceSource};
 use crate::prompt::{self, PromptError};
 use crate::store::{JournalEntry, RunCalls, RunDir, RunManifest, Store, TransferOutcome};
 use hypertrial_contracts::{
-    Digest, InvalidValue, NetworkError, RecordError, RecordId, Revision, Symbol, Text,
+    Cost, Digest, InvalidValue, NetworkError, RecordError, RecordId, Revision, Symbol, Text,
 };
 use hypertrial_decision::DecisionError;
 use hypertrial_evidence::EvidenceError;
 use hypertrial_repository::RepositoryError;
 use inventory::Inventory;
 use journal::{Index, Ledger, stage_from_json, stage_to_json};
-use serde_json::json;
+use serde_json::{Value, json};
 use state::{StageOut, State};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -81,6 +81,8 @@ pub struct BuildInput<'a> {
     /// keeps its completed calls, stages and checks, and an interrupted call is charged its worst case. A run that
     /// completed is not run or written again. The CLI exposes this as `--resume RUN`.
     pub resume: Option<&'a RecordId>,
+    /// The cumulative target spending cap, fixed for this run and its resumes.
+    pub max_cost: Cost,
     /// The model port.
     pub models: &'a dyn ModelCalls,
     /// The check port.
@@ -342,18 +344,32 @@ impl Run<'_> {
 /// Opens the run of a step of a revise (O96), in the store. A new run is allocated and its `run` line names `key`, the step's
 /// key. A resume names a run whose `run` line names `key`, so another change, package or cap is refused before anything is
 /// written. A resumed run whose recorded environment is not the runner's is refused at its first check (`environment_ready`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a run must pin both caps alongside its ports and inputs"
+)]
 pub(crate) fn open_step_run<'a>(
     store: &'a Store,
     models: &'a dyn ModelCalls,
     checks: &'a dyn CheckRunner,
     nonces: &'a dyn NonceSource,
     revision: &Revision,
+    changed: &Revision,
     key: &str,
+    max_cost: Cost,
+    max_new_obligations: usize,
     resume: Option<&RecordId>,
 ) -> Step<Run<'a>> {
     let run_id = match resume {
         Some(run) => run.clone(),
-        None => store.allocate_id(IdKind::Run)?,
+        None => {
+            if let Some(run) = store.unfinished_step(key)? {
+                return Err(Halt::Failed(BuildError::Input(format!(
+                    "run {run} already started this change; resume explicitly with --resume {run}"
+                ))));
+            }
+            store.allocate_id(IdKind::Run)?
+        }
     };
     let dir = store.run_dir(&run_id)?;
     let mut index = Index::open(&dir)?;
@@ -366,6 +382,26 @@ pub(crate) fn open_step_run<'a>(
                 "run {run_id} is not a run of this change, package and cap"
             ))));
         }
+        let cap = dir
+            .complete_index_entries()?
+            .into_iter()
+            .find(|entry| entry.get("kind").and_then(Value::as_str) == Some("run"))
+            .and_then(|entry| entry.get("max_cost_microdollars").and_then(Value::as_u64));
+        if cap != Some(max_cost.micro_dollars()) {
+            return Err(Halt::Failed(BuildError::Input(format!(
+                "run {run_id} has a different or unrecorded spending cap; refusing resume"
+            ))));
+        }
+        let obligations_cap = dir
+            .complete_index_entries()?
+            .into_iter()
+            .find(|entry| entry.get("kind").and_then(Value::as_str) == Some("run"))
+            .and_then(|entry| entry.get("max_new_obligations").and_then(Value::as_u64));
+        if obligations_cap != u64::try_from(max_new_obligations).ok() {
+            return Err(Halt::Failed(BuildError::Input(format!(
+                "run {run_id} has a different or unrecorded obligation cap; refusing resume"
+            ))));
+        }
         crate::identity::refuse_resume(&dir, &identity)
             .map_err(|reason| Halt::Failed(BuildError::Input(reason)))?;
     } else {
@@ -375,6 +411,11 @@ pub(crate) fn open_step_run<'a>(
                 "kind": "run",
                 "run": run_id.as_str(),
                 "build": key,
+                "max_cost_microdollars": max_cost.micro_dollars(),
+                "max_new_obligations": max_new_obligations,
+                "operation": "revise",
+                "revision_base": revision.as_str(),
+                "revision_changed": changed.as_str(),
                 "search": "off",
                 "environment": {"harness": harness, "image": environment.image_id},
                 "model": identity.to_json(),
@@ -563,6 +604,16 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
     let inventory = Inventory::of(revision, &snapshot, &package)?;
     let key = build_key(&inventory.revision, &package)?;
     refuse_over_head(input, &inventory.revision, &key)?;
+    if input.resume.is_none()
+        && let Some(run) = input
+            .store
+            .unfinished_step(&key)
+            .map_err(BuildError::Store)?
+    {
+        return Err(BuildError::Input(format!(
+            "run {run} already started this build; resume explicitly with --resume {run}"
+        )));
+    }
     let run_id = match input.resume {
         Some(run) => run.clone(),
         None => input
@@ -580,6 +631,17 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
         if index.build() != Some((&run_id, key.as_str())) {
             return Err(BuildError::Input(format!(
                 "run {run_id} is not a run of this revision and package"
+            )));
+        }
+        let cap = dir
+            .complete_index_entries()
+            .map_err(BuildError::Store)?
+            .into_iter()
+            .find(|entry| entry.get("kind").and_then(Value::as_str) == Some("run"))
+            .and_then(|entry| entry.get("max_cost_microdollars").and_then(Value::as_u64));
+        if cap != Some(input.max_cost.micro_dollars()) {
+            return Err(BuildError::Input(format!(
+                "run {run_id} has a different or unrecorded spending cap; refusing resume"
             )));
         }
         // The search is fixed by the run's first invocation. A resume with another setting would report stages that
@@ -601,6 +663,8 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
                     "kind": "run",
                     "run": run_id.as_str(),
                     "build": key,
+                    "max_cost_microdollars": input.max_cost.micro_dollars(),
+                    "operation": "build",
                     "search": setting,
                     "environment": {"harness": harness, "image": environment.image_id},
                     "model": identity.to_json(),

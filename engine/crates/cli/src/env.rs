@@ -77,7 +77,7 @@ impl Environment for Production {
 
     fn model_preflight(&self, setup: &ModelSetup<'_>) -> Result<Option<LiveCredential>, String> {
         match setup.mode {
-            ModelMode::Replay => Ok(None),
+            ModelMode::Replay | ModelMode::Prepare => Ok(None),
             ModelMode::Live => commands::live_preflight(setup),
         }
     }
@@ -89,6 +89,7 @@ impl Environment for Production {
     ) -> Result<Box<dyn ModelCalls>, String> {
         match setup.mode {
             ModelMode::Replay => Ok(Box::new(ReplayModels::new(commands::identity_of(setup)?))),
+            ModelMode::Prepare => Ok(Box::new(crate::preparation::PrepareModels::new(setup)?)),
             ModelMode::Live => commands::live_models(setup, credential),
         }
     }

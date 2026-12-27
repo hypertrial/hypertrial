@@ -29,6 +29,8 @@ pub enum Command {
 pub enum ModelMode {
     /// Through the model gateway, which sends requests and needs a key.
     Live,
+    /// Prepare the next encoded request locally without credentials.
+    Prepare,
     /// Through the replay port, which sends nothing. The default.
     Replay,
 }
@@ -174,8 +176,8 @@ pub struct Check {
 
 const USAGE_VERSION: &str = "usage: hypertrial version";
 const USAGE_VERIFY: &str = "usage: hypertrial verify --state <dir> --target <name>";
-const USAGE_BUILD: &str = "usage: hypertrial build --repo <dir> --revision <sha> --package <name> --state <dir> --target <name> --image <id> --model <id> --max-dollars <usd> [--provider anthropic|openai] [--model-mode live|replay] [--credentials keychain|ant] [--ant-profile <name>] [--resume <run>] [--no-search | --max-stub-runs <n>]";
-const USAGE_REVISE: &str = "usage: hypertrial revise --repo <dir> --package <name> --image <id> --state <dir> --target <name> --base <sha> (--change-dir <dir> | --change-commit <sha>) [--model <id> --max-dollars <usd> [--provider anthropic|openai] [--model-mode live|replay] [--credentials keychain|ant] [--ant-profile <name>] [--max-new-obligations <n>] [--resume <run>] | --no-new-checks]";
+const USAGE_BUILD: &str = "usage: hypertrial build --repo <dir> --revision <sha> --package <name> --state <dir> --target <name> --image <id> --model <id> --max-dollars <usd> [--provider anthropic|openai] [--model-mode live|prepare|replay] [--credentials keychain|ant] [--ant-profile <name>] [--resume <run>] [--no-search | --max-stub-runs <n>]";
+const USAGE_REVISE: &str = "usage: hypertrial revise --repo <dir> --package <name> --image <id> --state <dir> --target <name> --base <sha> (--change-dir <dir> | --change-commit <sha>) [--model <id> --max-dollars <usd> [--provider anthropic|openai] [--model-mode live|prepare|replay] [--credentials keychain|ant] [--ant-profile <name>] [--max-new-obligations <n>] [--resume <run>] | --no-new-checks]";
 const USAGE_CHECK: &str = "usage: hypertrial check --repo <dir> --package <name> --image <id> --state <dir> --target <name> --revision <sha>";
 const USAGE_REPORT: &str =
     "usage: hypertrial report --state <dir> --target <name> --revision <rev>";
@@ -326,9 +328,10 @@ fn model_flags(flags: &Flags) -> Result<ModelFlags, String> {
     let mode = match flags.optional("--model-mode").as_deref() {
         None | Some("replay") => ModelMode::Replay,
         Some("live") => ModelMode::Live,
+        Some("prepare") => ModelMode::Prepare,
         Some(other) => {
             return Err(format!(
-                "--model-mode is live or replay, not {other:?}; {usage}"
+                "--model-mode is live, prepare or replay, not {other:?}; {usage}"
             ));
         }
     };
@@ -363,7 +366,7 @@ fn model_flags(flags: &Flags) -> Result<ModelFlags, String> {
                 "--model-mode live needs --credentials {choices}; {usage}"
             ));
         }
-        (ModelMode::Replay, Some(_)) => {
+        (ModelMode::Replay | ModelMode::Prepare, Some(_)) => {
             return Err(format!(
                 "--credentials is used only with --model-mode live; {usage}"
             ));

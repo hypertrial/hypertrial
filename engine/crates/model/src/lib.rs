@@ -32,7 +32,7 @@ pub mod fake;
 
 pub use allow::{AllowError, AllowRule};
 pub use budget::{Budget, BudgetError};
-pub use claude::{ANTHROPIC_BASE_URL, ClaudeProvider};
+pub use claude::{ANTHROPIC_BASE_URL, ClaudeProvider, encode_claude};
 pub use common::ConfigError;
 pub use credentials::{
     AntProfile, ApiKey, Credential, CredentialError, KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE,
@@ -47,6 +47,7 @@ pub use gateway::{
 };
 pub use openai::{
     Diagnostics, DiagnosticsHandle, OPENAI_BASE_URL, OpenAiProvider, REASONING_EFFORT,
+    encode_openai,
 };
 pub use pricing::{Price, PriceError, PriceTable};
 pub use provenance::{AttributionError, total_cost};

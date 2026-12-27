@@ -1,0 +1,218 @@
+import {format, inbox, sameReview, screens, type Claim, type Evidence, type ResponseBody, type Screen, type Summary} from "./state.js"
+
+const secret = location.hash.slice(1)
+history.replaceState(null, "", "/")
+const content = document.querySelector<HTMLElement>("#content")!
+const nav = document.querySelector("nav")!
+const alertBox = document.querySelector<HTMLElement>('[role="alert"]')!
+let selected: string | undefined
+let screen: Screen = "Change review"
+let generation = 0
+
+function node<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", cls = "") {
+  const el = document.createElement(tag)
+  el.textContent = text
+  el.className = cls
+  return el
+}
+function button(name:string, click:()=>void, cls = "") {
+  const el = node("button", name, cls)
+  el.type = "button"
+  el.onclick = click
+  return el
+}
+function fold(name:string, value:unknown) {
+  const details = node("details")
+  details.append(node("summary", name), node("pre", value == null ? "No record available" : JSON.stringify(value, null, 2)))
+  return details
+}
+function row(label:string, value:string) {
+  const line = node("div", "", "row")
+  line.append(node("span",label,"muted"), node("strong",value))
+  return line
+}
+async function api<T>(operation:string, fields:Record<string,string> = {}):Promise<ResponseBody<T>> {
+  if (!/^[a-f0-9]{64}$/.test(secret)) throw Error()
+  const r = await fetch("/review", {method:"POST", credentials:"omit", redirect:"error",
+    headers:{"Content-Type":"application/json","X-Session":secret},
+    body:JSON.stringify({format,operation,...fields})})
+  if (!r.ok) throw Error()
+  const value: ResponseBody<T> = await r.json()
+  if (value.format !== format || value.operation !== operation || !value.owner_session ||
+      value.permitted_to_block !== false || !value.network || !value.revision || !value.log) throw Error()
+  return value
+}
+function showClaim(c: Claim) {
+  selected = c.id
+  void render("Claim detail")
+}
+function claimRow(c: Claim) {
+  const el = button("",()=>showClaim(c),"claim")
+  const label = node("span")
+  label.append(node("code",c.subject),node("span", "When " + c.statement.condition + ", " + c.statement.guarantee))
+  const held = c.unqualified_records.length > 0
+  el.append(label,node("span",held ? "Check evidence" : c.status,held ? "warning" : ""),
+    node("span", c.personal_approval ? "Personal" : c.intent_ruling ? "Intent only" : c.delegated_approval ? "Delegated" : c.delegation_active ? "Delegation open" : c.recorded_approval ? "Suspended" : "Undecided"),node("span","›","arrow"))
+  return el
+}
+function decisions(view: ResponseBody<Summary>, c:Claim) {
+  const form = node("form")
+  const reason = node("input")
+  reason.id = "reason"
+  reason.required = true
+  reason.maxLength = 1024
+  reason.placeholder = "Explain your decision"
+  const label = node("label","Reason")
+  label.htmlFor = reason.id
+  const action = node("select")
+  action.setAttribute("aria-label","Decision")
+  action.required = true
+  action.add(new Option("Choose a decision", ""))
+  const actions = c.recorded_approval || c.intent_ruling || c.delegation_active ? {revoke:"Revoke decision or delegation"} :
+    {...(c.approval_ready ? {approve:"Approve this claim"} : {}), ...(c.quote_available ? {delegate_quote:"Delegate this exact quote"} : {}), approve_intent:"Approve intent only", reject:"Reject claim"}
+  for (const [key,title] of Object.entries({...actions,intended:"Intended behavior",bug:"Bug"})) {
+    action.add(new Option(title,key))
+  }
+  const submit = node("button","Record decision","primary")
+  submit.type = "submit"
+  form.append(node("h2","Personal decision"),node("p",c.delegated_approval ? "Agent approved this exact quote for this revision only" :
+    c.delegation_active ? "This revision has an open delegation for an exact documentation quote" :
+    c.intent_ruling ? "The owner approved the intent only. This ruling cannot establish behavior or block a change." :
+    c.personal_approval ? "Personally approved at " + (c.approval_origin ?? view.revision) :
+    c.recorded_approval ? "Approval suspended pending valid evidence" : c.approval_ready ? "Approval follows this claim while its meaning and support stay unchanged" : "Intent can be recorded now. Approval of the checked claim requires qualifying evidence.","muted"),label,reason,action,submit)
+  form.onsubmit = async event => {
+    event.preventDefault()
+    if (!reason.value.trim() || submit.disabled) return
+    submit.disabled = true
+    const ticket = generation
+    try {
+      await api(action.value,{claim:c.id,reason:reason.value,expected_log:view.log})
+      if (ticket === generation) await render("Ledger")
+    } catch {
+      if (ticket === generation) warn("Decision unconfirmed. Refresh and check the ledger before trying again.")
+    }
+  }
+  return form
+}
+async function detail(panel:HTMLElement, view:ResponseBody<Summary>, c:Claim) {
+  const evidence = await api<Evidence>("get_evidence",{claim:c.id})
+  const impact = await api<{affected:string[]}>("change_impact",{claim:c.id})
+  if (!sameReview(view,evidence) || !sameReview(view,impact) || evidence.data.claim.id !== c.id) throw Error()
+  panel.append(button("‹ All claims",()=>void render("Change review"),"link"),
+    node("h2",c.subject),node("p",c.sentence,"lead"),row("Basis",c.basis),row("Stored status",c.status),
+    row("Affected claims",impact.data.affected.join(", ")))
+  if (c.continuity_break) panel.append(fold("Why an earlier approval cannot carry forward", c.continuity_break))
+  if (c.unqualified_records.length) panel.append(node("p","Review required for " + c.unqualified_records.join(", "),"warning"))
+  const pending = inbox(view.ledger).get(c.id) ?? []
+  for (const e of pending) panel.append(node("p","Agent proposal · " + e.reason,"note"))
+  panel.append(node("h2","Sources and checks"))
+  for (const r of Object.values(evidence.data.records)) {
+    if (r.type === "source") {
+      panel.append(node("code",r.path+" · "+r.lines?.start+"–"+r.lines?.end),
+        node("pre",evidence.data.cited_text[r.id] ?? "Citation unavailable"))
+    } else if (r.type === "result") {
+      panel.append(row(r.id+" · "+r.outcome,"Control "+r.control_outcome+" · Witness "+(r.witness_reached ? "reached" : "missing")))
+    } else if (r.type === "obligation" || r.type === "assumption") panel.append(node("p",r.sentence))
+  }
+  panel.append(fold("All records and trace steps",evidence.data.records))
+  const path = view.data.trust?.paths[c.id]
+  if (path) {
+    panel.append(node("h2","What the evidence supports"),
+      row("First unverified link", path.first_unestablished.replaceAll("_"," ")))
+    for (const link of path.links) panel.append(row(link.from+" → "+link.to,link.status.replaceAll("_"," ")))
+    panel.append(fold("Observed results",path.observations),fold("Dependencies",path.dependencies))
+  }
+  panel.append(decisions(view,c))
+}
+function warn(message:string) {
+  alertBox.hidden = false
+  alertBox.textContent = message
+}
+async function render(next: Screen) {
+  screen = next
+  const ticket = ++generation
+  alertBox.hidden = true
+  content.replaceChildren(node("p","Loading review…"))
+  nav.replaceChildren(...screens.map((name,i)=>{
+    const b = button("",()=>void render(name))
+    const number = node("span","0"+(i+1))
+    number.setAttribute("aria-hidden","true")
+    b.append(number,name)
+    if (name === next) b.setAttribute("aria-current","page")
+    return b
+  }))
+  try {
+    const view = await api<Summary>("get_guarantees")
+    if (ticket !== generation) return
+    document.querySelector("#target")!.textContent = view.target
+    document.querySelector("#revision")!.textContent = view.revision.slice(0,12)
+    const d = view.data
+    const claims = Object.values(d.claims)
+    const panel = node("section")
+    const title = node("h1",next)
+    title.tabIndex = -1
+    panel.append(node("div","Advisory review","eyebrow"),title)
+    if (view.holds.length) panel.append(node("p","On hold · "+view.holds.map(s=>s.replaceAll("_"," ")).join(", "),"note warning"))
+    switch (next) {
+      case "Change review": {
+        const metrics = node("div","","metrics")
+        for (const [n,label] of [[claims.length,"Claims"],[d.findings?.length,"Findings"],[d.gaps?.length,"Gaps"],[inbox(view.ledger).size,"Awaiting decision"]] as const) {
+          const m = node("div")
+          m.append(node("strong",n?.toString() ?? "—"),node("span",label))
+          metrics.append(m)
+        }
+        panel.append(metrics,node("h2","Claims at this revision"))
+        if (claims.length) {
+          const head = node("div","","claim head")
+          head.append(node("span","Behavior"),node("span","Evidence"),node("span","Approval"))
+          panel.append(head,...claims.map(claimRow))
+        } else panel.append(node("p","No claims recorded"))
+        panel.append(node("h2","Review scope"),fold("Findings",d.findings),fold("Specification gaps",d.gaps),
+          fold("Questions", d.suspected), fold("Missing sources",d.missing_sources),fold("Unchecked cases",d.unchecked),fold("New checks",d.new_checks),fold("Search limits",d.limits),fold("Previous network",d.previous))
+        break
+      }
+      case "Decision inbox": {
+        const pending = inbox(view.ledger)
+        if (!pending.size) panel.append(node("p","No outstanding requests at this revision"))
+        for (const [id,entries] of pending) {
+          panel.append(claimRow(d.claims[id]!))
+          for (const e of entries) panel.append(node("p",e.operation.replaceAll("_"," ")+" · "+e.reason,"note"))
+        }
+        break
+      }
+      case "Claim detail":
+        if (selected && d.claims[selected]) await detail(panel,view,d.claims[selected]!)
+        else panel.append(node("p", claims.length ? "Choose a claim to inspect its evidence" : "No claims recorded"), ...claims.map(claimRow))
+        break
+      case "Trusted base":
+        panel.append(row("Revision",view.revision),row("Network",view.network),node("h2","Execution environment"),
+          node("pre",JSON.stringify(d.environment ?? "No environment recorded",null,2)),
+          node("p","Trace evidence applies to the checked examples. Deployment correspondence remains unverified."))
+        for (const [id,item] of Object.entries(d.trust?.trusted_base ?? {})) {
+          panel.append(node("h2", item.kind.replaceAll("_"," ")),fold(id,item.record),
+            row("Personally approved claims",item.personally_approved.join(", ") || "None"))
+          for (const cid of item.claims) if (d.claims[cid]) panel.append(claimRow(d.claims[cid]!))
+        }
+        break
+      case "Settings":
+        panel.append(node("p","Session policy is read-only"),row("Access","Local owner"),row("Enforcement","Disabled"),
+          row("Model calls","Disabled in this session"),row("Review scope","One revision and network"),
+          row("Recorded model spend (USD)",d.spent_usd ?? "Unavailable"),fold("Stored run limits",d.limits))
+        break
+      case "Ledger":
+        if (!view.ledger.length) panel.append(node("p","No decisions or requests at this revision"))
+        for (const entry of [...view.ledger].reverse()) {
+          panel.append(row(entry.at,entry.actor),node("p",entry.operation.replaceAll("_"," ")+" · "+entry.claim),node("p",entry.reason,"note"))
+        }
+    }
+    if (ticket !== generation) return
+    content.replaceChildren(panel)
+    title.focus()
+  } catch {
+    if (ticket !== generation) return
+    content.replaceChildren()
+    warn("Review unavailable. Refresh or reopen the private link from the terminal.")
+  }
+}
+document.querySelector<HTMLButtonElement>("#refresh")!.onclick = ()=>void render(screen)
+void render(screen)

@@ -12,6 +12,8 @@ pub enum SymbolKind {
     Module,
     /// A class.
     Class,
+    /// A Go named type. Its fields and method set have Go semantics, not Python class semantics.
+    GoType,
     /// A function, including one nested in another function.
     Function,
     /// A function defined directly in a class body.
@@ -96,7 +98,7 @@ pub struct FileFault {
     pub message: String,
 }
 
-/// One token of a file, for comparing bodies without their comments and layout.
+/// One comparison unit of a file. A language may retain layout or comments when dropping them could hide a change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Token {
     /// The line the token starts on, 1-based.
@@ -137,7 +139,18 @@ pub trait Language {
     /// Reads the text of one file that [`Language::recognizes`] accepted.
     fn scan(&self, path: &RelPath, text: &str) -> Scan;
 
-    /// The tokens of the file that count for a change: no comments, no blank lines, and no layout that carries no
-    /// meaning. A file the language cannot tokenise yields the tokens before the failure.
+    /// The units used to detect changes. Implementations may conservatively retain comments and layout.
+    /// A file the language cannot tokenise yields the tokens before the failure.
     fn significant_tokens(&self, text: &str) -> Vec<Token>;
+
+    /// Package-wide namespace for languages where a failed file may change resolution in every sibling file.
+    /// File-based languages use the default. A package index must fail closed when any member cannot be read.
+    fn atomic_scope(&self, _path: &RelPath) -> Option<Symbol> {
+        None
+    }
+
+    /// Declared package identity, used to refuse conflicting package declarations in one atomic scope.
+    fn package_identity(&self, _text: &str) -> Option<String> {
+        None
+    }
 }

@@ -5,7 +5,8 @@
 //!   revision that a stored network names as its previous.
 //! - [`revise`] applies a change to the base revision's snapshot, re-stamps the base network at the changed revision, runs
 //!   every check there, carries the claims over, judges them with the status rule (`corroborate_all`), and commits the
-//!   network. A change whose snapshot digest equals the base's runs nothing and writes nothing. A change whose revision
+//!   network. A change whose revision and snapshot both equal the base's runs nothing and writes nothing. Distinct commits
+//!   have separate heads even when their trees are identical. A change whose revision
 //!   already has a head from the same base runs nothing either: its report is recomputed from the stored results, and it is
 //!   marked `already_applied`. A head is never replaced by `revise`.
 //!
@@ -23,9 +24,9 @@
 //! - `Orphaned`: an orphan of carry-over, written `observed` (or with its status unchanged when it was `proposed`). It is
 //!   listed in `identity.orphans` with its reasons, and it is never corroborated.
 //!
-//! The holds a claim can have are decision's: a failed check, an unresolved subject, an obligation without an accepted
-//! chain, or no obligation. Decision has no hold for a cited source that is missing. Such a claim is judged on its checks
-//! like any other, and `missing_sources` lists it so the owner can see it (open decision O24).
+//! The status rule holds claims for failed checks and unsupported obligations. The orchestration layer additionally holds
+//! claims whose cited files or lines are absent, unreadable or changed, and claims that depend on them. Passing checks stay
+//! visible as behavioral evidence but cannot restore the earlier source of intent.
 //!
 //! # Symbols
 //!
@@ -182,7 +183,7 @@ pub fn check(
     let resolving = symbols::resolving(&index, claim_subjects(&records).iter());
     let judged = network_of(&records)?;
     let outcomes = corroborate_built(&judged, &judged, &resolving, has_base)?;
-    let (records, applied) = apply(records, outcomes)?;
+    let (records, applied) = apply(records, outcomes, &missing)?;
     let universe = symbols::universe(&records, &inventory);
     let gaps = gaps_of(&records, revision, &universe, &inventory, &index)?;
     commit(
@@ -221,7 +222,7 @@ pub fn check(
 /// The revision loop: applies `change` to `base`, the snapshot of `base_revision`, and commits the network at the changed
 /// revision. `out` must be an empty directory for the changed tree.
 ///
-/// - When the changed snapshot has the same digest as the base, nothing is written, no check runs and no model is called.
+/// - When the changed revision and snapshot are the base, nothing is written, no check runs and no model is called.
 ///   The report then names the base revision and network, carries every claim, and sets `already_applied`. `extend` is not
 ///   used then.
 /// - When the changed revision already has a head committed from this base, nothing runs and nothing is written. The
@@ -238,7 +239,8 @@ pub fn check(
 ///
 /// Fails before any head moves when a check outcome is refused, the changed revision is committed from another base, the
 /// base's checks ran under another environment or theirs is not recorded (`ReviseError::Environment`), or an internal
-/// invariant fails. A cited file that is gone does not fail the revision.
+/// invariant fails. A cited file that is gone holds its claims but does not fail the revision. For commit inputs the base
+/// must be the changed commit's first parent; a different parent or skipped commit is refused.
 pub fn revise(
     ledger: &dyn Ledger,
     base_revision: &Revision,
@@ -259,6 +261,29 @@ pub fn revise(
             reason: format!("the snapshot is not the one revision {base_revision} was made from"),
         });
     }
+    if let ChangeSource::Commit {
+        repository,
+        revision,
+    } = change
+    {
+        if base_manifest.origin != NetworkOrigin::Commit
+            || base.origin() != &Origin::Commit(base_revision.clone())
+        {
+            return Err(ReviseError::Base {
+                reason: format!("revision {base_revision} requires its own commit snapshot"),
+            });
+        }
+        let changed_commit = repository.pin(revision)?;
+        if &changed_commit != base_revision
+            && repository.parents(&changed_commit)?.first() != Some(base_revision)
+        {
+            return Err(ReviseError::Base {
+                reason: format!(
+                    "revision {base_revision} is not the first parent of {changed_commit}"
+                ),
+            });
+        }
+    }
     let changed = apply_change(base, change, out, ports.languages)?;
     let base_faults = fault_entries(changed.base_faults.iter());
     let changed_faults = fault_entries(changed.changed_faults.iter());
@@ -267,7 +292,8 @@ pub fn revise(
     let base_records: Vec<Record> = base_network.records().cloned().collect();
     let previous = claim_ids(&base_records);
 
-    if changed.changed.digest() == base.digest() {
+    let revision = revision_of(&changed.changed)?;
+    if changed.changed.digest() == base.digest() && &revision == base_revision {
         let universe = symbols::universe(&base_records, &base_inventory);
         let gaps = gaps_of(
             &base_records,
@@ -304,9 +330,17 @@ pub fn revise(
         })));
     }
 
-    let revision = revision_of(&changed.changed)?;
     if &revision == base_revision {
         return Err(ReviseError::SameRevision(revision));
+    }
+    if extend.is_none_or(|step| step.resume.is_none())
+        && let Some(run) = ledger.unfinished_revision(base_revision, &revision)?
+    {
+        return Err(ReviseError::Resume {
+            reason: format!(
+                "run {run} already started this change; resume explicitly with --resume {run}"
+            ),
+        });
     }
     let index = SymbolIndex::build(&changed.changed, ports.languages)?;
     let inventory = symbols::inventory(&index);
@@ -363,8 +397,14 @@ pub fn revise(
                     });
                 }
                 if ledger.completed_run(&existing)?.is_none() {
-                    let mut open =
-                        extend::open(extend, base_revision, key, ports.runner, ports.nonces)?;
+                    let mut open = extend::open(
+                        extend,
+                        base_revision,
+                        &revision,
+                        key,
+                        ports.runner,
+                        ports.nonces,
+                    )?;
                     let changed_inventory =
                         inventory_of(&revision, &changed.changed, extend.package)?;
                     let sources = extend::logged(&open)?.is_some_and(|logged| logged.sources);
@@ -416,6 +456,7 @@ pub fn revise(
             per_run,
             &[],
             &previous.iter().cloned().collect(),
+            &missing,
         )?;
         if network_of(&assembled.records)? != stored {
             return Err(ReviseError::Internal(format!(
@@ -464,7 +505,14 @@ pub fn revise(
     // The step's run is opened before any check runs, so a resume that is refused writes nothing.
     let mut step = match (extend, step_key.as_deref()) {
         (Some(extend), Some(key)) => {
-            let mut run = extend::open(extend, base_revision, key, ports.runner, ports.nonces)?;
+            let mut run = extend::open(
+                extend,
+                base_revision,
+                &revision,
+                key,
+                ports.runner,
+                ports.nonces,
+            )?;
             let logged = extend::logged(&run)?;
             let base_inventory = inventory_of(base_revision, base, extend.package)?;
             let planned = extend::plan(
@@ -488,6 +536,16 @@ pub fn revise(
         }
         _ => None,
     };
+    if let Some(stepped) = &step
+        && let Some(stopped) = &stepped.planned.stopped
+    {
+        return Err(ReviseError::Stopped {
+            run: stepped.run_id.clone(),
+            stage: stopped.stage.clone(),
+            reason: stopped.reason.clone(),
+            provider: stepped.run.models.identity().provider,
+        });
+    }
     let checks = checks_of(&restamped);
     let mut round = checks::run_all(
         ledger,
@@ -496,7 +554,22 @@ pub fn revise(
         Purpose::Changed,
         &checks,
         ports,
-    )?;
+    )
+    .map_err(|error| match (error, &step) {
+        (
+            ReviseError::Unavailable {
+                check,
+                reason,
+                run: None,
+            },
+            Some(stepped),
+        ) => ReviseError::Unavailable {
+            check,
+            reason,
+            run: Some(stepped.run_id.clone()),
+        },
+        (error, _) => error,
+    })?;
     let mut per_run = std::mem::take(&mut round.records);
     let mut extension = Extension::default();
     if let Some(stepped) = step.as_mut() {
@@ -534,6 +607,16 @@ pub fn revise(
             stepped.logged.as_ref(),
         )
         .map_err(|ended| extend::failed(ended, &run_id, provider))?;
+    }
+    if let Some(stepped) = &step
+        && let Some(stopped) = &extension.report.stopped
+    {
+        return Err(ReviseError::Stopped {
+            run: stepped.run_id.clone(),
+            stage: stopped.stage.clone(),
+            reason: stopped.reason.clone(),
+            provider: stepped.run.models.identity().provider,
+        });
     }
     // The new checks join the base only for the judgement: their base records are not in the stored network until the
     // commit, and their results at the base are stored by the step's `step` line.
@@ -593,7 +676,7 @@ pub fn revise(
                 inventory,
                 &judged_base,
                 &changed.files,
-                &missing_id_set(&missing),
+                &unreadable_id_set(&missing),
             )?,
             None => None,
         };
@@ -634,6 +717,7 @@ pub fn revise(
         per_run,
         &round.errors,
         &base_claims,
+        &missing,
     )?;
     let origin = origin_of(&changed.changed)?;
     let spent = match &step {
@@ -864,6 +948,7 @@ fn assemble(
     per_run: Vec<Record>,
     errors: &[CheckError],
     base_claims: &BTreeSet<RecordId>,
+    missing: &[(RecordId, MissingSourceEntry)],
 ) -> Result<Assembled, ReviseError> {
     records.extend(per_run);
     let base_records: Vec<Record> = change.base_network.records().cloned().collect();
@@ -901,7 +986,7 @@ fn assemble(
     let universe = symbols::universe(&records, change.inventory);
     let same = symbols::same_at(change.to, universe.clone(), change.index);
     let outcomes = corroborate_all(change.base_network, &linked, &linked, &same, &facts)?;
-    let (records, applied) = apply(records, outcomes)?;
+    let (records, applied) = apply(records, outcomes, missing)?;
     let gaps = gaps_of(
         &records,
         change.to,
@@ -1124,7 +1209,19 @@ struct Applied {
 fn apply(
     mut records: Vec<Record>,
     outcomes: Vec<(RecordId, Corroboration)>,
+    missing: &[(RecordId, MissingSourceEntry)],
 ) -> Result<(Vec<Record>, Applied), ReviseError> {
+    let held: BTreeSet<&RecordId> = missing
+        .iter()
+        .flat_map(|(_, entry)| entry.claims.iter())
+        .collect();
+    let prior: BTreeMap<RecordId, Claim> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Claim(claim) => Some((claim.common.id.clone(), claim.clone())),
+            _ => None,
+        })
+        .collect();
     let mut replaced: BTreeMap<RecordId, Claim> = BTreeMap::new();
     let mut applied = Applied {
         moved: Vec::new(),
@@ -1133,6 +1230,24 @@ fn apply(
     for (id, outcome) in outcomes {
         match outcome {
             Corroboration::Moved(claim) => {
+                if held.contains(&id) {
+                    let old = prior
+                        .get(&id)
+                        .ok_or_else(|| ReviseError::Internal(format!("missing claim {id}")))?;
+                    if old.status() == hypertrial_contracts::ClaimStatus::Corroborated {
+                        applied.lapsed.push(id.clone());
+                    }
+                    let held_claim = Claim::new(
+                        old.common.clone(),
+                        old.subject().clone(),
+                        old.basis(),
+                        hypertrial_contracts::ClaimStatus::Observed,
+                        old.statement().clone(),
+                    )
+                    .map_err(|error| ReviseError::Contracts(error.to_string()))?;
+                    replaced.insert(id, held_claim);
+                    continue;
+                }
                 applied.moved.push(id.clone());
                 replaced.insert(id, *claim);
             }
@@ -1281,9 +1396,29 @@ fn claim_subjects(records: &[Record]) -> Vec<Symbol> {
     subjects.into_iter().collect()
 }
 
-/// The sources of `records` whose file is not in `snapshot`, or whose cited lines are not in it. Each is returned with its
-/// identifier, and the claims that cite it are named in its entry, sorted by path.
+/// The sources of `records` whose file or cited lines are unavailable, or whose original file bytes have changed. Each
+/// entry identifies the directly and transitively dependent claims. Any file change is conservatively held until the
+/// original source is restored or a later review can validate an updated source.
 fn missing_sources(records: &[Record], snapshot: &Snapshot) -> Vec<(RecordId, MissingSourceEntry)> {
+    let mut citations: BTreeMap<RecordId, BTreeSet<RecordId>> = BTreeMap::new();
+    let mut dependents: BTreeMap<RecordId, Vec<RecordId>> = BTreeMap::new();
+    for record in records {
+        match record {
+            Record::Cites(edge) => {
+                citations
+                    .entry(edge.to.id().clone())
+                    .or_default()
+                    .insert(edge.from.id().clone());
+            }
+            Record::DependsOn(edge) => {
+                dependents
+                    .entry(edge.to.id().clone())
+                    .or_default()
+                    .push(edge.from.id().clone());
+            }
+            _ => {}
+        }
+    }
     let mut found = Vec::new();
     for record in records {
         let Record::Source(source) = record else {
@@ -1294,27 +1429,38 @@ fn missing_sources(records: &[Record], snapshot: &Snapshot) -> Vec<(RecordId, Mi
             MissingReason::FileMissing
         } else {
             match snapshot.read_source(&path, Some(source.lines)) {
-                Ok(_) => continue,
+                Ok(_)
+                    if snapshot
+                        .file(&source.path)
+                        .is_some_and(|file| file.digest() == source.content_digest) =>
+                {
+                    continue;
+                }
+                Ok(_) => MissingReason::ContentChanged,
                 Err(RepositoryError::LinesOutOfRange { .. }) => MissingReason::LinesMissing,
                 Err(_) => MissingReason::Unreadable,
             }
         };
-        let mut claims: Vec<RecordId> = records
-            .iter()
-            .filter_map(|other| match other {
-                Record::Cites(edge) if edge.to.id() == &source.common.id => {
-                    Some(edge.from.id().clone())
+        let mut claims = citations
+            .get(&source.common.id)
+            .cloned()
+            .unwrap_or_default();
+        let mut pending: Vec<RecordId> = claims.iter().cloned().collect();
+        while let Some(claim) = pending.pop() {
+            if let Some(edges) = dependents.get(&claim) {
+                for dependent in edges {
+                    if claims.insert(dependent.clone()) {
+                        pending.push(dependent.clone());
+                    }
                 }
-                _ => None,
-            })
-            .collect();
-        claims.sort();
+            }
+        }
         found.push((
             source.common.id.clone(),
             MissingSourceEntry {
                 path,
                 reason,
-                claims,
+                claims: claims.into_iter().collect(),
             },
         ));
     }
@@ -1324,6 +1470,16 @@ fn missing_sources(records: &[Record], snapshot: &Snapshot) -> Vec<(RecordId, Mi
 
 fn missing_id_set(missing: &[(RecordId, MissingSourceEntry)]) -> BTreeSet<RecordId> {
     missing.iter().map(|(id, _)| id.clone()).collect()
+}
+
+/// Sources with changed bytes still exist and can be compared with another source, even though they no longer support an
+/// earlier claim. Only missing or unreadable sources are excluded from that comparison.
+fn unreadable_id_set(missing: &[(RecordId, MissingSourceEntry)]) -> BTreeSet<RecordId> {
+    missing
+        .iter()
+        .filter(|(_, entry)| entry.reason != MissingReason::ContentChanged)
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 fn missing_entries(missing: Vec<(RecordId, MissingSourceEntry)>) -> Vec<MissingSourceEntry> {

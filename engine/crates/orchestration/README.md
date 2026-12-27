@@ -1,5 +1,7 @@
 # hypertrial-orchestration
 
+> **Recovery update.** A new revision step that stops leaves the changed revision uncommitted. Resume using the reported run and the same model, inputs, obligation cap and spending cap. An unsettled charge holds further requests until reconciliation. Older completed stopped reports remain historical. Recovery of runs created before the current cap pins is unsupported.
+
 The build, check and revision loops of the v2 engine, and the on-disk store they write to. The design is in
 [`docs/v2-orchestration.md`](../../../docs/v2-orchestration.md). This README says what exists in the crate now.
 
@@ -57,17 +59,20 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
 - **Check and revision loops** (`src/revise/`). `check` runs a network's checks against its own snapshot and commits the
   network. `revise` applies a change to a revision's snapshot, runs every check at the changed revision, carries the
   claims over, and commits the network. Both take the store, a `CheckRunner`, a `NonceSource` and the languages as ports.
-  Every verdict, status, finding and gap comes from `hypertrial-decision` and `hypertrial-evidence`; the module arranges
-  their inputs. The steps, the held-claim rule and the symbol states are in section 3 of the spec. A change applied to
+  Verdicts and findings come from `hypertrial-decision` and `hypertrial-evidence`. Orchestration also holds a claim if a
+  cited source is unavailable or its file bytes changed, and holds claims depending on it. This conservative file-level
+  check may hold a claim after an unrelated edit. The original source digest is retained and a passing check cannot remove
+  the hold. Results remain available as evidence of behavior. Commit changes require the previous commit to be the first
+  parent and record each commit, including unchanged trees. A change applied to
   a revision that already has its head from the same base runs nothing and is reported as `already_applied`. `check`
   refuses a head that a stored network names as its previous.
   With `Extend` (O96), `revise` also runs the new-checks step (`src/revise/extend/`, O95 to O97): it selects the claims that
   the change touches, fills the symbols with no claim, asks the model for checks of their obligations in groups, and keeps
   the checks that pass at the base and count at the changed revision. The step's calls use the target's budget, which
-  counts the spend the transfer log already holds. A step that stops (a budget stop, or a failed call) is committed as it
-  stopped, and `new_checks.stopped` says why. It is not resumed, as the spec's "Stop, resume and repeat" says. `--resume`
-  finishes a run that ended before its commit, from the logs its stages wrote, and for a head whose run has no `complete`
-  entry it writes that entry. A revise of a committed head returns it stored, with no call.
+  counts the spend the transfer log already holds. A budget stop or failed call leaves the revision uncommitted and reports
+  its run ID. `--resume` restores completed calls and stages under the original caps. A fresh retry of the same incomplete
+  revision is refused. An unsettled charge holds further calls. A committed head with no `complete` entry may still be
+  finished by resuming its run.
   A changed check that breaks before its claim's subject is reached does not test the claim (O108). `revise` reads the two harness
   logs of each changed check (`src/revise/blocked.rs`, through `Ledger::log`) and places the first mismatch; decision decides
   from that trail whether the check is direct or blocked. A blocked break is a `step_changed` finding, and each claim it blocks

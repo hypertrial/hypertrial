@@ -1,5 +1,7 @@
 # Hypertrial v2 Phase 2 brief: detection on changed code (2A) and the slim lifecycle (2B)
 
+> **2026-12-26 update.** Follow [the current build brief](v2-build.md) for scope and sequencing. Build all 24 release requirements before the scored gates. The earlier order and spending approvals below are historical.
+
 Status: scope and decisions 1-9 accepted by the owner on 2026-12-22. Rules marked **Assumed** are the orchestrator's, and the owner can change them at any time. The dated revision covers the thresholds in decision 1. Phase 2 started on 2026-12-22, after the owner closed Phase 1. On 2026-12-23 the owner approved this brief as revised by the 2026-12-22 change block in Phase 2A, and up to $60 for Phase 2A, on both targets. Spending starts with one unscored ledger trial build, capped at $10 of the $60. Anything beyond the $60, the $20 reserve and Phase 2B's limit are not covered. If the gate looks likely to cost more than what is left of the $60, the owner is asked before it runs.
 
 Scope for Phase 2 of [the plan](v2-plan.md), tagged `2.0.0-alpha.2` at the end of 2B. Phase 2A has no tag. [The prototype brief](v2-prototype.md)'s records and rules stand unless changed here. The records are unstable until the schema freeze after the Iceberg-Go replay (Phase 5 of the plan).

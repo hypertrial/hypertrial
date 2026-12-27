@@ -14,8 +14,12 @@ name = "hypertrial_cli"
 path = "src/lib.rs"
 
 [dependencies]
+httparse = "1.10"
+tempfile.workspace = true
+serde_json_canonicalizer.workspace = true
 hypertrial-adapters.workspace = true
 hypertrial-contracts.workspace = true
+hypertrial-decision.workspace = true
 hypertrial-model.workspace = true
 hypertrial-orchestration.workspace = true
 hypertrial-repository.workspace = true
@@ -35,7 +39,6 @@ hypertrial-cli = { path = ".", features = ["test-seam"] }
 hypertrial-model = { workspace = true, features = ["fake", "loopback-test"] }
 # The scripted model of the end-to-end tests. Dev-only, so the shipped binary does not build it.
 hypertrial-orchestration = { workspace = true, features = ["fake"] }
-tempfile.workspace = true
 
 [lints]
 workspace = true

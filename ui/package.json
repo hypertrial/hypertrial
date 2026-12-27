@@ -1,0 +1,16 @@
+{
+  "name": "hypertrial-review",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.29.3",
+  "scripts": {
+    "build": "tsc",
+    "check": "tsc --noEmit && vitest run && playwright test"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@playwright/test": "1.65.1",
+    "typescript": "5.9.3",
+    "vitest": "3.2.7"
+  }
+}

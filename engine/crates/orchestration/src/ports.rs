@@ -517,6 +517,13 @@ pub enum ModelCallError {
         /// What failed, in a fixed phrase.
         reason: &'static str,
     },
+    /// A transfer log failure left the charge uncertain and requires reconciliation before another request.
+    Uncertain {
+        /// The call whose charge is uncertain.
+        call: RecordId,
+        /// The gateway's reported cost, which has not been durably recorded in its transfer log.
+        reported_cost: Cost,
+    },
     /// The call was not sent, and nothing was charged for it. `reason` is a fixed phrase that says why, such as that its
     /// sign-in could not be read. Unlike `Failed`, it does not say the call was sent.
     NotSent {
@@ -541,6 +548,7 @@ impl fmt::Display for ModelCallError {
             Self::BudgetStop { .. } => f.write_str("stopped before the call: budget"),
             Self::Refused { .. } => f.write_str("the model refused the request"),
             Self::Failed { .. } => f.write_str("the model call failed"),
+            Self::Uncertain { .. } => f.write_str("the model call's charge is uncertain"),
             Self::NotSent { .. } => f.write_str("the model call was not sent"),
             Self::Truncated { .. } => f.write_str("the model answer reached the output limit"),
         }

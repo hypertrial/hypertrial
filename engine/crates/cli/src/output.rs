@@ -252,6 +252,7 @@ pub fn revise(report: &ReviseReport) -> Result<(Value, Vec<String>), serde_json:
         "already_applied": report.already_applied,
         "check_runs": report.check_runs,
         "downgraded": value(&report.downgraded),
+        "missing_sources": value(&report.missing_sources),
         "faults": faults,
     });
     Ok((object, lines))
@@ -444,6 +445,10 @@ pub fn stored_revise(stored: &StoredRevise) -> Result<(Value, Vec<String>), serd
         .and_then(|checks| checks.get("downgraded"))
         .cloned()
         .unwrap_or_else(|| json!([]));
+    let missing_sources = report
+        .get("missing_sources")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
     let object = json!({
         "format": FORMAT,
         "command": "revise",
@@ -451,6 +456,7 @@ pub fn stored_revise(stored: &StoredRevise) -> Result<(Value, Vec<String>), serd
         "already_applied": true,
         "check_runs": 0,
         "downgraded": downgraded,
+        "missing_sources": missing_sources,
         "faults": faults,
     });
     Ok((object, lines))
@@ -608,6 +614,45 @@ mod tests {
             new_checks: Some(new_checks),
             suspected: Vec::new(),
         }
+    }
+
+    #[test]
+    fn revise_output_exposes_missing_source_in_report_and_envelope() {
+        let mut report = stepped_report(false, Cost::from_micro_dollars(0));
+        report
+            .missing_sources
+            .push(hypertrial_orchestration::revise::MissingSourceEntry {
+                path: "docs/spec.md".to_owned(),
+                reason: hypertrial_orchestration::revise::MissingReason::FileMissing,
+                claims: vec![id("clm-0001")],
+            });
+        let (value, _) = revise(&report).expect("output");
+        assert_eq!(value["missing_sources"][0]["path"], "docs/spec.md");
+        assert_eq!(value["report"]["missing_sources"], value["missing_sources"]);
+        let stored = StoredRevise {
+            report: serde_json::to_vec(&value["report"]).expect("report bytes"),
+            base_faults: Vec::new(),
+            changed_faults: Vec::new(),
+            unfinished: None,
+        };
+        let (repeated, _) = super::stored_revise(&stored).expect("repeated output");
+        assert_eq!(repeated["missing_sources"], value["missing_sources"]);
+        assert_eq!(
+            repeated["report"]["missing_sources"],
+            value["report"]["missing_sources"]
+        );
+    }
+
+    #[test]
+    fn historical_stored_report_defaults_missing_sources_to_empty() {
+        let stored = StoredRevise {
+            report: br#"{"format":"x"}"#.to_vec(),
+            base_faults: Vec::new(),
+            changed_faults: Vec::new(),
+            unfinished: None,
+        };
+        let (value, _) = super::stored_revise(&stored).expect("historical output");
+        assert_eq!(value["missing_sources"], json!([]));
     }
 
     #[test]

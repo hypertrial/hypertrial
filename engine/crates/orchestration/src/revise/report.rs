@@ -43,12 +43,12 @@ pub struct ReviseReport {
     /// built, so this is zero.
     pub model_cost: Cost,
     /// Whether nothing was run or written, and the report is rebuilt from the stored network. That holds in two cases: the
-    /// changed snapshot has the base's digest (a no-op, which reports the base revision), or the changed revision already
+    /// changed snapshot and revision equal the base (a no-op), or the changed revision already
     /// had a head committed from this base. `check_runs` is then zero and `check_errors` is empty, because runner errors
     /// are not stored.
     pub already_applied: bool,
-    /// Source records whose file is gone, or whose cited lines are not in the new file. The status rule decides their
-    /// claims: decision has no hold for a missing source (open decision O24).
+    /// Source records whose file or cited lines are unavailable or whose original content changed. Their dependent claims
+    /// are held even when a check passes.
     pub missing_sources: Vec<MissingSourceEntry>,
     /// The claims the status rule lapsed: corroborated at the base, observed at the new revision because they no longer
     /// qualify (decision's `Lapsed`). Orphans are not here; they are in `identity.orphans`, also observed. Sorted.
@@ -183,6 +183,8 @@ pub enum MissingReason {
     LinesMissing,
     /// The file is there, but the repository cannot read it as text.
     Unreadable,
+    /// The cited file's bytes differ from those captured when the source was accepted.
+    ContentChanged,
 }
 
 /// A cited source that could not be carried to the new revision, with the claims that cite it.
@@ -192,8 +194,7 @@ pub struct MissingSourceEntry {
     pub path: String,
     /// Why it could not be carried.
     pub reason: MissingReason,
-    /// The claims that cite it, sorted. They are judged like any other claim and can still be corroborated on their
-    /// checks: `decision` has no hold for a missing source (an open decision in `docs/v2-orchestration.md`).
+    /// The directly and transitively dependent claims, sorted. Their source support is held.
     pub claims: Vec<RecordId>,
 }
 
@@ -390,8 +391,7 @@ pub struct CheckReport {
     pub downgraded: Vec<RecordId>,
     /// The gaps in the network's evidence, sorted.
     pub gaps: Vec<GapEntry>,
-    /// Source records whose file is gone, or whose cited lines are not in it. The status rule decides their claims; decision
-    /// has no hold for a missing source (open decision O24).
+    /// Source records whose file or cited lines are unavailable or whose original content changed. Their claims are held.
     pub missing_sources: Vec<MissingSourceEntry>,
 }
 

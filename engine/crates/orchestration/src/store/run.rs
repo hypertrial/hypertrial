@@ -389,6 +389,89 @@ impl Store {
         })
     }
 
+    /// Any unresolved model charge in this target holds new provider requests.
+    pub fn unsettled_call(&self) -> Result<Option<RecordId>, Error> {
+        let dir = self.root().join(RUNS);
+        self.check_path(&dir)?;
+        for entry in recovery_runs(&dir)? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(id) = run_id(&name) else { continue };
+            let run = self.run_dir(&id)?;
+            recovery_entries(&run)?;
+            let mut pending = BTreeSet::new();
+            for entry in run.journal_entries_tolerant()? {
+                match entry {
+                    JournalEntry::Intent { call, .. } => {
+                        pending.insert(call);
+                    }
+                    JournalEntry::Transfer { call, .. } => {
+                        pending.remove(&call);
+                    }
+                }
+            }
+            if let Some(call) = pending.into_iter().next() {
+                return Ok(Some(call));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Find an unfinished revision step for these immutable inputs.
+    pub(crate) fn unfinished_step(&self, key: &str) -> Result<Option<RecordId>, Error> {
+        let dir = self.root().join(RUNS);
+        self.check_path(&dir)?;
+        for entry in recovery_runs(&dir)? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(id) = run_id(&name) else { continue };
+            let run = self.run_dir(&id)?;
+            let lines = recovery_entries(&run)?;
+            let matches = lines.iter().any(|line| {
+                line.get("kind").and_then(Value::as_str) == Some("run")
+                    && line.get("build").and_then(Value::as_str) == Some(key)
+            });
+            let complete = lines
+                .iter()
+                .any(|line| line.get("kind").and_then(Value::as_str) == Some("complete"));
+            if matches && !complete {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Find an incomplete revision step for this base and changed revision.
+    pub(crate) fn unfinished_revision(
+        &self,
+        base: &Revision,
+        changed: &Revision,
+    ) -> Result<Option<RecordId>, Error> {
+        let dir = self.root().join(RUNS);
+        self.check_path(&dir)?;
+        for entry in recovery_runs(&dir)? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(id) = run_id(&name) else { continue };
+            let run = self.run_dir(&id)?;
+            let lines = recovery_entries(&run)?;
+            let matches = lines.iter().any(|line| {
+                line.get("kind").and_then(Value::as_str) == Some("run")
+                    && line.get("revision_base").and_then(Value::as_str) == Some(base.as_str())
+                    && line.get("revision_changed").and_then(Value::as_str)
+                        == Some(changed.as_str())
+            });
+            let complete = lines
+                .iter()
+                .any(|line| line.get("kind").and_then(Value::as_str) == Some("complete"));
+            let ambiguous = lines.first().is_some_and(|line| {
+                !line.contains_key("revision_base")
+                    && line.get("operation").and_then(Value::as_str) != Some("build")
+            });
+            if !complete && (matches || ambiguous) {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
     /// Verifies `runs/`. Each entry must be a directory named for a run identifier, and each run holds only the journal
     /// and the index: a journal is read strictly, an index is checked for size and line shape, and any other entry is a
     /// notice. The run identifiers join the walk, so their counters are checked with the others.
@@ -842,6 +925,58 @@ impl Store {
             }
         }
         Ok(None)
+    }
+}
+
+/// Validate every complete index entry before deciding that it names no pending work.
+fn recovery_entries(run: &RunDir<'_>) -> Result<Vec<Map<String, Value>>, Error> {
+    let entries = run.complete_index_entries()?;
+    let journal = run.journal_entries_tolerant()?;
+    if (!entries.is_empty() || !journal.is_empty())
+        && !entries.first().is_some_and(|entry| {
+            entry.get("kind").and_then(Value::as_str) == Some("run")
+                && entry.get("run").and_then(Value::as_str) == Some(run.id().as_str())
+        })
+    {
+        return Err(corrupt(
+            &run.index_path(),
+            "missing or mismatched run entry",
+        ));
+    }
+    if let Some(first) = entries.first() {
+        let base = first.get("revision_base");
+        let changed = first.get("revision_changed");
+        if (first.get("operation").and_then(Value::as_str) == Some("revise") && base.is_none())
+            || (first.get("operation").and_then(Value::as_str) == Some("build") && base.is_some())
+            || base.is_some() != changed.is_some()
+            || base.is_some_and(|v| v.as_str().and_then(|s| Revision::new(s).ok()).is_none())
+            || changed.is_some_and(|v| v.as_str().and_then(|s| Revision::new(s).ok()).is_none())
+        {
+            return Err(corrupt(&run.index_path(), "invalid revision pair"));
+        }
+    }
+    let mut rules = IndexRules::default();
+    for (number, entry) in entries.iter().enumerate() {
+        rules
+            .admit(&Value::Object(entry.clone()))
+            .map_err(|reason| {
+                corrupt(
+                    &run.index_path(),
+                    format!("index line {}: {reason}", number + 1),
+                )
+            })?;
+    }
+    Ok(entries)
+}
+
+/// Read every directory entry or fail closed before deciding no resumable run exists.
+fn recovery_runs(dir: &Path) -> Result<Vec<fs::DirEntry>, Error> {
+    match fs::read_dir(dir) {
+        Ok(entries) => entries
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| io_error(dir, error)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(io_error(dir, error)),
     }
 }
 
