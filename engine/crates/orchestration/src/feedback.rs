@@ -187,8 +187,18 @@ impl Wire {
         })
     }
 }
+// RFC 8785 serializes numbers as binary64. Never round an authenticated
+// counter or record a value other readers cannot recover exactly.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+fn check_counters(sequence: u64, week: u64) -> Result<()> {
+    if sequence > MAX_SAFE_INTEGER || week > MAX_SAFE_INTEGER {
+        return Err("journal counter exceeds the safe JSON integer range".into());
+    }
+    Ok(())
+}
 /// Encode a complete event in canonical JSON.
 pub fn encode(event: &Event) -> Result<Vec<u8>> {
+    check_counters(event.sequence, event.week)?;
     Ok(serde_json_canonicalizer::to_vec(&Wire::from_event(event))?)
 }
 /// Decode only exact canonical, versioned event bytes.
@@ -197,6 +207,7 @@ pub fn decode(bytes: &[u8]) -> Result<Event> {
         return Err("event too large".into());
     }
     let wire: Wire = serde_json::from_slice(bytes)?;
+    check_counters(wire.sequence, wire.week)?;
     if serde_json_canonicalizer::to_vec(&wire)? != bytes {
         return Err("noncanonical event".into());
     }
@@ -335,6 +346,35 @@ mod tests {
     }
     fn journal_dir() -> tempfile::TempDir {
         tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+    }
+    #[test]
+    fn unsafe_json_counters_never_change_the_journal() {
+        let d = journal_dir();
+        let mut first = event(1);
+        first.week = MAX_SAFE_INTEGER;
+        let tip = append(d.path(), Digest::of_bytes(b""), &first, 2, &|_| true).unwrap();
+        let path = d.path().join("feedback.jsonl");
+        let original = fs::read(&path).unwrap();
+        assert_eq!(load(d.path()).unwrap().0, vec![first]);
+        for n in [MAX_SAFE_INTEGER + 1, MAX_SAFE_INTEGER + 2, u64::MAX] {
+            for e in [
+                Event {
+                    week: n,
+                    ..event(2)
+                },
+                Event {
+                    sequence: n,
+                    ..event(2)
+                },
+            ] {
+                assert!(encode(&e).is_err());
+                let wire = serde_json::to_vec(&Wire::from_event(&e)).unwrap();
+                assert!(decode(&wire).is_err());
+                assert!(append(d.path(), tip, &e, 2, &|_| true).is_err());
+                assert_eq!(fs::read(&path).unwrap(), original);
+                assert_eq!(read(d.path(), 2, &|_| true).unwrap().0, tip);
+            }
+        }
     }
     #[test]
     fn journal_checks_authentication_tip_order_and_torn_data() {
