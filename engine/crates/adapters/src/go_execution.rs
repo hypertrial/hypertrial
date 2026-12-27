@@ -234,6 +234,18 @@ pub fn run_go_check(
     }
     let package = validate_go_package(request.snapshot, Path::new(""), request.snapshot_digest)
         .map_err(|e| error("input", e))?;
+    // The overlay adds this path to the package. Replacing an existing entry
+    // could silently change the target's tests or its TestMain.
+    match fs::symlink_metadata(request.snapshot.join("trace_test.go")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            return Err(fail(
+                "generated test overlay conflicts with an existing target entry",
+            ));
+        }
+        Err(e) => return Err(error("input", e)),
+    }
+
     let allowlist_bytes =
         serde_json::to_vec(&(&request.allowlist.operations, &request.allowlist.sentinels))
             .map_err(|e| error("input", e))?;

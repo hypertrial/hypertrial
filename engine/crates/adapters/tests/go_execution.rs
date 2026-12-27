@@ -261,6 +261,41 @@ fn refuses_bad_controls_missing_coverage_and_invalid_runner_logs() {
     assert!(run_with(runs).0.is_err());
 }
 #[test]
+fn refuses_an_existing_overlay_path_before_dispatch() {
+    for directory in [false, true] {
+        let dir = fixture();
+        let conflict = dir.path().join("trace_test.go");
+        if directory {
+            std::fs::create_dir(&conflict).unwrap();
+        } else {
+            std::fs::write(&conflict, "package queue\nfunc TestMain() {}\n").unwrap();
+        }
+        let body = trace("body");
+        let witness = trace("witness");
+        let control = trace("control");
+        let allowed = allowlist();
+        let req = GoCheckRequest {
+            snapshot: dir.path(),
+            snapshot_digest: hypertrial_adapters::snapshot_digest(dir.path()).unwrap(),
+            allowlist: &allowed,
+            subject: "queue.put",
+            body: &body,
+            witness: &witness,
+            control: &control,
+            control_step: 2,
+            control_mismatch: "expected nil error",
+            image_id: IMAGE,
+            toolchain: "go1.27.4",
+            runner_digest: Digest::of_bytes(b"runner"),
+        };
+        let runner = FakeRunner::new().with_image(ImageRef::parse(IMAGE).unwrap());
+        let error = run_go_check(&req, &runner).unwrap_err();
+        assert_eq!(error.stage, "input");
+        assert!(error.reason.contains("overlay conflicts"));
+        assert!(runner.requests().is_empty());
+    }
+}
+#[test]
 fn refuses_stale_source_and_non_subject_control_before_execution() {
     let dir = fixture();
     let body = trace("body");
