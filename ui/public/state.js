@@ -45,3 +45,19 @@ export function inbox(log) {
 export function sameReview(a, b) {
     return a.target === b.target && a.revision === b.revision && a.network === b.network && a.log === b.log;
 }
+/** Preserve absent categories as unknown and merge duplicate cutoff records. */
+export function cutoffRecords(main, checks) {
+    const nested = checks && typeof checks === "object" && !Array.isArray(checks)
+        ? checks.sources_cut_off : undefined;
+    const lists = [main, nested].filter(Array.isArray);
+    if (!lists.length)
+        return null;
+    const seen = new Set();
+    return lists.flat().filter(item => {
+        const key = JSON.stringify(item);
+        if (seen.has(key))
+            return false;
+        seen.add(key);
+        return true;
+    });
+}

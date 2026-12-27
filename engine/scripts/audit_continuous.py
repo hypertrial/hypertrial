@@ -18,7 +18,11 @@ assert (
     and len(summary) == 7
     and all(r["synthetic"] is True for r in summary)
 )
-exe = pathlib.Path(__file__).resolve().parents[1] / "target" / "debug" / "hypertrial"
+exe = (
+    pathlib.Path(sys.argv[2]).resolve()
+    if len(sys.argv) == 3
+    else pathlib.Path(__file__).resolve().parents[1] / "target" / "debug" / "hypertrial"
+)
 state = root / "state"
 
 
@@ -96,6 +100,32 @@ for i, revision in enumerate(revs):
             )
             for c in data["claims"].values()
         )
+    policy = dict(
+        revision=revision,
+        network=head(i),
+        threshold_usd="0.000001",
+        budget_usd="0.000000",
+        estimates=[
+            dict(claim=cid, high_risk=True, expected_usd="0.000000") for cid in data["claims"]
+        ],
+    )
+    planned = call(i, "plan_proofs", proof_policy=policy)
+    assert planned["log"] == report["log"] and not planned["ledger"]
+    result = planned["data"]
+    assert result["authorized_to_execute"] is False and result["proofs_run"] == 0
+    assert result["remaining_usd"] == result["reserved_usd"] == "0.000000"
+    chosen = {row["claim"] for row in result["selected"]}
+    assert chosen.isdisjoint(result["held"])
+    assert chosen.union(result["held"]) == set(data["claims"])
+    assert all(data["claims"][cid]["approval_ready"] for cid in chosen)
+    if report["holds"]:
+        assert not chosen
+    if i == 0:
+        call(i, "plan_proofs", proof_policy=dict(policy, network="a" * 64), ok=False)
+        call(i, "plan_proofs", proof_policy=policy, reason="unexpected", ok=False)
+        call(i, "plan_proofs", ok=False)
+        call(i, "get_guarantees", proof_policy=policy, ok=False)
+        call(i, "request_ruling", proof_policy=policy, ok=False)
     assert not report["ledger"] and data["claims"]
     assert all(not c["personal_approval"] for c in data["claims"].values())
     assert all(r not in json.dumps(report) for r in revs[i + 1 :])

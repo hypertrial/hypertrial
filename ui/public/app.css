@@ -47,6 +47,14 @@ pre,.note,[role=alert]{background:var(--fog);padding:14px 16px;white-space:pre-w
 .history li{padding:12px 0;border-bottom:1px solid var(--line)}
 .history li code{display:block;margin:4px 0}
 .history li p{margin:3px 0}
+.scope-section h3{font-size:15px;margin:22px 0 8px}
+.scope-section>p{margin:0}
+.scope-list{list-style:none;margin:0;padding:0}
+.scope-list li{border-bottom:1px solid var(--line);padding:12px 10px}
+.scope-list li p{margin:0 0 4px}
+.scope-list details{border:0}
+.scope-list summary{font-size:13px;padding:4px 0;color:var(--muted)}
+.scope-link{margin-right:16px;min-height:32px;text-align:left}
 details{border-top:1px solid var(--line)}
 summary{padding:14px 4px;font-weight:500}
 form{border-top:1px solid var(--line);margin-top:32px}

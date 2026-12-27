@@ -46,6 +46,7 @@ export interface Summary {
   findings: unknown[]
   gaps: unknown[]
   missing_sources: unknown
+  sources_cut_off?: unknown
   suspected: unknown
   new_checks: unknown
   unchecked: unknown
@@ -116,4 +117,19 @@ export function inbox(log: Entry[]) {
 }
 export function sameReview(a:ResponseBody<unknown>, b:ResponseBody<unknown>) {
   return a.target === b.target && a.revision === b.revision && a.network === b.network && a.log === b.log
+}
+
+/** Preserve absent categories as unknown and merge duplicate cutoff records. */
+export function cutoffRecords(main:unknown, checks:unknown): unknown[] | null {
+  const nested = checks && typeof checks === "object" && !Array.isArray(checks)
+    ? (checks as Record<string,unknown>).sources_cut_off : undefined
+  const lists = [main,nested].filter(Array.isArray) as unknown[][]
+  if (!lists.length) return null
+  const seen = new Set<string>()
+  return lists.flat().filter(item=>{
+    const key = JSON.stringify(item)
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
 }

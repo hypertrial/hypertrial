@@ -41,3 +41,12 @@ test("history requires matching pins and preserves absent counts",()=>{
   expect(validHistory({...history,entries:[{...entry,unchecked:-1}]},"r","n")).toBe(false)
   expect(validHistory({...history,older:{}},"r","n")).toBe(false)
 })
+
+test("source cutoffs combine known lists without inventing records",async()=>{
+  const {cutoffRecords}=await import("./state")
+  const first={claims:["c"],sources:["a.py","b.py"]}
+  expect(cutoffRecords(null,null)).toBeNull()
+  expect(cutoffRecords([],null)).toEqual([])
+  expect(cutoffRecords([first],{sources_cut_off:[first,{claims:[],sources:["c.py"]}]})).toEqual([first,{claims:[],sources:["c.py"]}])
+  expect(cutoffRecords("invalid",{sources_cut_off:[]})).toEqual([])
+})

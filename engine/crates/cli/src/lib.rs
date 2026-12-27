@@ -12,11 +12,13 @@ pub mod args;
 mod checks;
 mod commands;
 mod env;
+mod go_check;
 mod model;
 mod observe_tests;
 mod output;
 mod ports;
 mod preparation;
+mod queue_proof;
 mod recovery_status;
 mod review;
 mod sweep;
@@ -40,11 +42,20 @@ use std::process::ExitCode;
 /// Runs the command line `args` (without the program name) with the production ports, and returns the exit code.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let args: Vec<OsString> = args.into_iter().collect();
+    if args
+        .first()
+        .is_some_and(|a| a == "observe-go" || a == "inspect-go")
+    {
+        return go_check::run(&args);
+    }
     if args.first().is_some_and(|a| a == "observe-tests") {
         return observe_tests::run(&args);
     }
     if args.first().is_some_and(|a| a == "sweep") {
         return sweep::run(&args);
+    }
+    if args.first().is_some_and(|a| a == "queue-proof") {
+        return queue_proof::run(&args);
     }
     if args.first().is_some_and(|a| a == "recovery-status") {
         return recovery_status::run(&args);
