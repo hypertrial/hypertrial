@@ -1,0 +1,161 @@
+"""Exercise two offline Hypertrial binaries against disposable synthetic stores.
+
+No target code, runner, model provider or credential is used. Inputs must be
+synthetic. Run from any directory with explicit old/new binary and store paths.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def inventory(root):
+    output = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_symlink():
+            raise ValueError("fixture contains a symlink")
+        if p.is_file():
+            output[str(p.relative_to(root))] = digest(p)
+    return output
+
+
+def run(*args):
+    completed = subprocess.run(args, text=True, capture_output=True, timeout=60, check=False)
+    if completed.returncode:
+        raise ValueError(
+            f"command failed: {args[1]} exit {completed.returncode}: {completed.stderr[:500]}"
+        )
+    return json.loads(completed.stdout)
+
+
+def observe(binary, state, revisions):
+    check = run(binary, "verify", "--state", state, "--target", "waiting-queue")
+    if check.get("ok") is not True or check.get("faults"):
+        raise ValueError(f"store verification failed: {check}")
+    reports = {}
+    for revision in revisions:
+        report = run(
+            binary, "report", "--state", state, "--target", "waiting-queue", "--revision", revision
+        )
+        if report.get("report", {}).get("revision") != revision:
+            raise ValueError("report revision mismatch")
+        reports[revision] = report
+    return {"verify": check, "reports": reports}
+
+
+def trial(old, new, old_state, new_state):
+    manifest = {"old_sha256": digest(old), "new_sha256": digest(new), "stores": {}}
+    with tempfile.TemporaryDirectory(prefix="hypertrial-compat-") as dirname:
+        root = Path(dirname).resolve()
+        binaries = root / "binaries"
+        binaries.mkdir()
+        old_slot = binaries / "old"
+        new_slot = binaries / "new"
+        shutil.copy2(old, old_slot)
+        active = root / "current"
+        active.symlink_to(old_slot)
+
+        def activate(slot, expected):
+            if not slot.is_file() or digest(slot) != expected:
+                raise ValueError("binary digest mismatch")
+            pending = root / "pending"
+            pending.symlink_to(slot)
+            os.replace(pending, active)
+
+        for label, source in (("reference_created", old_state), ("current_created", new_state)):
+            fixture = root / label
+            shutil.copytree(source, fixture, symlinks=True)
+            before = inventory(fixture)
+            revisions = sorted(
+                p.parent.name for p in (fixture / "targets/waiting-queue/revisions").glob("*/HEAD")
+            )
+            if not revisions:
+                raise ValueError("fixture has no revisions")
+            manifest["stores"][label] = {"revisions": len(revisions), "observations": {}}
+            for binary_label, binary in (("old", old_slot), ("new", new)):
+                try:
+                    result = observe(binary, fixture, revisions)
+                    manifest["stores"][label]["observations"][binary_label] = {
+                        "status": "pass",
+                        "result": result,
+                    }
+                except ValueError as e:
+                    manifest["stores"][label]["observations"][binary_label] = {
+                        "status": "held",
+                        "reason": str(e),
+                    }
+                if before != inventory(fixture):
+                    raise ValueError(f"{binary_label} modified {label} store")
+            left, right = (manifest["stores"][label]["observations"][k] for k in ("old", "new"))
+            if left["status"] == right["status"] == "pass":
+                if left["result"] != right["result"]:
+                    raise ValueError(f"{label} reports changed across versions")
+                left.pop("result")
+                right.pop("result")
+                manifest["stores"][label]["reports_match"] = True
+            else:
+                left.pop("result", None)
+                right.pop("result", None)
+
+        # Exercise the active executable around an interrupted replacement.
+        reference = root / "reference_created"
+        reference_before = inventory(reference)
+        revisions = sorted(
+            p.parent.name for p in (reference / "targets/waiting-queue/revisions").glob("*/HEAD")
+        )
+        original = observe(active, reference, revisions)
+        # A partial staged binary must never displace the active reference binary.
+        new_slot.write_bytes(new.read_bytes()[:64])
+        try:
+            activate(new_slot, manifest["new_sha256"])
+        except ValueError:
+            pass
+        else:
+            raise ValueError("partial staging was accepted")
+        if active.resolve() != old_slot or observe(active, reference, revisions) != original:
+            raise ValueError("failed staging changed active behavior")
+        shutil.copy2(new, new_slot)
+        activate(new_slot, manifest["new_sha256"])
+        if active.resolve() != new_slot or observe(active, reference, revisions) != original:
+            raise ValueError("upgrade activation changed historical reports")
+        activate(old_slot, manifest["old_sha256"])
+        if active.resolve() != old_slot or observe(active, reference, revisions) != original:
+            raise ValueError("rollback changed historical reports")
+        if reference_before != inventory(reference):
+            raise ValueError("activation modified the historical store")
+        manifest["activation"] = "partial rejected, upgrade and rollback passed"
+    return manifest
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("old", "new", "old-state", "new-state"):
+        parser.add_argument(f"--{name}", required=True, type=Path)
+    args = parser.parse_args()
+    result = trial(
+        *(x.resolve(strict=True) for x in (args.old, args.new, args.old_state, args.new_state))
+    )
+    print(json.dumps(result, indent=2, sort_keys=True))
+    if any(
+        observation["status"] != "pass"
+        for store in result["stores"].values()
+        for observation in store["observations"].values()
+    ):
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1176,3 +1176,101 @@ fn the_log_records_the_purpose_and_its_format() {
     assert_eq!(log["format"], "hypertrial-adapter-log/2");
     assert_eq!(log["purpose"], "changed");
 }
+
+#[test]
+fn a_shared_receipt_preserves_python_evidence_and_tracks_changed_inputs() {
+    use hypertrial_adapters::checker::{Checker, Pins, PythonTrace};
+    let scratch = Scratch::new("receipt");
+    let fake = runner([passed(), failed(), passed()]);
+    let check = check();
+    let observed = PythonTrace {
+        image: IMAGE,
+        snapshot: scratch.snapshot(),
+        work: scratch.work(),
+        check: &check,
+        inputs: RunInputs {
+            purpose: Purpose::Base,
+            result_id: &RecordId::new("result-1").unwrap(),
+            revision: &revision(),
+            package: "waiting_queue",
+            nonce: NONCE,
+            subjects: &[subject()],
+        },
+    }
+    .execute(&fake)
+    .unwrap();
+    let reference = run(
+        &runner([passed(), failed(), passed()]),
+        &check,
+        &[subject()],
+        &Scratch::new("native"),
+    )
+    .unwrap();
+    assert_eq!(&reference, observed.evidence());
+    let receipt = observed.receipt();
+    let value = serde_json::to_value(receipt).unwrap();
+    assert_eq!(value["artifact"], "source");
+    assert_eq!(value["correspondence"], "tested");
+    assert_eq!(
+        value["evidence_sha256"],
+        reference.result.log_digest.to_string()
+    );
+    assert!(!value.to_string().contains(NONCE));
+    let mut pins: Pins = serde_json::from_value(value["pins"].clone()).unwrap();
+    assert!(receipt.changed_inputs(&pins).is_empty());
+    assert_eq!(value["freshness"], "unassessed");
+    assert_eq!(pins["runner_configuration"], "unattested");
+    for key in [
+        "run.rs",
+        "report.rs",
+        "trace_file.rs",
+        "harness.rs",
+        "tree.rs",
+        "adapter_interface",
+        "dependency_lock",
+        "runner_configuration",
+    ] {
+        let old = pins.insert(key.into(), "altered".to_owned()).unwrap();
+        assert_eq!(receipt.changed_inputs(&pins), [key]);
+        pins.insert(key.into(), old);
+    }
+    pins.insert("image".into(), "different".into());
+    pins.remove("checker");
+    pins.insert("assumption".into(), "new".into());
+    assert_eq!(
+        receipt.changed_inputs(&pins),
+        ["assumption", "checker", "image"]
+    );
+    assert_eq!(
+        receipt.digest().unwrap(),
+        hypertrial_contracts::Digest::of_bytes(&serde_json_canonicalizer::to_vec(&value).unwrap())
+    );
+}
+
+#[test]
+fn a_changed_run_may_record_a_bad_control_but_the_receipt_must_say_so() {
+    use hypertrial_adapters::checker::{Checker, Job, NativeEvidence, PythonTrace};
+    let scratch = Scratch::new("bad-control");
+    let observed = Job::Python(PythonTrace {
+        image: IMAGE,
+        snapshot: scratch.snapshot(),
+        work: scratch.work(),
+        check: &check(),
+        inputs: RunInputs {
+            purpose: Purpose::Changed,
+            result_id: &RecordId::new("result-1").unwrap(),
+            revision: &revision(),
+            package: "waiting_queue",
+            nonce: NONCE,
+            subjects: &[subject()],
+        },
+    })
+    .execute(&runner([passed(), passed(), passed()]))
+    .unwrap();
+    let value = serde_json::to_value(observed.receipt()).unwrap();
+    assert_eq!(value["control_outcome"], "passed");
+    let NativeEvidence::Python(run) = observed.evidence() else {
+        panic!("expected Python evidence")
+    };
+    assert!(!run.result.counts_as_evidence());
+}

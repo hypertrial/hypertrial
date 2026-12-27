@@ -73,3 +73,27 @@ fn a_symbolic_link_is_refused_and_never_followed() {
         Err(AdapterError::Snapshot { .. })
     ));
 }
+
+#[test]
+fn legacy_framing_matches_an_independently_computed_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "z", "sample");
+    write(dir.path(), "pkg/run", "job\n");
+    fs::set_permissions(
+        dir.path().join("pkg/run"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    assert_eq!(
+        snapshot_digest(dir.path()).unwrap().to_string(),
+        "bf7ec853c96024faf9a5da9a4ca8da2cc8d9c74eb74de11ae90064698e4eda35"
+    );
+}
+
+#[test]
+fn deeply_nested_snapshot_is_refused_before_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("a/".repeat(129));
+    fs::create_dir_all(nested).unwrap();
+    assert!(snapshot_digest(dir.path()).is_err());
+}

@@ -59,6 +59,50 @@ export interface Evidence {
   records: Record<string, {type: string, id: string, path?: string, sentence?: string, lines?: {start:number, end:number}, outcome?:string, control_outcome?:string, witness_reached?:boolean}>
   cited_text: Record<string,string>
 }
+export interface HistoryEntry {
+  revision: string
+  network: string
+  findings: number
+  gaps: number
+  questions: number
+  unchecked: number | null
+  missing_sources: number | null
+  sources_cut_off: number | null
+  stopped: boolean
+}
+export interface ReviewHistory {
+  basis: "stored_reports_only"
+  rerun: false
+  older: {revision:string, network:string} | null
+  entries: HistoryEntry[]
+}
+
+/** Only display complete, pinned history rows. Null counts mean omitted data. */
+export function validHistory(value: unknown, revision: string, network: string): value is ReviewHistory {
+  if (!value || typeof value !== "object") return false
+  const data = value as Record<string, unknown>
+  if (data.basis !== "stored_reports_only" || data.rerun !== false || !Array.isArray(data.entries) ||
+      data.entries.length === 0 || data.entries.length > 256) return false
+  if (data.older !== null && (!data.older || typeof data.older !== "object" ||
+      typeof (data.older as Record<string, unknown>).revision !== "string" ||
+      typeof (data.older as Record<string, unknown>).network !== "string")) return false
+  const count = (n:unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0
+  const optionalCount = (n:unknown) => n === null || count(n)
+  if (!data.entries.every((entry:unknown) => {
+    if (!entry || typeof entry !== "object") return false
+    const e = entry as Record<string,unknown>
+    return typeof e.revision === "string" && e.revision.length > 0 &&
+      typeof e.network === "string" && e.network.length > 0 && typeof e.stopped === "boolean" &&
+      count(e.findings) && count(e.gaps) && count(e.questions) &&
+      optionalCount(e.unchecked) && optionalCount(e.missing_sources) && optionalCount(e.sources_cut_off)
+  })) return false
+  const current = data.entries[data.entries.length - 1] as HistoryEntry
+  return current.revision === revision && current.network === network
+}
+
+export function historyCount(value: number | null) {
+  return value === null ? "Unknown" : String(value)
+}
 export function inbox(log: Entry[]) {
   const pending = new Map<string, Entry[]>()
   for (const e of log) {

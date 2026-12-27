@@ -6,7 +6,9 @@
 
 use hypertrial_adapters::{
     AdapterError, PYTHON_SOURCE, PythonHarness, RunInputs, Stub as AdapterStub, StubInputs,
-    StubKind as AdapterStubKind, StubRun, StubVerdict, run_check, run_check_stubbed,
+    StubKind as AdapterStubKind, StubRun, StubVerdict,
+    checker::{Checker, PythonTrace},
+    run_check_stubbed,
 };
 use hypertrial_contracts::{Check, Digest, Revision};
 use hypertrial_orchestration::ports::{
@@ -140,15 +142,15 @@ impl CheckRunner for DockerChecks {
     ) -> Result<CheckOutcome, CheckRunError> {
         let work = self.work_for(inputs.result_id.as_str())?;
         let run_inputs = run_inputs_of(&self.package, inputs);
-        let outcome = run_check(
-            &self.runner,
-            &PythonHarness,
-            &self.image,
-            snapshot.root(),
-            &work,
+        let outcome = PythonTrace {
+            image: &self.image,
+            snapshot: snapshot.root(),
+            work: &work,
             check,
-            &run_inputs,
-        );
+            inputs: run_inputs,
+        }
+        .execute(&self.runner)
+        .map(|observation| observation.into_evidence());
         // The runs are finished, so their work directory is no longer needed.
         let _ = fs::remove_dir_all(&work);
         match outcome {

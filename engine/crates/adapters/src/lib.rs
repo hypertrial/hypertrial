@@ -8,7 +8,9 @@
 
 #![warn(missing_docs)]
 
+pub mod checker;
 mod error;
+pub mod go_execution;
 pub mod go_trace;
 mod harness;
 pub mod lean;
