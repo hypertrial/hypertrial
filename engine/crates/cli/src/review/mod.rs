@@ -1,5 +1,6 @@
 //! Pinned, advisory review of an existing network. No model, runner or credential access.
 mod confirmation;
+mod dossier;
 mod graph;
 mod journal;
 mod lineage;
@@ -244,6 +245,9 @@ fn handle(scope: &Scope, input: &[u8], owner: Option<&str>) -> Result<Value> {
 }
 
 fn execute(args: &[OsString]) -> Result<()> {
+    if args[0] == "review-stage" {
+        return dossier::run(args);
+    }
     if args[0] == "reproduce" {
         return reproduce::run(args);
     }

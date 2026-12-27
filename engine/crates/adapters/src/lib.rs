@@ -10,6 +10,7 @@
 
 pub mod checker;
 mod error;
+pub mod existing_tests;
 pub mod go_execution;
 pub mod go_trace;
 mod harness;

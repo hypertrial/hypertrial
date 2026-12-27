@@ -6,6 +6,8 @@ use hypertrial_contracts::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+pub mod feedback;
+
 /// A failure must be mapped before confirmation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Triage {

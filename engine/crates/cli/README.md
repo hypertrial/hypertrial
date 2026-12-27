@@ -541,3 +541,13 @@ The command accepts a bounded run count from 2 to 256. It runs the selected trac
 Send `{"format":"hypertrial-review/1","operation":"replay_history"}` to the pinned API. The response indexes recorded reports from oldest to newest, ending at the selected revision. It follows only the selected network’s predecessors. Each row gives the revision, network, snapshot and report digests, reported cost and separate counts for findings, questions, gaps, unchecked claims and missing sources. A null count means the report omitted that field. An empty list gives zero. No count grants approval or establishes a clean review. Costs are reported observations and can include simulated amounts.
 
 The operation reads up to 256 revisions. If `older` is present and non-null, use those revision and network pins with their corresponding source for the next older page. A superseded predecessor or malformed chain yields an error. This replay reads stored observations only. It runs no checks, exposes no later revisions, dispatches no model requests and makes no decisions.
+
+### Start with existing Python tests
+
+A maintainer can observe explicitly named standard-library unittest cases before building a claim network. Use a full commit ID, a pinned local image and repository-root imports. Each ID must resolve to one case.
+
+```sh
+hypertrial observe-tests --repo PATH --revision COMMIT --image sha256:IMAGE_ID test_queue.QueueTest.test_capacity
+```
+
+A complete observation exits zero, even when an assertion fails. Read every entry in `evidence.tests`. An unavailable or skipped test, import error or truncated report exits nonzero with an incomplete response on standard error. The working tree is excluded. This command neither contacts a model nor writes a claim or approval. Existing tests may be informative without an independent control or reachable witness. Keep reviewing the commit and its intended behavior.
