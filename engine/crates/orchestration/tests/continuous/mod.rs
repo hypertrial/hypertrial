@@ -322,3 +322,5 @@ fn synthetic_commit_history_survives_two_outages_and_resumes() {
         copy_tree(&fx.state, &out.join("state"));
     }
 }
+
+mod vm_scenario;

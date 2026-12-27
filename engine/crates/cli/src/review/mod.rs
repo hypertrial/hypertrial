@@ -2,8 +2,10 @@
 mod confirmation;
 mod dossier;
 mod graph;
+mod inbox;
 mod journal;
 mod lineage;
+mod moves;
 mod proof_plan;
 mod replay;
 mod reproduce;
@@ -123,6 +125,8 @@ struct Request {
     #[serde(default)]
     proof_policy: Option<proof_plan::Policy>,
     #[serde(default)]
+    feedback: Option<inbox::Response>,
+    #[serde(default)]
     reason: Option<String>,
     #[serde(default)]
     expected_log: Option<String>,
@@ -134,6 +138,7 @@ enum Operation {
     PlanProofs,
     ReplayHistory,
     GetGuarantees,
+    GetMoveCandidates,
     GetTrustGraph,
     GetEvidence,
     ChangeImpact,
@@ -160,6 +165,9 @@ fn handle(scope: &Scope, input: &[u8], owner: Option<&str>) -> Result<Value> {
     if req.proof_policy.is_some() != (req.operation == Operation::PlanProofs) {
         return Err("proof policy must accompany only plan_proofs".into());
     }
+    if req.feedback.is_some() != matches!(req.operation, Operation::Fix | Operation::NotUseful) {
+        return Err("a response must name one confirmed presentation".into());
+    }
     if req.format != FORMAT {
         return Err("unsupported request format".into());
     }
@@ -180,6 +188,7 @@ fn handle(scope: &Scope, input: &[u8], owner: Option<&str>) -> Result<Value> {
         req.operation,
         PlanProofs
             | ReplayHistory
+            | GetMoveCandidates
             | GetGuarantees
             | GetTrustGraph
             | GetEvidence
@@ -190,7 +199,12 @@ fn handle(scope: &Scope, input: &[u8], owner: Option<&str>) -> Result<Value> {
         || (claim.is_some()
             && matches!(
                 req.operation,
-                PlanProofs | ReplayHistory | GetGuarantees | GetTrustGraph | ChallengeSpecification
+                PlanProofs
+                    | ReplayHistory
+                    | GetMoveCandidates
+                    | GetGuarantees
+                    | GetTrustGraph
+                    | ChallengeSpecification
             )))
     {
         return Err("unexpected read parameters".into());
@@ -202,7 +216,15 @@ fn handle(scope: &Scope, input: &[u8], owner: Option<&str>) -> Result<Value> {
             scope.revision.as_str(),
             &scope.network.to_string(),
         )?,
+        Fix | NotUseful => inbox::answer(
+            scope,
+            &review,
+            &pin,
+            &req,
+            owner.ok_or("only the interactive owner can respond")?,
+        )?,
         ReplayHistory => replay::history(scope, &pin)?,
+        GetMoveCandidates => moves::compare(scope, &pin)?,
         GetGuarantees => {
             json!({"claims":review.claims,"findings":review.report["findings"],"gaps":review.report["gaps"],"unchecked":review.report["unchecked"],"missing_sources":review.report["missing_sources"],"sources_cut_off":review.report["sources_cut_off"],"suspected":review.report["suspected"],"new_checks":review.report["new_checks"],"limits":review.report["limits"],"environment":review.report["environment"],"spent_usd":review.report["spent_usd"],"previous":review.previous})
         }
@@ -219,6 +241,9 @@ fn handle(scope: &Scope, input: &[u8], owner: Option<&str>) -> Result<Value> {
             json!({"recorded":req.operation})
         }
     };
+    if req.operation == GetGuarantees {
+        data["feedback"] = inbox::projection(scope, &pin)?;
+    }
     let log = journal::read(scope, &review.history)?;
     let annotate = |claim: &mut Value| {
         let id = claim["id"].as_str().unwrap_or_default().to_string();
@@ -259,6 +284,12 @@ fn handle(scope: &Scope, input: &[u8], owner: Option<&str>) -> Result<Value> {
 }
 
 fn execute(args: &[OsString]) -> Result<()> {
+    if args[0] == "reenable-feedback" {
+        return inbox::reenable(args);
+    }
+    if args[0] == "present" {
+        return inbox::present(args);
+    }
     if args[0] == "review-stage" {
         return dossier::run(args);
     }

@@ -162,6 +162,48 @@ pub(super) fn serve(scope: Scope) -> Result<()> {
 }
 
 #[cfg(test)]
+pub(super) fn browser_trial(scope: &Scope, finding: &str, answer: &str) -> Result<()> {
+    use std::process::{Command, Stdio};
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    listener.set_nonblocking(true)?;
+    let session = Session {
+        host: listener.local_addr()?.to_string(),
+        secret: crate::ports::OsNonce::new()?.next_nonce(),
+        owner: "owner/synthetic-fixture".into(),
+    };
+    let payload = serde_json::json!({"url":format!("http://{}/#{}",session.host,session.secret),"finding":finding,"answer":answer});
+    let mut child = Command::new("node")
+        .arg("trial-response.mjs")
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../ui"))
+        .stdin(Stdio::piped())
+        .spawn()?;
+    writeln!(child.stdin.take().ok_or("browser input")?, "{payload}")?;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(85) {
+        if let Some(result) = child.try_wait()? {
+            return if result.success() {
+                Ok(())
+            } else {
+                Err("browser trial failed".into())
+            };
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false)?;
+                let _ = respond(stream, &session, scope);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(15))
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let _ = child.kill();
+    child.wait()?;
+    Err("browser trial timed out".into())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

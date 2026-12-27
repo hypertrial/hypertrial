@@ -145,6 +145,16 @@ fn run_with(
     let result = req.execute(&runner).map(|observation| {
         let receipt = serde_json::to_value(observation.receipt()).unwrap();
         let evidence = observation.evidence();
+        let assessment = observation
+            .assess_inputs(observation.receipt().pins())
+            .unwrap();
+        assert!(assessment.inputs_match && assessment.evidence_matches);
+        assert!(!assessment.runner_configuration_digest_present && !assessment.reusable);
+        let mut output_as_input = observation.receipt().pins().clone();
+        output_as_input.insert("body_binary".into(), "untrusted".into());
+        let assessment = observation.assess_inputs(&output_as_input).unwrap();
+        assert_eq!(assessment.added, ["body_binary"]);
+        assert!(!assessment.inputs_match && !assessment.reusable);
         assert_eq!(receipt["backend"], "go/1");
         assert_eq!(receipt["artifact"], "source");
         assert_eq!(receipt["coverage"], "sampled");

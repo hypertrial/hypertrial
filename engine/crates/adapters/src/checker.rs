@@ -44,6 +44,31 @@ impl<T> Observation<T> {
 /// Recorded inputs. Equality alone cannot establish freshness or permit reuse.
 pub type Pins = BTreeMap<String, String>;
 
+/// A comparison of independently collected inputs with one retained observation.
+/// The environmental and semantic checks needed for reuse are deliberately absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InputAssessment {
+    /// Names present only in the current input set.
+    pub added: Vec<String>,
+    /// Names absent from the current input set.
+    pub missing: Vec<String>,
+    /// Names whose values differ.
+    pub changed: Vec<String>,
+    /// The two named input sets have exactly the same entries.
+    pub inputs_match: bool,
+    /// The native evidence bytes still match the receipt.
+    pub evidence_matches: bool,
+    /// The recorded runner configuration is a syntactically valid digest.
+    /// This does not verify the live runner or VM.
+    pub runner_configuration_digest_present: bool,
+    /// This comparison does not establish environmental freshness.
+    pub freshness: &'static str,
+    /// External assumptions have not been checked.
+    pub external_assumptions: &'static str,
+    /// This comparison never authorizes reuse.
+    pub reusable: bool,
+}
+
 /// Immutable index of the checked artifact. Check freshness against an
 /// independently prepared set of current pins. Never trust a stored fresh bit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -63,6 +88,46 @@ pub struct Receipt {
     evidence_sha256: Digest,
 }
 impl Receipt {
+    /// Names and recorded values needed to prepare a separately sourced current set.
+    /// Copying these values alone is not evidence that they are still current.
+    pub fn pins(&self) -> &Pins {
+        &self.pins
+    }
+
+    fn compare(&self, current: &Pins, native_digest: Digest) -> InputAssessment {
+        let added: Vec<_> = current
+            .keys()
+            .filter(|k| !self.pins.contains_key(*k))
+            .cloned()
+            .collect();
+        let missing: Vec<_> = self
+            .pins
+            .keys()
+            .filter(|k| !current.contains_key(*k))
+            .cloned()
+            .collect();
+        let changed: Vec<_> = self
+            .pins
+            .iter()
+            .filter(|(k, v)| current.get(*k).is_some_and(|value| value != *v))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let inputs_match = added.is_empty() && missing.is_empty() && changed.is_empty();
+        InputAssessment {
+            added,
+            missing,
+            changed,
+            inputs_match,
+            evidence_matches: native_digest == self.evidence_sha256,
+            runner_configuration_digest_present: self
+                .pins
+                .get("runner_configuration")
+                .is_some_and(|pin| Digest::from_hex(pin).is_ok()),
+            freshness: "unassessed",
+            external_assumptions: "unassessed",
+            reusable: false,
+        }
+    }
     /// Return every added, missing or different recorded input in stable order.
     /// An empty list never grants freshness. VM and host binary identity,
     /// approval and external assumptions must still be established separately.
@@ -79,6 +144,37 @@ impl Receipt {
     /// Immutable digest over the complete canonical receipt.
     pub fn digest(&self) -> Result<Digest, serde_json::Error> {
         Ok(Digest::of_bytes(&serde_json_canonicalizer::to_vec(self)?))
+    }
+}
+
+impl Observation<CheckRun> {
+    /// Compare current pins and the actual canonical Python log.
+    pub fn assess_inputs(&self, current: &Pins) -> InputAssessment {
+        let mut result = self
+            .receipt
+            .compare(current, Digest::of_bytes(&self.evidence.log));
+        result.evidence_matches &= self.evidence.result.log_digest == self.receipt.evidence_sha256;
+        result
+    }
+}
+
+impl Observation<crate::go_execution::GoCheckEvidence> {
+    /// Compare current pins and the canonical Go evidence.
+    pub fn assess_inputs(&self, current: &Pins) -> Result<InputAssessment, serde_json::Error> {
+        Ok(self.receipt.compare(
+            current,
+            Digest::of_bytes(&serde_json_canonicalizer::to_vec(&self.evidence)?),
+        ))
+    }
+}
+
+impl Observation<Value> {
+    /// Compare current pins and the canonical queue-proof evidence.
+    pub fn assess_inputs(&self, current: &Pins) -> Result<InputAssessment, serde_json::Error> {
+        Ok(self.receipt.compare(
+            current,
+            Digest::of_bytes(&serde_json_canonicalizer::to_vec(&self.evidence)?),
+        ))
     }
 }
 
@@ -357,6 +453,29 @@ pub enum NativeEvidence {
     Queue(Value),
 }
 
+impl Observation<NativeEvidence> {
+    /// Compare independently supplied current pins with the retained backend evidence.
+    pub fn assess_inputs(&self, current: &Pins) -> Result<InputAssessment, serde_json::Error> {
+        let (digest, consistent) = match &self.evidence {
+            NativeEvidence::Python(run) => (
+                Digest::of_bytes(&run.log),
+                run.result.log_digest == self.receipt.evidence_sha256,
+            ),
+            NativeEvidence::Go(run) => (
+                Digest::of_bytes(&serde_json_canonicalizer::to_vec(run)?),
+                true,
+            ),
+            NativeEvidence::Queue(run) => (
+                Digest::of_bytes(&serde_json_canonicalizer::to_vec(run)?),
+                true,
+            ),
+        };
+        let mut result = self.receipt.compare(current, digest);
+        result.evidence_matches &= consistent;
+        Ok(result)
+    }
+}
+
 /// Failure to obtain a complete observation. This cannot be counted as a pass.
 #[derive(Debug)]
 pub enum Incomplete {
@@ -412,6 +531,79 @@ impl Checker for Job<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn receipt(evidence: &[u8]) -> Receipt {
+        Receipt {
+            format: FORMAT,
+            backend: "lean-queue/1",
+            artifact: Artifact::Model,
+            method: Method::Proof,
+            coverage: CoverageDegree::Universal,
+            correspondence: Correspondence::Unknown,
+            outcome: RunOutcome::Passed,
+            control_outcome: RunOutcome::Failed,
+            witness_reached: true,
+            pins: Pins::from([
+                ("runner_configuration".into(), "unattested".into()),
+                ("image".into(), "image-a".into()),
+                ("model".into(), "model-a".into()),
+            ]),
+            outputs: Pins::new(),
+            freshness: "unassessed",
+            evidence_sha256: Digest::of_bytes(evidence),
+        }
+    }
+
+    #[test]
+    fn input_comparison_distinguishes_missing_changed_and_added_and_never_grants_reuse() {
+        let proof = serde_json::json!({"proof":"synthetic"});
+        let canonical = serde_json_canonicalizer::to_vec(&proof).unwrap();
+        let mut observed = Observation {
+            receipt: receipt(&canonical),
+            evidence: proof,
+        };
+        let mut independent = observed.receipt.pins.clone();
+        let matching = observed.assess_inputs(&independent).unwrap();
+        assert!(matching.inputs_match && matching.evidence_matches);
+        assert!(!matching.runner_configuration_digest_present && !matching.reusable);
+        assert_eq!(matching.freshness, "unassessed");
+        assert_eq!(matching.external_assumptions, "unassessed");
+        assert_eq!(observed.receipt.correspondence, Correspondence::Unknown);
+
+        independent.remove("model");
+        independent.insert("image".into(), "image-b".into());
+        independent.insert("assumption".into(), "external".into());
+        let changed = observed.assess_inputs(&independent).unwrap();
+        assert_eq!(changed.added, ["assumption"]);
+        assert_eq!(changed.missing, ["model"]);
+        assert_eq!(changed.changed, ["image"]);
+        assert!(!changed.inputs_match && !changed.reusable);
+
+        observed.evidence["proof"] = serde_json::json!("altered");
+        assert!(
+            !observed
+                .assess_inputs(observed.receipt.pins())
+                .unwrap()
+                .evidence_matches
+        );
+        let pin = Digest::of_bytes(b"recorded runner").to_string();
+        observed
+            .receipt
+            .pins
+            .insert("runner_configuration".into(), pin);
+        let attested = observed.assess_inputs(observed.receipt.pins()).unwrap();
+        assert!(attested.runner_configuration_digest_present);
+        assert!(!attested.evidence_matches && !attested.reusable);
+        let dispatched = Observation {
+            receipt: observed.receipt.clone(),
+            evidence: NativeEvidence::Queue(observed.evidence.clone()),
+        };
+        assert_eq!(
+            dispatched.assess_inputs(dispatched.receipt.pins()).unwrap(),
+            attested
+        );
+    }
+
     #[test]
     fn runtime_dispatch_keeps_refused_proofs_incomplete() {
         let runner = hypertrial_runner::FakeRunner::new();

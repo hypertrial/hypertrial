@@ -145,3 +145,98 @@ test("unavailable review fields do not appear as empty results",async({page})=>{
   for (const i of [2,3,4]) await expect(sections.nth(i)).toContainText("Not available in this review")
   await expect(page.getByRole("heading",{name:"Change review"})).toBeVisible()
 })
+
+const finding="f".repeat(64)
+const feedbackTip="b".repeat(64)
+const feedbackItem={finding,claim:"c",check:"check-1",revision:"abc",network:"n",suggested_fix:attack,
+  impact:2,rank:1,answer:null,seconds:null,case:"c".repeat(64),receipt:"d".repeat(64),current:true}
+
+test("confirmed finding records an explicit personal response and shows history",async({page})=>{
+  let answered=false
+  const writes:unknown[]=[]
+  await page.route("**/review",async route=>{
+    const req=route.request().postDataJSON()
+    if(req.operation==="get_guarantees") return route.fulfill({json:{operation:req.operation,format:req.format,target:"queue",network:"n",revision:"abc",log:"before",owner_session:true,permitted_to_block:false,holds:[],ledger:[],data:{claims:{c:claim},findings:[],gaps:[],feedback:{tip:answered?"e".repeat(64):feedbackTip,weekly_limit:3,items:[{...feedbackItem,answer:answered?"fix":null,seconds:answered?42:null}]}}}})
+    if(req.operation==="fix") {
+      writes.push(req)
+      answered=true
+      return route.fulfill({json:{operation:req.operation,format:req.format,target:"queue",network:"n",revision:"abc",log:"before",owner_session:true,permitted_to_block:false,holds:[],ledger:[],data:{finding,tip:"e".repeat(64)}}})
+    }
+    return route.fallback()
+  })
+  await page.goto(origin+"/#"+key)
+  await page.getByRole("button",{name:"Decision inbox",exact:true}).click()
+  await expect(page.getByRole("heading",{name:"Confirmed findings"})).toBeVisible()
+  expect((await new AxeBuilder({page}).analyze()).violations.map(v=>v.id)).toEqual([])
+  await expect(page.getByText("Suggested fix · "+attack)).toBeVisible()
+  expect(await page.locator("img").count()).toBe(0)
+  await page.getByRole("button",{name:"Record response"}).click()
+  expect(writes).toHaveLength(0)
+  await page.getByLabel("Response for "+finding).selectOption("fix")
+  await page.getByLabel("Response reason for "+finding).fill("I will fix the capacity guard")
+  await page.getByLabel("Active review seconds for "+finding).fill("42")
+  await page.getByRole("button",{name:"Record response"}).click()
+  await expect(page.getByRole("heading",{name:"Ledger",exact:true})).toBeVisible()
+  expect(writes).toEqual([{format:"hypertrial-review/1",operation:"fix",claim:"c",reason:"I will fix the capacity guard",expected_log:"before",feedback:{finding,tip:feedbackTip,seconds:42}}])
+  await expect(page.getByText("Fix · 42 seconds")).toBeVisible()
+  await expect(page.getByText("Suggested fix · "+attack)).toBeVisible()
+  expect(await page.locator("img").count()).toBe(0)
+})
+
+test("stale or declined feedback stays unconfirmed until refresh",async({page})=>{
+  let writes=0
+  await page.route("**/review",async route=>{
+    const req=route.request().postDataJSON()
+    if(req.operation==="get_guarantees") return route.fulfill({json:{operation:req.operation,format:req.format,target:"queue",network:"n",revision:"abc",log:"before",owner_session:true,permitted_to_block:false,holds:[],ledger:[],data:{claims:{c:claim},findings:[],gaps:[],feedback:{tip:feedbackTip,weekly_limit:3,items:[feedbackItem]}}}})
+    if(req.operation==="not_useful") {writes++;return route.fulfill({status:409})}
+    return route.fallback()
+  })
+  await page.goto(origin+"/#"+key)
+  await page.getByRole("button",{name:"Decision inbox",exact:true}).click()
+  await page.getByLabel("Response for "+finding).selectOption("not_useful")
+  await page.getByLabel("Response reason for "+finding).fill("The check was irrelevant")
+  await page.getByLabel("Active review seconds for "+finding).fill("15")
+  await page.getByRole("button",{name:"Record response"}).click()
+  await expect(page.getByRole("alert")).toContainText("Response unconfirmed")
+  await expect(page.getByRole("button",{name:"Record response"})).toBeDisabled()
+  expect(writes).toBe(1)
+})
+
+test("held, mismatched, malformed and unauthenticated feedback cannot be answered",async({page})=>{
+  let mode="held"
+  await page.route("**/review",async route=>{
+    const req=route.request().postDataJSON()
+    if(req.operation!=="get_guarantees") return route.fallback()
+    const item=mode==="unknown"?{...feedbackItem,claim:"missing"}:mode==="mismatch"?{...feedbackItem,network:"other"}:feedbackItem
+    const feedback=mode==="malformed"?{tip:feedbackTip,weekly_limit:3,items:[{...item,seconds:1}]}:{tip:feedbackTip,weekly_limit:3,items:[item]}
+    return route.fulfill({json:{operation:req.operation,format:req.format,target:"queue",network:"n",revision:"abc",log:"before",owner_session:mode!=="unauthenticated",permitted_to_block:false,holds:mode==="held"?["missing_sources"]:[],ledger:[],data:{claims:{c:claim},findings:[],gaps:[],feedback}}})
+  })
+  for(const next of ["held","unknown","mismatch","malformed","unauthenticated"]){
+    mode=next
+    await page.goto(origin+"/?case="+next+"#"+key)
+    if(next==="unauthenticated") await expect(page.getByRole("alert")).toContainText("unavailable")
+    else await page.getByRole("button",{name:"Decision inbox",exact:true}).click()
+    await expect(page.getByRole("button",{name:"Record response"})).toHaveCount(0)
+  }
+})
+
+test("feedback reports incomplete history and a paused category",async({page})=>{
+  let malformed=false
+  await page.route("**/review",async route=>{
+    const req=route.request().postDataJSON()
+    if(req.operation!=="get_guarantees") return route.fallback()
+    return route.fulfill({json:{operation:req.operation,format:req.format,target:"queue",network:"n",revision:"abc",log:"before",owner_session:true,permitted_to_block:false,holds:[],ledger:[],data:{claims:{c:claim},findings:[],gaps:[],feedback:{tip:feedbackTip,weekly_limit:3,items:[],history_complete:malformed?"false":false,behavior_changed_disabled:true}}}})
+  })
+  await page.goto(origin+"/#"+key)
+  await page.getByRole("button",{name:"Decision inbox",exact:true}).click()
+  await expect(page.getByText(/Earlier finding feedback is unavailable/)).toBeVisible()
+  await expect(page.getByText(/reenable-feedback with a reviewed revision/)).toBeVisible()
+  await page.getByRole("button",{name:"Ledger",exact:true}).click()
+  await expect(page.getByText(/Earlier finding feedback is unavailable/)).toBeVisible()
+  await expect(page.getByText(/reenable-feedback with a reviewed revision/)).toBeVisible()
+  await expect(page.getByText("No finding feedback recorded")).toHaveCount(0)
+  malformed=true
+  await page.getByRole("button",{name:"Refresh"}).click()
+  await expect(page.getByText(/Finding feedback is unavailable/)).toBeVisible()
+  await expect(page.getByText(/reenable-feedback with a reviewed revision/)).toHaveCount(0)
+})

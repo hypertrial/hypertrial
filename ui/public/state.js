@@ -1,5 +1,35 @@
 export const format = "hypertrial-review/1";
 export const screens = ["Change review", "Decision inbox", "Claim detail", "Trusted base", "Settings", "Ledger"];
+/** Refuse ambiguous feedback before offering a personal action. */
+export function validFeedback(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value))
+        return false;
+    const f = value;
+    if ((f.history_complete !== undefined && typeof f.history_complete !== "boolean") ||
+        (f.behavior_changed_disabled !== undefined && typeof f.behavior_changed_disabled !== "boolean"))
+        return false;
+    const digest = (v) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
+    const integer = (v, min, max) => typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max;
+    if (!digest(f.tip) || !integer(f.weekly_limit, 1, 1000) || !Array.isArray(f.items))
+        return false;
+    const seen = new Set();
+    return f.items.every((v) => {
+        if (!v || typeof v !== "object" || Array.isArray(v))
+            return false;
+        const i = v;
+        if (!digest(i.finding) || seen.has(i.finding) || !digest(i.case) || !digest(i.receipt) ||
+            typeof i.claim !== "string" || !i.claim || typeof i.check !== "string" || !i.check ||
+            typeof i.revision !== "string" || !i.revision || typeof i.network !== "string" || !i.network ||
+            typeof i.suggested_fix !== "string" || !integer(i.impact, 1, 4) || !integer(i.rank, 1, 1000) ||
+            typeof i.current !== "boolean" || ![null, "fix", "not_useful"].includes(i.answer) ||
+            !(i.seconds === null || integer(i.seconds, 1, 86400)))
+            return false;
+        if ((i.answer === null) !== (i.seconds === null))
+            return false;
+        seen.add(i.finding);
+        return true;
+    });
+}
 /** Only display complete, pinned history rows. Null counts mean omitted data. */
 export function validHistory(value, revision, network) {
     if (!value || typeof value !== "object")

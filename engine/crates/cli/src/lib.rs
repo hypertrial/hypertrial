@@ -61,7 +61,13 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         return recovery_status::run(&args);
     }
     if args.first().is_some_and(|a| {
-        a == "api" || a == "reproduce" || a == "review-stage" || a == "serve" || a == "owner"
+        a == "api"
+            || a == "present"
+            || a == "reenable-feedback"
+            || a == "reproduce"
+            || a == "review-stage"
+            || a == "serve"
+            || a == "owner"
     }) {
         return review::run(&args);
     }
