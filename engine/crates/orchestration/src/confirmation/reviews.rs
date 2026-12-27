@@ -179,6 +179,34 @@ pub struct BlindStage {
     view_digest: Digest,
 }
 impl BlindStage {
+    /// Regenerate the blind projection from an archived reproduction. Require
+    /// both digests from a trusted case. No caller-supplied view is accepted.
+    /// This checks the transcript, not the external identity of the operator.
+    pub fn resume(
+        bytes: Vec<u8>,
+        evidence: Digest,
+        view_digest: Digest,
+    ) -> Result<Self, ReviewError> {
+        if Digest::of_bytes(&bytes) != evidence {
+            return Err(ReviewError("reproduction changed"));
+        }
+        let value: Value =
+            serde_json::from_slice(&bytes).map_err(|_| ReviewError("invalid reproduction"))?;
+        if serde_json_canonicalizer::to_vec(&value)
+            .map_err(|_| ReviewError("invalid reproduction"))?
+            != bytes
+        {
+            return Err(ReviewError("noncanonical reproduction"));
+        }
+        let stage = Self::new(&Packet {
+            bytes,
+            digest: evidence,
+        })?;
+        if stage.view_digest() != view_digest {
+            return Err(ReviewError("recorded view differs from blind projection"));
+        }
+        Ok(stage)
+    }
     /// Create an explicit blind review view from a completed packet.
     pub fn new(packet: &Packet) -> Result<Self, ReviewError> {
         if Digest::of_bytes(packet.bytes()) != packet.digest() {

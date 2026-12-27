@@ -79,6 +79,12 @@ impl IdSource for PrivateIds {
 }
 
 pub(super) fn run(args: &[OsString]) -> Result<()> {
+    let (args, dossier) = match args {
+        [rest @ .., flag, path] if flag == "--review-dir" => {
+            (rest, Some(std::path::Path::new(path)))
+        }
+        _ => (args, None),
+    };
     let [prefix @ .., image_flag, image, cap_flag, cap] = args else {
         return Err("missing image and run budget".into());
     };
@@ -86,6 +92,9 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
         return Err("expected --image ID --max-runs COUNT".into());
     }
     let scope = Scope::parse(prefix)?;
+    if let Some(dir) = dossier {
+        super::dossier::check_location(dir, &scope.source, &scope.state)?;
+    }
     let image = image.to_str().ok_or("invalid image")?;
     let max_runs: usize = cap.to_str().ok_or("invalid budget")?.parse()?;
     if !(2..=256).contains(&max_runs) || !matches!(ImageRef::parse(image)?, ImageRef::Id(_)) {
@@ -163,6 +172,15 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
     )?;
     if hypertrial_adapters::snapshot_digest(snapshot.root())? != adapter_tree {
         return Err("snapshot changed".into());
+    }
+    if let Some(dir) = dossier {
+        super::dossier::check_location(dir, &scope.source, &scope.state)?;
+        let case = super::dossier::start(dir, &packet, &scope.target, scope.network, &view.holds)?;
+        println!(
+            "{}",
+            json!({"format":"hypertrial-review-receipt/1","case_sha256":case,"packet_sha256":packet.digest(),"permitted_to_block":false,"status":"awaiting_blind_review"})
+        );
+        return Ok(());
     }
     println!(
         "{}",
@@ -341,5 +359,6 @@ class WaitingQueue:
         );
         assert_ne!(data["original_result"]["id"], data["fresh_result"]["id"]);
         assert_eq!(data["fresh_result"]["outcome"], "failed");
+        super::super::dossier::exercise(&dir.path().join("reviews"), &packet);
     }
 }
