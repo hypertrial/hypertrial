@@ -3,7 +3,7 @@
 use super::{Digest, Result, Value, json};
 use hypertrial_orchestration::confirmation::{
     Packet,
-    reviews::{BlindStage, Impact, Review, Verdict},
+    reviews::{BlindStage, Disposition, Impact, Review, Verdict},
 };
 use serde::Deserialize;
 use std::{
@@ -143,6 +143,27 @@ fn parse(bytes: &[u8], first: bool) -> Result<Review> {
     )?)
 }
 fn process(dir: &Path, case: Digest, submission: Option<&[u8]>) -> Result<Value> {
+    process_inner(dir, case, submission, &mut None)
+}
+
+pub(super) fn verified(
+    dir: &Path,
+    case: Digest,
+    expected: Digest,
+) -> Result<(Value, Value, Disposition)> {
+    let mut loaded = None;
+    let summary = process_inner(dir, case, None, &mut loaded)?;
+    verify_final(&summary, expected)?;
+    let (packet, disposition) = loaded.ok_or("missing disposition")?;
+    Ok((summary, packet, disposition))
+}
+
+fn process_inner(
+    dir: &Path,
+    case: Digest,
+    submission: Option<&[u8]>,
+    loaded: &mut Option<(Value, Disposition)>,
+) -> Result<Value> {
     let meta = fs::symlink_metadata(dir)?;
     if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
         return Err("private review directory required".into());
@@ -159,11 +180,8 @@ fn process(dir: &Path, case: Digest, submission: Option<&[u8]>) -> Result<Value>
     }
     let packet = Digest::from_hex(scope["packet"].as_str().ok_or("missing packet")?)?;
     let view = Digest::from_hex(scope["blind"].as_str().ok_or("missing view")?)?;
-    let blind = BlindStage::resume(
-        read(dir, "packet.json", MAX_CASE)?.ok_or("missing packet")?,
-        packet,
-        view,
-    )?;
+    let bytes = read(dir, "packet.json", MAX_CASE)?.ok_or("missing packet")?;
+    let blind = BlindStage::resume(bytes.clone(), packet, view)?;
     if read(dir, "blind.json", MAX_CASE)?.as_deref() != Some(blind.view()) {
         return Err("recorded blind view changed".into());
     }
@@ -201,6 +219,7 @@ fn process(dir: &Path, case: Digest, submission: Option<&[u8]>) -> Result<Value>
         "disposition":serde_json::from_slice::<Value>(&verdict.bytes()?)?,"reviewer_identity":"caller_supplied",
         "permitted_to_block":false,"permitted_to_publish":false});
     result["final_sha256"] = json!(Digest::of_bytes(&encode(&result)?));
+    *loaded = Some((serde_json::from_slice(&bytes)?, verdict));
     Ok(result)
 }
 

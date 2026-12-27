@@ -378,6 +378,11 @@ impl SymbolIndex {
         &self.faults
     }
 
+    /// Whether any indexed module may introduce unknown dynamic bindings.
+    pub fn has_dynamic_modules(&self) -> bool {
+        !self.dynamic_modules.is_empty()
+    }
+
     /// The files with a fault. Their symbols are not compared by a change.
     pub fn faulted_paths(&self) -> &BTreeSet<RelPath> {
         &self.faulted_paths

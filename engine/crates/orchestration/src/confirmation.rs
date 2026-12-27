@@ -157,11 +157,23 @@ fn run(
     {
         return held("adapter log is not canonical");
     }
+    validate_run_log(check, &log, subject, r, tree, &req.environment)?;
+    Ok((outcome, log))
+}
+
+fn validate_run_log(
+    check: &Check,
+    log: &Value,
+    subject: &hypertrial_contracts::Symbol,
+    r: &hypertrial_contracts::CheckResult,
+    tree: Digest,
+    environment: &RunEnvironment,
+) -> Result<(), Incomplete> {
     if log["format"] != "hypertrial-adapter-log/2"
         || log["revision"] != check.common.revision.as_str()
-        || log["result"] != input.result_id.as_str()
+        || log["result"] != r.common.id.as_str()
         || log["purpose"] != "base"
-        || log["harness"]["sha256"] != req.environment.harness_sha256.to_string()
+        || log["harness"]["sha256"] != environment.harness_sha256.to_string()
         || log["snapshot"]["tree_sha256"] != tree.to_string()
     {
         return held("adapter log pins do not match");
@@ -190,7 +202,7 @@ fn run(
                 .map_err(|_| Incomplete("trace serialization failed".into()))?,
         );
         if selected.len() != 1
-            || selected[0]["image_id"] != req.environment.image_id
+            || selected[0]["image_id"] != environment.image_id
             || selected[0]["trace_sha256"] != trace_digest.to_string()
             || selected[0]["outcome"]
                 != match role {
@@ -205,7 +217,54 @@ fn run(
             return held("run pins or output are incomplete");
         }
     }
-    Ok((outcome, log))
+    Ok(())
+}
+
+/// Recompute the mismatch from all three logs of a pinned archival packet.
+/// The caller must bind the stored log to the network, authenticate the packet
+/// and verify the archived run digests against their typed results separately.
+pub fn verify_archived_mismatch(
+    packet: &Value,
+    subject: &hypertrial_contracts::Symbol,
+    check: &Check,
+    minimized: &Check,
+    original: &hypertrial_contracts::CheckResult,
+    fresh: &hypertrial_contracts::CheckResult,
+) -> Result<(), Incomplete> {
+    let digest = |key: &str| {
+        Digest::from_hex(packet[key].as_str().unwrap_or_default())
+            .map_err(|_| Incomplete("missing archived pin".into()))
+    };
+    let env = RunEnvironment {
+        image_id: packet["image"]
+            .as_str()
+            .ok_or_else(|| Incomplete("missing image".into()))?
+            .to_owned(),
+        harness_sha256: digest("harness")?,
+    };
+    let tree = digest("adapter_tree")?;
+    let mut expected = check.clone();
+    expected.body = minimized.body.clone();
+    if &expected != minimized || !check.body.steps().starts_with(minimized.body.steps()) {
+        return held("not a prefix minimization");
+    }
+    validate_run_log(
+        check,
+        &packet["original_log"],
+        subject,
+        original,
+        tree,
+        &env,
+    )?;
+    validate_run_log(minimized, &packet["fresh_log"], subject, fresh, tree, &env)?;
+    let observed = fingerprint(check, &packet["original_log"], subject)?;
+    if observed != fingerprint(check, &packet["stored_log"], subject)?
+        || observed.1 != fingerprint(minimized, &packet["fresh_log"], subject)?.1
+        || observed.1 != packet["fingerprint"]
+    {
+        return held("archived failures differ");
+    }
+    Ok(())
 }
 
 // Identical expectation, observed mismatch, call and reached symbols are all

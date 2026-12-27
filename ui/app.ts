@@ -1,4 +1,4 @@
-import {cutoffRecords, format, historyCount, inbox, sameReview, screens, validHistory, type Claim, type Evidence, type ResponseBody, type Screen, type Summary} from "./state.js"
+import {cutoffRecords, format, historyCount, inbox, sameReview, screens, validFeedback, validHistory, type Claim, type Evidence, type Feedback, type FeedbackItem, type ResponseBody, type Screen, type Summary} from "./state.js"
 
 const secret = location.hash.slice(1)
 history.replaceState(null, "", "/")
@@ -82,7 +82,7 @@ function scopeSection(title:string, kind:ScopeKind, value:unknown, claims:Record
   }
   return section
 }
-async function api<T>(operation:string, fields:Record<string,string> = {}):Promise<ResponseBody<T>> {
+async function api<T>(operation:string, fields:Record<string,unknown> = {}):Promise<ResponseBody<T>> {
   if (!/^[a-f0-9]{64}$/.test(secret)) throw Error()
   const r = await fetch("/review", {method:"POST", credentials:"omit", redirect:"error",
     headers:{"Content-Type":"application/json","X-Session":secret},
@@ -179,6 +179,74 @@ function warn(message:string) {
   alertBox.hidden = false
   alertBox.textContent = message
 }
+function feedbackNotices(panel:HTMLElement, feedback:Feedback) {
+  if (feedback.history_complete === false) panel.append(node("p","Earlier finding feedback is unavailable. This history is incomplete.","note warning"))
+  if (feedback.behavior_changed_disabled === true) panel.append(node("p","Behavior-changed findings are paused. An owner can use reenable-feedback with a reviewed revision to re-enable the category.","note warning"))
+}
+function feedbackCard(view:ResponseBody<Summary>, feedback:Feedback, item:FeedbackItem) {
+  const card = node("section", "", "feedback-card")
+  const claim = view.data.claims[item.claim]
+  card.append(node("h3", claim?.id === item.claim ? claim.subject : item.claim),
+    node("p", "Confirmed finding · Priority " + item.impact + " · Rank " + item.rank),
+    node("p", "Suggested fix · " + item.suggested_fix),
+    row("Finding",item.finding),row("Check",item.check))
+  if (claim?.id === item.claim) card.append(button("View claim " + item.claim,()=>showClaim(claim),"link"))
+  if (item.answer !== null) {
+    card.append(node("p",(item.answer === "fix" ? "Fix" : "Not useful") + " · " + item.seconds + " seconds","note"))
+    return card
+  }
+  if (!item.current || item.revision !== view.revision || item.network !== view.network ||
+      !Object.hasOwn(view.data.claims,item.claim) || claim?.id !== item.claim || view.holds.length > 0) {
+    card.append(node("p","Response unavailable for this review","note warning"))
+    return card
+  }
+  const form = node("form")
+  const action = node("select")
+  action.required = true
+  action.setAttribute("aria-label","Response for " + item.finding)
+  action.add(new Option("Choose a response", ""))
+  action.add(new Option("Fix", "fix"))
+  action.add(new Option("Not useful", "not_useful"))
+  const reason = node("input")
+  reason.id = "feedback-reason-" + item.finding
+  reason.required = true
+  reason.maxLength = 1024
+  reason.setAttribute("aria-label","Response reason for " + item.finding)
+  const seconds = node("input")
+  seconds.id = "feedback-seconds-" + item.finding
+  seconds.type = "number"
+  seconds.min = "1"
+  seconds.max = "86400"
+  seconds.step = "1"
+  seconds.required = true
+  seconds.setAttribute("aria-label","Active review seconds for " + item.finding)
+  const submit = node("button","Record response","primary")
+  submit.type = "submit"
+  const reasonLabel = node("label","Reason")
+  reasonLabel.htmlFor = reason.id
+  const secondsLabel = node("label","Active review time in seconds")
+  secondsLabel.htmlFor = seconds.id
+  form.append(node("h4","Your response"),node("p","A fresh personal confirmation is required. The response records feedback and does not approve the claim or apply a fix.","muted"),
+    action,reasonLabel,reason,secondsLabel,seconds,submit)
+  form.onsubmit = async event => {
+    event.preventDefault()
+    const duration = Number(seconds.value)
+    if (!reason.value.trim() || !["fix","not_useful"].includes(action.value) ||
+        !Number.isSafeInteger(duration) || duration < 1 || duration > 86400 || submit.disabled) return
+    submit.disabled = true
+    const ticket = generation
+    try {
+      const result = await api<{finding:string}>(action.value,{claim:item.claim,reason:reason.value,expected_log:view.log,
+        feedback:{finding:item.finding,tip:feedback.tip,seconds:duration}})
+      if (!sameReview(view,result) || result.data.finding !== item.finding) throw Error()
+      if (ticket === generation) await render("Ledger")
+    } catch {
+      if (ticket === generation) warn("Response unconfirmed. Refresh and check the ledger before trying again.")
+    }
+  }
+  card.append(form)
+  return card
+}
 async function showHistory(panel:HTMLElement, view:ResponseBody<Summary>) {
   panel.append(node("h2","Revision history"),
     node("p","Stored observations for these revisions. They do not record owner decisions or establish a new check result.","muted"))
@@ -255,9 +323,19 @@ async function render(next: Screen) {
       }
       case "Decision inbox": {
         const pending = inbox(view.ledger)
+        panel.append(node("h2","Confirmed findings"))
+        if (d.feedback == null) panel.append(node("p","No confirmed findings available at this revision","muted"))
+        else if (!validFeedback(d.feedback)) panel.append(node("p","Finding feedback is unavailable. Refresh to try again.","note warning"))
+        else {
+          feedbackNotices(panel,d.feedback)
+          const current = d.feedback.items.filter(i=>i.current && i.revision === view.revision && i.network === view.network && i.answer === null)
+          if (!current.length) panel.append(node("p","No confirmed findings awaiting a response","muted"))
+          for (const item of current) panel.append(feedbackCard(view,d.feedback,item))
+        }
+        panel.append(node("h2","Agent requests"))
         if (!pending.size) panel.append(node("p","No outstanding requests at this revision"))
         for (const [id,entries] of pending) {
-          panel.append(claimRow(d.claims[id]!))
+          if (d.claims[id]) panel.append(claimRow(d.claims[id]!))
           for (const e of entries) panel.append(node("p",e.operation.replaceAll("_"," ")+" · "+e.reason,"note"))
         }
         break
@@ -286,6 +364,19 @@ async function render(next: Screen) {
         if (!view.ledger.length) panel.append(node("p","No decisions or requests at this revision"))
         for (const entry of [...view.ledger].reverse()) {
           panel.append(row(entry.at,entry.actor),node("p",entry.operation.replaceAll("_"," ")+" · "+entry.claim),node("p",entry.reason,"note"))
+        }
+        panel.append(node("h2","Finding responses"))
+        if (d.feedback == null) panel.append(node("p","No finding feedback available","muted"))
+        else if (!validFeedback(d.feedback)) panel.append(node("p","Finding feedback is unavailable. Refresh to try again.","note warning"))
+        else {
+          feedbackNotices(panel,d.feedback)
+          if (!d.feedback.items.length && d.feedback.history_complete !== false) panel.append(node("p","No finding feedback recorded","muted"))
+          for (const item of [...d.feedback.items].reverse()) {
+          panel.append(node("h3",item.current && item.revision === view.revision && item.network === view.network ? "Current revision" : "Earlier revision"),
+            row("Claim",item.claim),row("Revision",item.revision),row("Finding",item.finding),
+            node("p",item.answer === null ? "Awaiting response" : (item.answer === "fix" ? "Fix" : "Not useful") + " · " + item.seconds + " seconds"),
+            node("p","Suggested fix · " + item.suggested_fix,"muted"))
+          }
         }
         await showHistory(panel,view)
     }

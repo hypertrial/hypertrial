@@ -19,12 +19,21 @@ pub(super) fn require(
     Ok(digest)
 }
 
-#[cfg(not(target_os = "macos"))]
+pub(super) fn attest(value: &Value) -> Result<()> {
+    let bytes = serde_json_canonicalizer::to_vec(value)?;
+    authenticate(&format!(
+        "{}\n{}",
+        Digest::of_bytes(&bytes),
+        std::str::from_utf8(&bytes)?
+    ))
+}
+
+#[cfg(all(not(test), not(target_os = "macos")))]
 fn authenticate(_: &str) -> Result<()> {
     Err("personal confirmation requires macOS".into())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(not(test), target_os = "macos"))]
 fn authenticate(reason: &str) -> Result<()> {
     use std::{
         io::Write,
@@ -57,4 +66,31 @@ fn authenticate(reason: &str) -> Result<()> {
     let _ = child.kill();
     let _ = child.wait();
     Err("personal confirmation incomplete".into())
+}
+
+// Unit tests cannot invoke a real owner prompt. Permit only the test thread's
+// two fixed synthetic actions against a temporary copy of the development state.
+#[cfg(test)]
+thread_local! {
+    pub(super) static SYNTHETIC_PIN:std::cell::Cell<Option<Digest>>=const {std::cell::Cell::new(None)};
+}
+#[cfg(test)]
+fn authenticate(reason: &str) -> Result<()> {
+    let (_, body) = reason.split_once('\n').ok_or("missing test body")?;
+    let v: Value = serde_json::from_str(body)?;
+    let expected = SYNTHETIC_PIN.get().ok_or("no test fixture")?;
+    if v["network"] == expected.to_string()
+        && v["target"] == "waiting-queue"
+        && ((v["operation"] == "approve"
+            && v["actor"] == "owner/synthetic-fixture"
+            && v["reason"] == "Synthetic base requirement")
+            || ((v["operation"] == "fix" || v["operation"] == "not_useful")
+                && v["owner"] == "owner/synthetic-fixture"
+                && v["reason"] == "Synthetic capacity repair"
+                && v["seconds"] == 42))
+    {
+        Ok(())
+    } else {
+        Err("not a synthetic decision".into())
+    }
 }

@@ -182,7 +182,7 @@ pub(super) fn read(scope: &Scope, history: &History) -> Result<Log> {
     combined(scope, history)
 }
 
-fn save(scope: &Scope, history: &History, expected: &str, entry: Entry) -> Result<()> {
+fn open_lock(scope: &Scope) -> Result<File> {
     let path = location(scope);
     let dir = path.parent().ok_or("missing parent")?;
     if let Err(e) = fs::DirBuilder::new().mode(0o700).create(dir)
@@ -193,7 +193,23 @@ fn save(scope: &Scope, history: &History, expected: &str, entry: Entry) -> Resul
     if !dir.symlink_metadata()?.is_dir() {
         return Err("invalid review directory".into());
     }
-    let lock = File::open(dir)?;
+    Ok(File::open(dir)?)
+}
+
+// Keep the shared guard alive until the caller has appended its pinned response.
+pub(super) fn guard_decision(scope: &Scope, history: &History, expected: Digest) -> Result<File> {
+    let guard = open_lock(scope)?;
+    guard.try_lock_shared()?;
+    if combined(scope, history)?.digest != expected {
+        return Err("decision changed".into());
+    }
+    Ok(guard)
+}
+
+fn save(scope: &Scope, history: &History, expected: &str, entry: Entry) -> Result<()> {
+    let path = location(scope);
+    let dir = path.parent().ok_or("missing parent")?;
+    let lock = open_lock(scope)?;
     lock.try_lock()?;
     let mut log = combined(scope, history)?;
     if log.digest.to_string() != expected {
@@ -335,6 +351,7 @@ mod tests {
             format: super::super::FORMAT.into(),
             operation: Operation::Approve,
             proof_policy: None,
+            feedback: None,
             claim: Some("claim".into()),
             reason: Some("Synthetic test".into()),
             expected_log: Some(read(&scope, &view.history).unwrap().digest.to_string()),

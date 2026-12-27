@@ -16,6 +16,7 @@ mod go;
 mod index;
 mod language;
 mod lines;
+mod move_candidates;
 mod python;
 mod snapshot;
 
@@ -30,5 +31,6 @@ pub use index::{AmbiguityReason, Resolution, SymbolIndex, Unresolved};
 pub use language::{
     Binding, BindingRole, Definition, FileFault, Language, Scan, SymbolKind, Token,
 };
+pub use move_candidates::{MoveEntry, MoveReport, MoveStatus, python_move_candidates};
 pub use python::{MAX_TOKENS, Python};
 pub use snapshot::{FileEntry, MAX_BLOB_BYTES, MAX_SNAPSHOT_BYTES, Origin, Snapshot, SourceText};

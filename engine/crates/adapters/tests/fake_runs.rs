@@ -1218,6 +1218,9 @@ fn a_shared_receipt_preserves_python_evidence_and_tracks_changed_inputs() {
     assert!(!value.to_string().contains(NONCE));
     let mut pins: Pins = serde_json::from_value(value["pins"].clone()).unwrap();
     assert!(receipt.changed_inputs(&pins).is_empty());
+    let assessment = observed.assess_inputs(&pins);
+    assert!(assessment.inputs_match && assessment.evidence_matches);
+    assert!(!assessment.runner_configuration_digest_present && !assessment.reusable);
     assert_eq!(value["freshness"], "unassessed");
     assert_eq!(pins["runner_configuration"], "unattested");
     for key in [
@@ -1237,6 +1240,11 @@ fn a_shared_receipt_preserves_python_evidence_and_tracks_changed_inputs() {
     pins.insert("image".into(), "different".into());
     pins.remove("checker");
     pins.insert("assumption".into(), "new".into());
+    let assessment = observed.assess_inputs(&pins);
+    assert_eq!(assessment.added, ["assumption"]);
+    assert_eq!(assessment.missing, ["checker"]);
+    assert_eq!(assessment.changed, ["image"]);
+    assert!(!assessment.inputs_match && assessment.evidence_matches && !assessment.reusable);
     assert_eq!(
         receipt.changed_inputs(&pins),
         ["assumption", "checker", "image"]

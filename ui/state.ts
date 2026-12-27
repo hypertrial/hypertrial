@@ -40,6 +40,47 @@ export interface TrustPath {
   links: {from:string,to:string,status:string}[]
   observations: unknown[]
 }
+export interface FeedbackItem {
+  finding:string
+  claim:string
+  check:string
+  revision:string
+  network:string
+  suggested_fix:string
+  impact:number
+  rank:number
+  answer:null | "fix" | "not_useful"
+  seconds:null | number
+  case:string
+  receipt:string
+  current:boolean
+}
+export interface Feedback {tip:string,weekly_limit:number,items:FeedbackItem[],history_complete?:boolean,behavior_changed_disabled?:boolean}
+
+/** Refuse ambiguous feedback before offering a personal action. */
+export function validFeedback(value:unknown): value is Feedback {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const f = value as Record<string,unknown>
+  if ((f.history_complete !== undefined && typeof f.history_complete !== "boolean") ||
+      (f.behavior_changed_disabled !== undefined && typeof f.behavior_changed_disabled !== "boolean")) return false
+  const digest = (v:unknown) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v)
+  const integer = (v:unknown, min:number, max:number) => typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max
+  if (!digest(f.tip) || !integer(f.weekly_limit,1,1000) || !Array.isArray(f.items)) return false
+  const seen = new Set<string>()
+  return f.items.every((v:unknown)=>{
+    if (!v || typeof v !== "object" || Array.isArray(v)) return false
+    const i = v as Record<string,unknown>
+    if (!digest(i.finding) || seen.has(i.finding as string) || !digest(i.case) || !digest(i.receipt) ||
+        typeof i.claim !== "string" || !i.claim || typeof i.check !== "string" || !i.check ||
+        typeof i.revision !== "string" || !i.revision || typeof i.network !== "string" || !i.network ||
+        typeof i.suggested_fix !== "string" || !integer(i.impact,1,4) || !integer(i.rank,1,1000) ||
+        typeof i.current !== "boolean" || ![null,"fix","not_useful"].includes(i.answer as null|string) ||
+        !(i.seconds === null || integer(i.seconds,1,86400))) return false
+    if ((i.answer === null) !== (i.seconds === null)) return false
+    seen.add(i.finding as string)
+    return true
+  })
+}
 export interface Summary {
   trust?: {paths: Record<string,TrustPath>,trusted_base: Record<string,{kind:string,record:unknown,claims:string[],personally_approved:string[]}>}
   claims: Record<string, Claim>
@@ -53,6 +94,7 @@ export interface Summary {
   limits: unknown
   environment: unknown
   previous: unknown
+  feedback?: unknown
   spent_usd: string
 }
 export interface Evidence {

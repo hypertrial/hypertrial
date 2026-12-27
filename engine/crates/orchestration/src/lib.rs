@@ -14,6 +14,7 @@
 pub mod bars;
 pub mod build;
 pub mod confirmation;
+pub mod delivery;
 pub mod feedback;
 pub mod identity;
 pub mod ports;
