@@ -210,3 +210,127 @@ class AsyncQueue(unittest.IsolatedAsyncioTestCase):
         assert!(exercise(&[name.to_string()]).is_err(), "{name}");
     }
 }
+
+#[test]
+fn pytest_selection_is_bounded_and_rejects_paths_or_options() {
+    use hypertrial_adapters::existing_tests::run_existing_pytests;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("fixture.py"), "fixture\n").unwrap();
+    let fake = runner();
+    for id in [
+        "/tmp/test_a.py::test_x",
+        "../test_a.py::test_x",
+        "tests/test_a.py::test_x[1]",
+        "tests/test_a.py::--help",
+        "tests/test_a.py",
+        "tests/test_a.py::test_x::",
+    ] {
+        let ids = vec![id.to_string()];
+        let req = ExistingTestsRequest {
+            snapshot: dir.path(),
+            snapshot_digest: hypertrial_adapters::snapshot_digest(dir.path()).unwrap(),
+            image_id: IMAGE,
+            runner_digest: fake.digest,
+            test_ids: &ids,
+        };
+        assert!(run_existing_pytests(&req, &fake).is_err(), "{id}");
+    }
+    assert!(fake.inner.requests().is_empty());
+    let ids = vec!["tests/unit/test_queue.py::test_capacity".to_string()];
+    let req = ExistingTestsRequest {
+        snapshot: dir.path(),
+        snapshot_digest: hypertrial_adapters::snapshot_digest(dir.path()).unwrap(),
+        image_id: IMAGE,
+        runner_digest: fake.digest,
+        test_ids: &ids,
+    };
+    fake.inner.push_result(Ok(output(r#"{"format":"hypertrial-pytest/1","tests":[{"id":"tests/unit/test_queue.py::test_capacity","outcome":"passed"}]}"#)));
+    let evidence = run_existing_pytests(&req, &fake).unwrap();
+    assert_eq!(evidence.tests[0].outcome, TestOutcome::Passed);
+    assert_eq!(
+        fake.inner.requests()[0].argv(),
+        &["python3", "-I", "-B", "/inputs/pytest_harness.py"]
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned local Python image and isolated Hypertrial runner"]
+fn synthetic_pytest_assertions_and_incomplete_cases_run_only_in_the_vm() {
+    use hypertrial_adapters::existing_tests::run_existing_pytests;
+    let image = std::env::var("HYPERTRIAL_ADAPTERS_TEST_IMAGE").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("test_queue.py"),
+        r#"import pytest
+
+def test_good(): assert 1 == 1
+def test_failure(): assert 1 == 2
+def test_error(): raise RuntimeError('not an assertion')
+@pytest.mark.xfail(strict=True)
+def test_strict_xpass(): pass
+@pytest.mark.xfail
+def test_xpass(): pass
+@pytest.mark.xfail
+def test_xfail(): assert False
+@pytest.mark.skip(reason='disabled')
+def test_skip(): pass
+"#,
+    )
+    .unwrap();
+    let runner = hypertrial_runner::DockerRunner::new();
+    let digest = runner.configuration_digest().unwrap();
+    let snapshot_digest = hypertrial_adapters::snapshot_digest(dir.path()).unwrap();
+    let exercise = |ids: &[String]| {
+        run_existing_pytests(
+            &ExistingTestsRequest {
+                snapshot: dir.path(),
+                snapshot_digest,
+                image_id: &image,
+                runner_digest: digest,
+                test_ids: ids,
+            },
+            &runner,
+        )
+    };
+    let ids = vec![
+        "test_queue.py::test_good".into(),
+        "test_queue.py::test_failure".into(),
+    ];
+    let evidence = exercise(&ids).unwrap();
+    assert_eq!(evidence.tests[0].outcome, TestOutcome::Passed);
+    assert_eq!(evidence.tests[1].outcome, TestOutcome::Failed);
+    for name in [
+        "test_error",
+        "test_strict_xpass",
+        "test_xpass",
+        "test_xfail",
+        "test_skip",
+    ] {
+        assert!(
+            exercise(&[format!("test_queue.py::{name}")]).is_err(),
+            "{name}"
+        );
+    }
+    fs::write(
+        dir.path().join("conftest.py"),
+        "def pytest_sessionfinish(session, exitstatus):\n    session.exitstatus = 0 if session.testsfailed else 1\n",
+    ).unwrap();
+    let changed_digest = hypertrial_adapters::snapshot_digest(dir.path()).unwrap();
+    for name in ["test_good", "test_failure"] {
+        let ids = vec![format!("test_queue.py::{name}")];
+        assert!(
+            run_existing_pytests(
+                &ExistingTestsRequest {
+                    snapshot: dir.path(),
+                    snapshot_digest: changed_digest,
+                    image_id: &image,
+                    runner_digest: digest,
+                    test_ids: &ids,
+                },
+                &runner,
+            )
+            .is_err(),
+            "inconsistent session status for {name}"
+        );
+    }
+}

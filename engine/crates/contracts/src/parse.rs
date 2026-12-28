@@ -375,11 +375,13 @@ fn provenance(fields: &Fields) -> Result<Provenance, RecordError> {
     if let Some(text) = value.as_str() {
         return if text == "engine" {
             Ok(Provenance::Engine)
+        } else if text == "agent_draft" {
+            Ok(Provenance::AgentDraft)
         } else {
             Err(RecordError::WrongValue {
                 path,
                 found: text.to_owned(),
-                allowed: &["engine"],
+                allowed: &["engine", "agent_draft"],
             })
         };
     }

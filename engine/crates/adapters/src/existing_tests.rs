@@ -9,6 +9,8 @@ use std::{collections::BTreeSet, fmt, fs, path::Path, time::Duration};
 
 /// Fixed interpreter harness staged as data in the isolated runner.
 pub const HARNESS: &[u8] = include_bytes!("unittest_harness.py");
+/// Pytest harness, staged as data in the isolated runner.
+pub const PYTEST_HARNESS: &[u8] = include_bytes!("pytest_harness.py");
 const LIMIT: u64 = 1024 * 1024;
 const MAX_TESTS: usize = 128;
 const MAX_ID: usize = 256;
@@ -114,9 +116,64 @@ pub fn run_existing_tests(
     request: &ExistingTestsRequest<'_>,
     runner: &dyn Runner,
 ) -> Result<ExistingTestsEvidence, ExistingTestsError> {
+    run_selected(request, runner, false)
+}
+
+/// Run explicitly selected pytest functions with the pinned runner image.
+/// Parameterized IDs, skips, collection errors and incomplete executions are refused.
+pub fn run_existing_pytests(
+    request: &ExistingTestsRequest<'_>,
+    runner: &dyn Runner,
+) -> Result<ExistingTestsEvidence, ExistingTestsError> {
+    run_selected(request, runner, true)
+}
+
+fn valid_pytest_id(value: &str) -> bool {
+    if value.len() > MAX_ID {
+        return false;
+    }
+    let mut parts = value.split("::");
+    let Some(path) = parts.next() else {
+        return false;
+    };
+    if !path.ends_with(".py")
+        || path.starts_with('/')
+        || !path.split('/').all(|p| {
+            !p.is_empty()
+                && p != "."
+                && p != ".."
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
+        })
+    {
+        return false;
+    }
+    let names: Vec<_> = parts.collect();
+    !names.is_empty()
+        && names.last().is_some_and(|n| n.starts_with("test_"))
+        && names.iter().all(|part| {
+            let mut bytes = part.bytes();
+            bytes
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+}
+
+fn run_selected(
+    request: &ExistingTestsRequest<'_>,
+    runner: &dyn Runner,
+    pytest: bool,
+) -> Result<ExistingTestsEvidence, ExistingTestsError> {
     if request.test_ids.is_empty()
         || request.test_ids.len() > MAX_TESTS
-        || !request.test_ids.iter().all(|id| valid_id(id))
+        || !request.test_ids.iter().all(|id| {
+            if pytest {
+                valid_pytest_id(id)
+            } else {
+                valid_id(id)
+            }
+        })
         || request.test_ids.iter().collect::<BTreeSet<_>>().len() != request.test_ids.len()
     {
         return Err(err(
@@ -140,15 +197,19 @@ pub fn run_existing_tests(
     }
     let input = serde_json::to_vec(request.test_ids).map_err(|e| err("input", e))?;
     let staging = tempfile::tempdir().map_err(|e| err("staging", e))?;
-    fs::write(staging.path().join("unittest_harness.py"), HARNESS)
-        .map_err(|e| err("staging", e))?;
+    let (filename, harness, report_format) = if pytest {
+        ("pytest_harness.py", PYTEST_HARNESS, "hypertrial-pytest/1")
+    } else {
+        ("unittest_harness.py", HARNESS, "hypertrial-unittest/1")
+    };
+    fs::write(staging.path().join(filename), harness).map_err(|e| err("staging", e))?;
     let run = RunRequest::new(
         request.image_id,
         vec![
             "python3".into(),
             "-I".into(),
             "-B".into(),
-            "/inputs/unittest_harness.py".into(),
+            format!("/inputs/{filename}"),
         ],
         request.snapshot,
     )
@@ -179,7 +240,7 @@ pub fn run_existing_tests(
     }
     let report: HarnessReport =
         serde_json::from_slice(&output.stdout).map_err(|e| err("report", e))?;
-    if report.format != "hypertrial-unittest/1"
+    if report.format != report_format
         || report.tests.len() != request.test_ids.len()
         || report
             .tests
@@ -197,7 +258,7 @@ pub fn run_existing_tests(
         snapshot_digest: request.snapshot_digest,
         image_id: request.image_id.to_owned(),
         runner_digest: request.runner_digest,
-        harness_digest: Digest::of_bytes(HARNESS),
+        harness_digest: Digest::of_bytes(harness),
         input_digest: Digest::of_bytes(&input),
         log_digest: output.log_digest,
         tests: report.tests,
