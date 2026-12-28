@@ -63,8 +63,8 @@ pub(in crate::review) fn retired_pins(
     let Some(project) = registry.projects.get(&scope.target) else {
         return Ok(BTreeMap::new());
     };
-    if project.state != scope.state
-        || project.source != scope.source
+    if project.state != scope.state.canonicalize()?
+        || project.source != scope.source.canonicalize()?
         || project.repo != scope.repo
         || project.revision != scope.revision.as_str()
         || project.network != scope.network.to_string()

@@ -413,6 +413,15 @@ fn automatic_refresh_replaces_revoked_reviews_only_with_complete_retained_eviden
     let review = scope.load(&store)?;
     let local = super::super::super::local_findings::projection(&scope, &store, &review)?;
     assert_eq!(local, json!([]));
+    let alias = Scope {
+        source: scope.source.join(".git/.."),
+        state: scope.state.join("targets/.."),
+        ..scope.clone()
+    };
+    assert_eq!(
+        super::super::super::local_findings::projection(&alias, &store, &review)?,
+        json!([])
+    );
     drop(store);
     let old_packet = directory.join("old-first/packet.json");
     let saved = fs::read(&old_packet)?;
