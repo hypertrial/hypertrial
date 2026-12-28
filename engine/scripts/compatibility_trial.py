@@ -12,7 +12,13 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from activation_trial import activate, make_test_key, sign_test_binary
+from activation_trial import (
+    activate,
+    make_test_key,
+    restore_fixture,
+    retire_fixture,
+    sign_test_binary,
+)
 
 
 def digest(path):
@@ -157,8 +163,35 @@ def trial(old, new, old_state, new_state):
             raise ValueError("rollback changed historical reports")
         if reference_before != inventory(reference):
             raise ValueError("activation modified the historical store")
+        # Retire only the disposable activation directory. The stores and the
+        # synthetic owner state remain siblings and must keep their exact bytes.
+        owner_state = root / "owner-state"
+        owner_state.mkdir(mode=0o700)
+        (owner_state / "decisions.json").write_text('{"synthetic":true}')
+        protected = (reference, root / "current_created", owner_state)
+        before_retirement = [inventory(path) for path in protected]
+        retired = root / "retired-activation"
+        signed = [(old_manifest, old_signature), (new_manifest, new_signature)]
+        try:
+            retire_fixture(activation_root, retired, signed, allowed, interrupt="after")
+        except InterruptedError:
+            pass
+        else:
+            raise ValueError("retirement interruption was not exercised")
+        if activation_root.exists() or digest(retired / "current") != manifest["old_sha256"]:
+            raise ValueError("retirement did not preserve the active binary")
+        retire_fixture(activation_root, retired, signed, allowed)
+        restore_fixture(activation_root, retired, signed, allowed)
+        if (
+            digest(active) != manifest["old_sha256"]
+            or observe(active, reference, revisions) != original
+        ):
+            raise ValueError("retirement restore changed historical reports")
+        if before_retirement != [inventory(path) for path in protected]:
+            raise ValueError("retirement changed protected state")
         manifest["activation"] = "partial rejected, upgrade and rollback passed"
         manifest["activation_signing"] = "ephemeral test key, interrupted staging retried"
+        manifest["retirement"] = "interrupted retirement retried, restored and state preserved"
     return manifest
 
 

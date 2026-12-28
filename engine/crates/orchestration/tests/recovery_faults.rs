@@ -2,10 +2,11 @@
 
 mod common;
 
-use common::{TARGET, call_id, fresh, run_one};
-use hypertrial_contracts::{Cost, Text};
+use common::{TARGET, call_id, fresh, revision, run_one};
+use hypertrial_contracts::{Cost, Digest, Text};
 use hypertrial_orchestration::Error;
 use hypertrial_orchestration::store::{JournalEntry, Store, TransferOutcome};
+use serde_json::json;
 use std::fs;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Barrier, mpsc};
@@ -130,7 +131,34 @@ fn recovery_subprocess_writer() {
     run.append_index(r#"{"kind":"run","run":"run-0001","build":"b","search":"off"}"#)
         .unwrap();
     run.append_journal(&intent("claims-stated")).unwrap();
-    fs::write(ready, b"intent synced").unwrap();
+    let boundary =
+        std::env::var("HYPERTRIAL_TEST_RECOVERY_BOUNDARY").unwrap_or_else(|_| "intent".to_owned());
+    if boundary == "reply" || boundary == "settled" {
+        let payload = json!({
+            "call": call_id(1).as_str(),
+            "model": "fixture-model",
+            "cost": "0.001200",
+            "prompt_version": "fixture-v1",
+            "value": {"claims": []}
+        });
+        let bytes = serde_json_canonicalizer::to_vec(&payload).unwrap();
+        let digest = store.put_log(&bytes).unwrap();
+        let entry = json!({
+            "kind": "reply",
+            "key": "fixture-request",
+            "call": call_id(1).as_str(),
+            "log": digest.to_string()
+        });
+        run.append_index(
+            &String::from_utf8(serde_json_canonicalizer::to_vec(&entry).unwrap()).unwrap(),
+        )
+        .unwrap();
+    }
+    if boundary == "settled" {
+        run.append_journal(&transfer("claims-stated")).unwrap();
+    }
+    assert!(matches!(boundary.as_str(), "intent" | "reply" | "settled"));
+    fs::write(ready, boundary).unwrap();
     loop {
         std::thread::sleep(Duration::from_secs(60));
     }
@@ -195,4 +223,94 @@ fn killed_writer_releases_lock_and_preserves_its_unsettled_reservation() {
         last.run_dir(&run_one()).unwrap().journal_entries().unwrap(),
         vec![intent("claims-stated"), transfer("claims-stated")]
     );
+}
+
+#[test]
+fn killed_writer_preserves_indexed_reply_and_settlement_boundaries() {
+    for boundary in ["reply", "settled"] {
+        let (temp, state, store) = fresh();
+        store
+            .allocate_id(hypertrial_orchestration::ports::IdKind::Run)
+            .unwrap();
+        drop(store);
+        let ready = temp.path().join("child-ready");
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "recovery_subprocess_writer", "--nocapture"])
+            .env("HYPERTRIAL_TEST_RECOVERY_STATE", &state)
+            .env("HYPERTRIAL_TEST_RECOVERY_READY", &ready)
+            .env("HYPERTRIAL_TEST_RECOVERY_BOUNDARY", boundary)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut child = ChildGuard(child);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline, "writer did not reach {boundary}");
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "writer exited before {boundary}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(fs::read_to_string(&ready).unwrap(), boundary);
+        assert!(matches!(
+            Store::open(&state, TARGET),
+            Err(Error::Locked { .. })
+        ));
+        child.0.kill().unwrap();
+        assert!(!child.0.wait().unwrap().success());
+
+        let reopened = Store::open(&state, TARGET).unwrap();
+        assert_eq!(
+            reopened.head(&revision()).unwrap(),
+            None,
+            "no head was invented"
+        );
+        let run = reopened.run_dir(&run_one()).unwrap();
+        let lines = run.index_lines().unwrap();
+        assert_eq!(
+            lines.len(),
+            2,
+            "no completion or repeated reply was invented"
+        );
+        let entry: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(entry["kind"], "reply");
+        assert_eq!(entry["call"], call_id(1).as_str());
+        let digest = Digest::from_hex(entry["log"].as_str().unwrap()).unwrap();
+        let reply: serde_json::Value =
+            serde_json::from_slice(&reopened.get_log(&digest).unwrap()).unwrap();
+        assert_eq!(reply["cost"], "0.001200");
+        assert_eq!(reply["value"], json!({"claims": []}));
+        let expected = if boundary == "reply" {
+            assert_eq!(reopened.unsettled_call().unwrap(), Some(call_id(1)));
+            vec![intent("claims-stated")]
+        } else {
+            assert_eq!(reopened.unsettled_call().unwrap(), None);
+            vec![intent("claims-stated"), transfer("claims-stated")]
+        };
+        assert_eq!(run.journal_entries().unwrap(), expected);
+        if boundary == "settled" {
+            assert!(run.append_journal(&transfer("claims-stated")).is_err());
+            assert_eq!(
+                run.journal_entries().unwrap(),
+                expected,
+                "duplicate settlement must not be written"
+            );
+        }
+        drop(reopened);
+        let again = Store::open(&state, TARGET).unwrap();
+        assert_eq!(
+            again
+                .run_dir(&run_one())
+                .unwrap()
+                .journal_entries()
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            again.run_dir(&run_one()).unwrap().index_lines().unwrap(),
+            lines
+        );
+    }
 }

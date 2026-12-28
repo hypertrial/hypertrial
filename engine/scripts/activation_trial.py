@@ -158,3 +158,82 @@ def activate(root, binary, manifest, signature, allowed, *, interrupt=None):
     if interrupt == "activated":
         raise InterruptedError("interrupted after activation")
     return current
+
+
+def _validate_retirement(root, signed, allowed):
+    """Validate the complete disposable activation directory before moving it."""
+    allowed = Path(allowed)
+    if allowed.is_symlink() or not allowed.is_file():
+        raise ValueError("invalid allowed signers")
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("invalid activation root")
+    if {p.name for p in root.iterdir()} != {"slots", "current"}:
+        raise ValueError("unexpected activation contents")
+    slots = root / "slots"
+    if slots.is_symlink() or not slots.is_dir():
+        raise ValueError("unsafe slots directory")
+    expected = set()
+    for manifest, signature in signed:
+        manifest, signature = Path(manifest), Path(signature)
+        if manifest.is_symlink() or not manifest.is_file():
+            raise ValueError("invalid signed manifest")
+        expected.add(verify_manifest(manifest, signature, allowed))
+    if not expected or {p.name for p in slots.iterdir()} != expected:
+        raise ValueError("unexpected binary slots")
+    for name in expected:
+        slot = slots / name
+        if slot.is_symlink() or not slot.is_file() or sha256(slot) != name:
+            raise ValueError("invalid binary slot")
+    current = root / "current"
+    if not current.is_symlink():
+        raise ValueError("invalid active pointer")
+    target = os.readlink(current)
+    if not re.fullmatch(r"slots/[0-9a-f]{64}", target) or target[6:] not in expected:
+        raise ValueError("invalid active target")
+
+
+def _move_fixture(source, destination, signed, allowed, interrupt):
+    """Move a checked fixture under a cooperating writer lock; never delete slots."""
+    if interrupt not in (None, "before", "after"):
+        raise ValueError("invalid interruption point")
+    source, destination = Path(source), Path(destination)
+    if source.parent != destination.parent or source == destination:
+        raise ValueError("fixture paths must be distinct siblings")
+    parent = source.parent
+    if parent.is_symlink() or not parent.is_dir():
+        raise ValueError("invalid fixture parent")
+    lock = parent / ".activation-retirement-lock"
+    try:
+        lock.mkdir(mode=0o700)
+    except FileExistsError as error:
+        raise ValueError("retirement is locked") from error
+    try:
+        source_present = source.exists() or source.is_symlink()
+        destination_present = destination.exists() or destination.is_symlink()
+        if source_present and destination_present:
+            raise ValueError("retirement destination collision")
+        if not source_present:
+            if not destination_present:
+                raise ValueError("activation fixture missing")
+            _validate_retirement(destination, signed, allowed)
+            return destination
+        _validate_retirement(source, signed, allowed)
+        if interrupt == "before":
+            raise InterruptedError("interrupted before retirement move")
+        os.rename(source, destination)
+        sync_directory(parent)
+        if interrupt == "after":
+            raise InterruptedError("interrupted after retirement move")
+        return destination
+    finally:
+        lock.rmdir()
+
+
+def retire_fixture(root, retired, signed, allowed, *, interrupt=None):
+    """Atomically retire a signed disposable fixture to an unused sibling."""
+    return _move_fixture(root, retired, signed, allowed, interrupt)
+
+
+def restore_fixture(root, retired, signed, allowed, *, interrupt=None):
+    """Restore a previously retired fixture after checking its signed contents."""
+    return _move_fixture(retired, root, signed, allowed, interrupt)

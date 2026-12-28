@@ -5,7 +5,16 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from activation_trial import activate, canonical, command, make_test_key, sha256, sign_test_binary
+from activation_trial import (
+    activate,
+    canonical,
+    command,
+    make_test_key,
+    restore_fixture,
+    retire_fixture,
+    sha256,
+    sign_test_binary,
+)
 
 
 class ActivationTrialTest(unittest.TestCase):
@@ -33,6 +42,19 @@ class ActivationTrialTest(unittest.TestCase):
     def apply_new(self, **kwargs):
         return activate(
             self.install, self.new, self.manifest, self.signature, self.allowed, **kwargs
+        )
+
+    def signed(self):
+        return [(self.old_manifest, self.old_signature), (self.manifest, self.signature)]
+
+    def retire(self, **kwargs):
+        return retire_fixture(
+            self.install, self.root / "retired", self.signed(), self.allowed, **kwargs
+        )
+
+    def restore(self, **kwargs):
+        return restore_fixture(
+            self.install, self.root / "retired", self.signed(), self.allowed, **kwargs
         )
 
     def test_interruption_retry_and_signed_rollback(self):
@@ -98,6 +120,99 @@ class ActivationTrialTest(unittest.TestCase):
         current.symlink_to(self.old)
         with self.assertRaisesRegex(ValueError, "unsafe active target"):
             self.apply_new()
+
+    def test_retirement_retry_restoration_and_external_state(self):
+        self.apply_old()
+        self.apply_new()
+        history = self.root / "history"
+        history.write_bytes(b"historical evidence")
+        owner = self.root / "owner"
+        owner.write_bytes(b"personal decisions")
+        snapshots = (sha256(history), sha256(owner))
+        with self.assertRaises(InterruptedError):
+            self.retire(interrupt="before")
+        self.assertEqual(sha256(self.install / "current"), sha256(self.new))
+        with self.assertRaises(InterruptedError):
+            self.retire(interrupt="after")
+        self.assertFalse(self.install.exists())
+        self.assertEqual(sha256(self.retire() / "current"), sha256(self.new))
+        with self.assertRaises(InterruptedError):
+            self.restore(interrupt="after")
+        self.assertEqual(sha256(self.restore() / "current"), sha256(self.new))
+        self.assertEqual((sha256(history), sha256(owner)), snapshots)
+
+    def test_retirement_refuses_foreign_content_and_collisions(self):
+        self.apply_old()
+        self.apply_new()
+        retired = self.root / "retired"
+        retired.mkdir()
+        with self.assertRaisesRegex(ValueError, "collision"):
+            self.retire()
+        retired.rmdir()
+        foreign = self.install / "other"
+        foreign.write_bytes(b"leave untouched")
+        with self.assertRaisesRegex(ValueError, "unexpected activation contents"):
+            self.retire()
+        self.assertEqual(foreign.read_bytes(), b"leave untouched")
+        foreign.unlink()
+        foreign = self.install / "slots/foreign"
+        foreign.write_bytes(b"leave untouched")
+        with self.assertRaisesRegex(ValueError, "unexpected binary slots"):
+            self.retire()
+        self.assertEqual(foreign.read_bytes(), b"leave untouched")
+
+    def test_retirement_refuses_altered_slots_and_untrusted_links(self):
+        self.apply_old()
+        self.apply_new()
+        slot = self.install / "slots" / sha256(self.old)
+        slot.write_bytes(b"altered")
+        with self.assertRaisesRegex(ValueError, "invalid binary slot"):
+            self.retire()
+        slot.unlink()
+        slot.symlink_to(self.old)
+        with self.assertRaisesRegex(ValueError, "invalid binary slot"):
+            self.retire()
+        slot.unlink()
+        slot.write_bytes(self.old.read_bytes())
+        current = self.install / "current"
+        current.unlink()
+        current.symlink_to(self.old)
+        with self.assertRaisesRegex(ValueError, "invalid active target"):
+            self.retire()
+        self.assertFalse((self.root / "retired").exists())
+
+    def test_retirement_requires_all_valid_signed_manifests(self):
+        self.apply_old()
+        self.apply_new()
+        with self.assertRaisesRegex(ValueError, "unexpected binary slots"):
+            retire_fixture(self.install, self.root / "retired", self.signed()[:1], self.allowed)
+        self.signature.write_text("invalid")
+        with self.assertRaisesRegex(ValueError, "signature"):
+            self.retire()
+        self.assertEqual(sha256(self.install / "current"), sha256(self.new))
+
+    def test_retirement_refuses_linked_trust_inputs_and_contested_lock(self):
+        self.apply_old()
+        self.apply_new()
+        linked_manifest = self.root / "linked-manifest"
+        linked_manifest.symlink_to(self.old_manifest)
+        with self.assertRaisesRegex(ValueError, "invalid signed manifest"):
+            retire_fixture(
+                self.install,
+                self.root / "retired",
+                [(linked_manifest, self.old_signature), self.signed()[1]],
+                self.allowed,
+            )
+        linked_allowed = self.root / "linked-allowed"
+        linked_allowed.symlink_to(self.allowed)
+        with self.assertRaisesRegex(ValueError, "invalid allowed signers"):
+            retire_fixture(self.install, self.root / "retired", self.signed(), linked_allowed)
+        lock = self.root / ".activation-retirement-lock"
+        lock.mkdir()
+        with self.assertRaisesRegex(ValueError, "locked"):
+            self.retire()
+        self.assertTrue(lock.is_dir())
+        self.assertEqual(sha256(self.install / "current"), sha256(self.new))
 
 
 if __name__ == "__main__":
