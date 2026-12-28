@@ -542,3 +542,23 @@ fn isolated_go_queue_body_witness_and_control() {
     );
     assert_eq!(failed.body_mismatch.unwrap().step, 2);
 }
+
+#[test]
+fn offline_failures_identify_the_stage_only_after_checking_the_log() {
+    for (code, stage) in [
+        (71, "offline dependency listing failed"),
+        (72, "dependency outside the main module"),
+        (73, "offline test build failed"),
+    ] {
+        let mut runs = standard();
+        runs[0].outcome = Outcome::Exited { code };
+        runs[0].stderr = b"private diagnostic".to_vec();
+        let (held, calls) = run_with(runs.clone());
+        assert_eq!(calls, 1);
+        assert!(held.unwrap_err().reason.contains("log or limits invalid"));
+        runs[0].log_digest = log_digest(&runs[0].stdout, false, &runs[0].stderr, false);
+        let (held, calls) = run_with(runs);
+        assert_eq!(calls, 1);
+        assert_eq!(held.unwrap_err().reason, stage);
+    }
+}

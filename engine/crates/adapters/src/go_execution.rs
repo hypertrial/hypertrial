@@ -15,11 +15,13 @@ const SCRIPT: &str = r#"set -eu
 cd "/snapshot/$1"
 test "$(go env GOOS GOARCH CGO_ENABLED GOPROXY GOWORK GOTOOLCHAIN | tr '\n' ' ')" = 'linux arm64 0 off off local '
 test "$(id -u)" = 65534
-go list -deps -mod=readonly -f '{{if not .Standard}}{{if .Module}}{{if .Module.Main}}{{.Dir}}{{else}}EXTERNAL{{end}}{{else}}EXTERNAL{{end}}{{end}}' . > /scratch/dependencies
+go list -deps -mod=readonly -f '{{if not .Standard}}{{if .Module}}{{if .Module.Main}}{{.Dir}}{{else}}EXTERNAL{{end}}{{else}}EXTERNAL{{end}}{{end}}' . > /scratch/dependencies || exit 71
 while IFS= read -r dependency; do
-  case "$dependency" in ''|/snapshot|/snapshot/*) ;; *) exit 1 ;; esac
+  case "$dependency" in ''|/snapshot|/snapshot/*) ;; *) exit 72 ;; esac
 done < /scratch/dependencies
-go test -vet=off -p 2 -mod=readonly -overlay=/inputs/overlay.json -covermode=atomic -coverpkg=. -c -o /scratch/check.test .
+start=$(cut -d' ' -f1 /proc/uptime 2>/dev/null || true)
+go test -vet=off -p 2 -mod=readonly -overlay=/inputs/overlay.json -covermode=atomic -coverpkg=. -c -o /scratch/check.test . || exit 73
+end=$(cut -d' ' -f1 /proc/uptime 2>/dev/null || true)
 cd /scratch
 status=0
 ./check.test -test.run '^TestHypertrialGenerated$' -test.v -test.coverprofile=/scratch/trace.out > /scratch/trace.log 2>&1 || status=$?
@@ -33,6 +35,10 @@ cat /scratch/trace.log
 printf 'trace_end\ncoverage_begin\n'
 cat /scratch/functions
 printf 'coverage_end\n'
+# These advisory samples are outside the test report. They never qualify a role.
+peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || true)
+scratch=$(du -sk /scratch 2>/dev/null | cut -f1 || true)
+printf 'hypertrial_resources %s %s %s %s\n' "$start" "$end" "$peak" "$scratch" >&2
 "#;
 const OUTPUT_LIMIT: usize = 1024 * 1024;
 
@@ -355,7 +361,6 @@ pub fn run_go_check(
             return Err(error(role, "snapshot changed during run"));
         }
         if output.image_id != request.image_id
-            || output.outcome != (Outcome::Exited { code: 0 })
             || output.stdout_truncated
             || output.stderr_truncated
             || output.stdout.len() > OUTPUT_LIMIT
@@ -363,6 +368,17 @@ pub fn run_go_check(
             || output.log_digest != log_digest(&output.stdout, false, &output.stderr, false)
         {
             return Err(error(role, "runner output, image, log or limits invalid"));
+        }
+        match output.outcome {
+            Outcome::Exited { code: 0 } => {}
+            Outcome::Exited { code: 71 } => {
+                return Err(error(role, "offline dependency listing failed"));
+            }
+            Outcome::Exited { code: 72 } => {
+                return Err(error(role, "dependency outside the main module"));
+            }
+            Outcome::Exited { code: 73 } => return Err(error(role, "offline test build failed")),
+            _ => return Err(error(role, "runner did not complete successfully")),
         }
         let stdout =
             std::str::from_utf8(&output.stdout).map_err(|_| error(role, "non-UTF-8 output"))?;

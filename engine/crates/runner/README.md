@@ -69,11 +69,11 @@ colima start hypertrial-runner --runtime docker --vm-type vz --arch aarch64 \
 ## How a run works
 
 1. The run slot is taken (`MAX_CONCURRENT_RUNS`, a per-process gate that a cancel interrupts). Nothing touches the VM
-   while a run waits.
+   while a run waits. The runner then tries to lock the shared `~/.hypertrial/docker-config` directory for the duration of the run. A competing process using the same directory gets an unavailable result.
 2. Any cleanup left by an earlier run is retried. A leftover that is still present refuses the run.
 3. The VM is checked, the image must be present locally, `linux/arm64`, and must not declare `VOLUME`s. The runner never
    pulls.
-4. Leftovers of earlier processes are removed, once per runner: containers and volumes that carry the runner label and
+4. Before each launch, the runner inspects and removes leftovers of earlier processes: containers and volumes that carry the runner label and
    whose creating process is gone. A process counts as gone only when the kernel answers "no such process".
 5. The snapshot and inputs are planned as USTAR, with every entry owned by root and never writable. Symbolic links,
    special files and non-UTF-8 names are refused. The plan is capped at 256 MiB of archive and 50 000 entries; it is
@@ -178,8 +178,7 @@ It **cannot**, by design:
 
 ## Limits and constants
 
-- `MAX_CONCURRENT_RUNS = 1`: container runs are serialized within one process. This is a conservative default; raise it
-  only after measuring the VM under load. The gate is per process.
+- `MAX_CONCURRENT_RUNS = 1`: a process-local gate queues threads. An exclusive directory lock also serializes launches across processes sharing the same Docker configuration directory.
 - `MAX_STAGED_BYTES = 256 MiB` (the whole archive, headers included) and `MAX_STAGED_ENTRIES = 50 000`. Both are checked
   before any object is created.
 - `CONTROL_TIMEOUT = 30 s`; `STAGE_TIMEOUT = 120 s` for the copy; `DIE_WAIT = 10 s` for the daemon to report a death;
@@ -187,14 +186,14 @@ It **cannot**, by design:
   removals, 200 ms apart.
 - Limit ranges: timeout 1 s to 24 h; memory 6 to 65536 MiB; CPUs 1 to 64; processes 1 to 65536; scratch 1 to 65536 MiB;
   output 1 B to 1 GiB. A CPU count above the VM's 8 is refused by the daemon at create.
-- The sweep runs once per runner (clones share it). A reused pid can keep an orphan alive until the pid is gone.
+- Every launch checks labelled containers and volumes under the lock. A live or uncertain owner, incomplete listing or unconfirmed removal prevents dispatch. A reused process ID can keep an orphan in place until that process exits.
 
 ## Deviations from v1
 
 - **The snapshot is delivered through a volume, not into the target.** The daemon refuses `docker cp` into a container
   whose root filesystem is read-only, so the copy goes into a helper's volume and the target mounts it `readonly`. v1
   streams its tree into a writable tmpfs at `/work`, so the target can write to its snapshot; this runner does not.
-- **Owner-labelled, sweep-on-start cleanup** is added. v1 relies on `--rm`.
+- **Owner-labelled, pre-launch cleanup** is added. v1 relies on `--rm`.
 - **The image build does not pass `--pull`.** v1's image build does. The base is pinned by digest, so the build fetches
   the same bytes either way, but a stale local base is not refreshed.
 

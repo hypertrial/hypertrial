@@ -21,3 +21,18 @@ The generated test is overlaid within the selected package. Existing package tes
 Exercise a nested multi-file package with a method, a local import, a deliberately failing control and a successful witness in the isolated VM. Include wrong package, snapshot and input pins, ambiguous and foreign operations, conflicting overlays, unavailable imports, altered output, and unsupported workspace or nested module as failing controls. Unit tests may use fake runners, but cannot establish buildability or real target execution.
 
 With the isolated runner and pinned Go image, run `python3 engine/scripts/trial_go_cli.py --cli /path/to/hypertrial --image sha256:IMAGE_ID --nested`. The script creates a synthetic multi-file package and local import. Its original target tests contain a `TestMain` that panics if suppression fails. Run the script without `--nested` for the root case.
+
+## Offline feasibility check
+
+The development probe runs a synthetic calendar twice and optionally inspects and attempts the pinned Apache Iceberg-Go v0.1.0 root. Use the existing offline runner, with the same target restrictions as any other observation. Never fetch dependencies. A dependency listing failure, a dependency outside the selected module or a failed build must remain incomplete. Report the stage without relaying target diagnostics. Reject corrupted or truncated logs before interpreting a stage.
+
+The calendar must accept one booking and reject a duplicate. The passing witness chooses another slot. A control expects the duplicate to succeed and must fail at that call. Record the role durations, function coverage and available container memory and scratch observations. Host repetition does not reuse the per-container build cache. Resource measurements are advisory and cannot qualify a check. They may be unavailable on another runtime. A missing measurement receives no resource credit.
+
+Use fresh output directories for each command. The first command checks the synthetic scheduler twice. The second requires a checkout containing the fixed public commit `0921b84b53e3184a1867481bf1e1a22f5a059b5c` and independently pins its source manifest. The probe calls the package-local `optOrReq` operation only if the offline build succeeds. Exit 2 reports an incomplete public observation. Inspect the specific error before attributing the hold to a build stage.
+
+```sh
+python3 -B engine/scripts/trial_go_feasibility.py --cli "$CLI" --image "$IMAGE" --output "$OUT/scheduler"
+python3 -B engine/scripts/trial_go_feasibility.py --cli "$CLI" --image "$IMAGE" --output "$OUT/iceberg" --iceberg "$ICEBERG"
+```
+
+The measured build interval uses Linux uptime readings around compilation and linking. The memory sample reads the container cgroup peak just before reporting. Scratch usage is the final allocated size reported by `du`. It can miss earlier peaks. Function coverage measures each complete role. It cannot attribute all individual steps. Treat the synthetic scheduler and the public development commit as exposed development inputs, and exclude both from scored evaluation.
