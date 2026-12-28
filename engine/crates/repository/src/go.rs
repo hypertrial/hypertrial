@@ -5,6 +5,7 @@ use crate::language::{
     Binding, BindingRole, Definition, FileFault, Language, Scan, SymbolKind, Token,
 };
 use hypertrial_contracts::{LineRange, RelPath, Symbol};
+use std::collections::BTreeSet;
 use tree_sitter::{Node, ParseOptions, Parser, Tree};
 
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
@@ -99,7 +100,17 @@ impl Language for Go {
                 _ => {}
             }
         }
-        if scan.definitions.len().saturating_mul(text.lines().count()) > MAX_SIGNATURE_WORK {
+        // The index visits the lines within each definition, not the entire file for every
+        // definition. Bound both those visits and the number of distinct declaration lines
+        // multiplied by the number of definitions. The latter preserves a conservative
+        // bound for files with many separate declarations.
+        let starts: BTreeSet<_> = scan.definitions.iter().map(|d| d.lines.start()).collect();
+        let span_work = scan.definitions.iter().fold(0usize, |work, definition| {
+            let span = definition.lines.end() - definition.lines.start() + 1;
+            work.saturating_add(usize::try_from(span).unwrap_or(usize::MAX))
+        });
+        let declaration_work = scan.definitions.len().saturating_mul(starts.len());
+        if span_work > MAX_SIGNATURE_WORK || declaration_work > MAX_SIGNATURE_WORK {
             scan.faults
                 .push(fault(path, "Go signature work exceeds its limit"));
         }
