@@ -4,6 +4,7 @@ import argparse
 import base64
 import binascii
 import hashlib
+import hmac
 import json
 import re
 import sys
@@ -36,6 +37,7 @@ def shape(bundle):
             "manifest",
             "budget",
             "schedule",
+            "assignments",
             "study",
             "questions",
             "submissions",
@@ -45,9 +47,10 @@ def shape(bundle):
             "second",
             "third",
         },
-        "synthetic-bound-calibration/1",
+        "synthetic-bound-calibration/2",
     )
-    rehearsal.ident(bundle["salt"])
+    if not isinstance(bundle["salt"], str) or not re.fullmatch(r"[0-9a-f]{64}", bundle["salt"]):
+        raise rehearsal.Invalid("private 32-byte salt must be lowercase hex")
 
 
 def sessions(bundle, manifest_pin):
@@ -56,10 +59,11 @@ def sessions(bundle, manifest_pin):
     # score validates all scorer fields, including completeness and both repeats.
     score.score(study, manifest, manifest_pin)
     schedule = rehearsal.plan(manifest, manifest_pin, bundle["budget"])
-    if bundle["schedule"] != schedule:
+    if rehearsal.encoded(bundle["schedule"]) != rehearsal.encoded(schedule):
         raise rehearsal.Invalid("schedule differs from the registered plan")
     runs = {(r["history"], r["workflow"], r["repeat"]): r for r in study["runs"]}
     indexed = {}
+    assigned = []
     for run in schedule["runs"]:
         key = (run["history"], run["workflow"], run["repeat"])
         actual = runs[key]
@@ -76,7 +80,26 @@ def sessions(bundle, manifest_pin):
                 kind == "answer" and session["question"] != planned["question"]
             ):
                 raise rehearsal.Invalid("session differs from registered plan")
-            indexed[session["id"]] = (key, planned, session)
+            slot = {
+                "manifest_sha256": manifest_pin,
+                "history": key[0],
+                "workflow": key[1],
+                "repeat": key[2],
+                "kind": kind,
+                "change": change,
+                "revision": planned["revision"],
+                "session": session["id"],
+            }
+            assigned.append(slot)
+            indexed[session["id"]] = (key, planned, session, slot)
+    expected = {
+        "format": "synthetic-calibration-assignments/1",
+        "synthetic": True,
+        "schedule_sha256": rehearsal.digest(schedule),
+        "slots": assigned,
+    }
+    if rehearsal.encoded(bundle["assignments"]) != rehearsal.encoded(expected):
+        raise rehearsal.Invalid("session differs from its assigned schedule slot")
     return indexed
 
 
@@ -196,7 +219,7 @@ def sheet(bundle, manifest_pin):
     submitted = inputs(bundle, indexed)
     attempts(bundle, indexed)
     items = []
-    for sid, (_, planned, session) in indexed.items():
+    for sid, (_, planned, session, slot) in indexed.items():
         # Exclude names, workflow and billing from the sheet. The custodian
         # must still check the source output for identifying information.
         fields = {
@@ -210,7 +233,12 @@ def sheet(bundle, manifest_pin):
             "output": submitted[sid]["output"].decode("utf-8"),
             "scored": fields,
         }
-        items.append({"id": sid, "text": rehearsal.encoded(body).decode("ascii")})
+        # The assessor sees neither the private slot nor its session ID. Bind
+        # both to the opaque identity so marks cannot move across repeats.
+        commitment = hmac.new(
+            bytes.fromhex(bundle["salt"]), rehearsal.encoded(slot), hashlib.sha256
+        ).hexdigest()
+        items.append({"id": commitment, "text": rehearsal.encoded(body).decode("ascii")})
     return rehearsal.blind(
         {"format": "synthetic-calibration-findings/1", "synthetic": True, "findings": items},
         bundle["salt"],
@@ -243,12 +271,13 @@ def report(bundle, bundle_pin, manifest_pin):
     else:
         result = score.score(bundle["study"], bundle["manifest"], manifest_pin)
     return {
-        "format": "synthetic-bound-calibration-report/1",
+        "format": "synthetic-bound-calibration-report/2",
         "synthetic": True,
         "bundle_sha256": bundle_pin,
         "manifest_sha256": manifest_pin,
         "study_sha256": rehearsal.digest(bundle["study"]),
         "ledger_sha256": rehearsal.digest(bundle["ledger"]),
+        "assignments_sha256": rehearsal.digest(bundle["assignments"]),
         "sheet_sha256": rehearsal.digest(blinded),
         "settled_sha256": rehearsal.digest(settled),
         "exceeded": exceeded,

@@ -129,6 +129,38 @@ def plan(manifest, manifest_pin, budgets):
     }
 
 
+def assign(schedule, manifest, manifest_pin, budgets, session_ids):
+    """Bind private session IDs to the independently pinned plan before collection."""
+    expected = plan(manifest, manifest_pin, budgets)
+    if encoded(schedule) != encoded(expected):
+        raise Invalid("schedule differs from the registered plan")
+    if not isinstance(session_ids, list):
+        raise Invalid("session IDs must be an array")
+    ids = [ident(sid) for sid in session_ids]
+    sessions = [(run, session) for run in schedule["runs"] for session in run["sessions"]]
+    if len(ids) != len(sessions) or len(set(ids)) != len(ids):
+        raise Invalid("one unique session ID is required for every scheduled slot")
+    slots = [
+        {
+            "manifest_sha256": manifest_pin,
+            "history": run["history"],
+            "workflow": run["workflow"],
+            "repeat": run["repeat"],
+            "kind": session["kind"],
+            "change": session["change"],
+            "revision": session["revision"],
+            "session": sid,
+        }
+        for (run, session), sid in zip(sessions, ids, strict=True)
+    ]
+    return {
+        "format": "synthetic-calibration-assignments/1",
+        "synthetic": True,
+        "schedule_sha256": digest(schedule),
+        "slots": slots,
+    }
+
+
 def accounting(schedule, schedule_pin, manifest, manifest_pin, budgets, ledger):
     """Reconcile one recorded synthetic charge for each planned session."""
     check_pin(schedule, schedule_pin)
@@ -421,7 +453,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "operation",
-        choices=["plan", "accounting", "blind", "compare", "settle", "baseline", "report"],
+        choices=[
+            "plan",
+            "assign",
+            "accounting",
+            "blind",
+            "compare",
+            "settle",
+            "baseline",
+            "report",
+        ],
     )
     parser.add_argument(
         "arguments",
@@ -431,6 +472,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     signatures = {
         "plan": (True, False, True),
+        "assign": (True, True, False, True, True),
         "accounting": (True, False, True, False, True, True),
         "blind": (True, False),
         "compare": (True, True, False, True, False),

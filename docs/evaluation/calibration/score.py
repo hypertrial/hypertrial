@@ -214,7 +214,7 @@ def score(data, manifest, pin):
         if (
             history not in known
             or workflow not in totals
-            or isinstance(repeat, bool)
+            or type(repeat) is not int
             or repeat not in (1, 2)
         ):
             raise Invalid("run identity is invalid")
