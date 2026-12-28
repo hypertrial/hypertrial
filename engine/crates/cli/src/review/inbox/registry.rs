@@ -55,6 +55,43 @@ fn is_false(value: &bool) -> bool {
     !value
 }
 
+pub(in crate::review) fn retired_pins(
+    scope: &Scope,
+    owner_path: &Path,
+) -> Result<BTreeMap<PathBuf, (Digest, Digest)>> {
+    let registry = Registry::load(owner_path)?;
+    let Some(project) = registry.projects.get(&scope.target) else {
+        return Ok(BTreeMap::new());
+    };
+    if project.state != scope.state
+        || project.source != scope.source
+        || project.repo != scope.repo
+        || project.revision != scope.revision.as_str()
+        || project.network != scope.network.to_string()
+    {
+        return Ok(BTreeMap::new());
+    }
+    let mut pins = BTreeMap::new();
+    for old in project
+        .retired
+        .iter()
+        .filter(|r| r.revision == scope.revision.as_str())
+        .flat_map(|r| r.stale_cases.values())
+    {
+        let pair = (
+            Digest::from_hex(&old.case)?,
+            Digest::from_hex(&old.receipt)?,
+        );
+        if pins
+            .insert(old.dir.clone(), pair)
+            .is_some_and(|prior| prior != pair)
+        {
+            return Err("conflicting retired case pins".into());
+        }
+    }
+    Ok(pins)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Retired {
@@ -419,13 +456,7 @@ pub(in crate::review) fn discover(args: &[OsString]) -> Result<()> {
         repo: true,
         claim_count: 0,
     };
-    let guard = File::open(&owner)?;
-    guard.try_lock_shared()?;
-    let keys = reviewer_keys::load_optional(&owner)?;
-    let (cases, inventory) = signed_inventory(&scope, keys.as_ref())?;
-    drop(inventory);
-    drop(guard);
-    let result = register_internal(&owner, &scope, cases, true, confirmation::attest)?;
+    let result = register_internal(&owner, &scope, vec![], true, confirmation::attest)?;
     println!("{result}");
     Ok(())
 }
@@ -433,6 +464,8 @@ pub(in crate::review) fn discover(args: &[OsString]) -> Result<()> {
 fn signed_inventory(
     scope: &Scope,
     keys: Option<&reviewer_keys::Registry>,
+    project: &Project,
+    replacing: bool,
 ) -> Result<(Vec<PinnedCase>, File)> {
     let (paths, inventory) = super::super::case_dirs(scope)?;
     let inventory = inventory.ok_or("designated case directory is missing")?;
@@ -440,7 +473,28 @@ fn signed_inventory(
         return Err("too many case directories".into());
     }
     let mut cases = Vec::new();
+    let historical: Vec<_> = project
+        .retired
+        .iter()
+        .filter(|r| r.revision == scope.revision.as_str())
+        .flat_map(|r| r.stale_cases.values())
+        .collect();
+    for old in &historical {
+        if !paths.contains(&old.dir) {
+            return Err("retired signed case missing".into());
+        }
+        let case = old.as_case()?;
+        dossier::verify_retired_loaded(
+            case.dir,
+            case.case,
+            case.receipt,
+            keys.ok_or("reviewer registry required")?,
+        )?;
+    }
     for path in paths {
+        if historical.iter().any(|old| old.dir == path) {
+            continue;
+        }
         let exists = |name| -> Result<bool> {
             match fs::symlink_metadata(path.join(name)) {
                 Ok(m) if m.is_file() => Ok(true),
@@ -454,9 +508,20 @@ fn signed_inventory(
             (true, true) => {}
             _ => return Err("incomplete signed case".into()),
         }
-        let (case, receipt) =
-            dossier::discover_signed(&path, keys.ok_or("reviewer registry required")?)?
-                .ok_or("incomplete signed case")?;
+        let keys = keys.ok_or("reviewer registry required")?;
+        let (case, receipt) = match dossier::discover_signed(&path, keys) {
+            Err(err) if replacing && err.is::<reviewer_keys::Revoked>() => {
+                let old = project
+                    .cases
+                    .values()
+                    .find(|old| old.dir == path)
+                    .ok_or(err)?;
+                let case = old.as_case()?;
+                dossier::verify_retired_loaded(case.dir, case.case, case.receipt, keys)?;
+                continue;
+            }
+            other => other?.ok_or("incomplete signed case")?,
+        };
         cases.push(PinnedCase {
             dir: path,
             case: case.to_string(),
@@ -474,7 +539,7 @@ fn verify_automatic_inventory(
     if checkout_revision(&scope.source)? != scope.revision {
         return Err("checkout revision changed".into());
     }
-    let (discovered, inventory) = signed_inventory(scope, keys)?;
+    let (discovered, inventory) = signed_inventory(scope, keys, project, false)?;
     let mut registered: Vec<_> = project.cases.values().cloned().collect();
     registered.sort_by(|a, b| a.dir.cmp(&b.dir));
     if registered != discovered {
@@ -495,7 +560,7 @@ fn register_with(
 fn register_internal(
     root: &Path,
     scope: &Scope,
-    cases: Vec<PinnedCase>,
+    mut cases: Vec<PinnedCase>,
     automatic: bool,
     confirm: impl FnOnce(&Value) -> Result<()>,
 ) -> Result<Value> {
@@ -575,7 +640,9 @@ fn register_internal(
     }
     let _keys = File::open(root)?;
     _keys.try_lock_shared()?;
-    let key_snapshot = if cases.is_empty() && project.cases.is_empty() {
+    let key_snapshot = if automatic {
+        reviewer_keys::load_optional(root)?
+    } else if cases.is_empty() && project.cases.is_empty() {
         None
     } else {
         Some(reviewer_keys::load(root)?)
@@ -584,6 +651,12 @@ fn register_internal(
         .as_ref()
         .map(|keys| keys.generation())
         .transpose()?;
+    if automatic {
+        let (discovered, inventory) =
+            signed_inventory(scope, key_snapshot.as_ref(), &project, true)?;
+        cases = discovered;
+        drop(inventory);
+    }
     let context = if cases.is_empty() && project.cases.is_empty() {
         None
     } else {
@@ -656,7 +729,22 @@ fn register_internal(
                 context.as_ref().ok_or("missing packet context")?,
             )?);
         }
-        reconcile_automatic(&review, &prepared)?;
+        // A recheck leaves the previous report unreferenced. Record the
+        // verified retirement even when that notice still holds the review.
+        // Presentation always reconciles every current project, including
+        // those with no candidates, and cannot spend a slot under this hold.
+        let retirement_only = previously_authorized
+            && prepared.is_empty()
+            && review.holds.len() == 1
+            && review.holds.contains("store_notices")
+            && project.retired.iter().any(|group| {
+                group.revision == project.revision
+                    && group.network != project.network
+                    && group.replaced_by == project.network
+            });
+        if !retirement_only {
+            reconcile_automatic(&review, &prepared)?;
+        }
         project.automatic = true;
         verify_automatic_inventory(&project, scope, key_snapshot.as_ref())?;
     }

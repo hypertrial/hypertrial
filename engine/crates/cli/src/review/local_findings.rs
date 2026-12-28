@@ -2,6 +2,7 @@
 use super::{Digest, Result, Scope, Store, Value, case_dirs, dossier, graph::Review, inbox, json};
 use serde::Deserialize;
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     fs::File,
     io::{self, Read},
@@ -73,6 +74,33 @@ fn reviewed(
     }))
 }
 
+// A recheck can replace the network without changing the Git revision.
+// Only known predecessors with the original record set may be left behind.
+fn prior_records(scope: &Scope, store: &Store) -> Result<BTreeMap<Digest, Digest>> {
+    let mut records = BTreeMap::new();
+    let mut previous = store.network_manifest(&scope.network)?.previous;
+    while let Some(pin) = previous.filter(|pin| pin.revision == scope.revision) {
+        if records.len() >= 256 || records.contains_key(&pin.network) {
+            return Err("unbounded or cyclic recheck history".into());
+        }
+        let manifest = store.network_manifest(&pin.network)?;
+        if manifest.revision != scope.revision {
+            return Err("recheck revision changed".into());
+        }
+        let ordered = manifest
+            .records
+            .iter()
+            .map(|r| store.get_record(&r.digest))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        records.insert(
+            pin.network,
+            Digest::of_bytes(&serde_json_canonicalizer::to_vec(&ordered)?),
+        );
+        previous = manifest.previous;
+    }
+    Ok(records)
+}
+
 // Keep every case locked while the inventory is checked. A second case for
 // the same occurrence is ambiguous even if its assessment is not yet complete.
 fn inventory(
@@ -99,16 +127,85 @@ fn inventory(
     let mut context = None;
     let mut keys_guard = None;
     let mut keys = None;
+    let mut retired = None;
+    let mut previous = None;
     let mut occurrences = std::collections::BTreeSet::new();
     let mut cases = std::collections::BTreeSet::new();
     for dir in &dirs {
         let header_bytes = dossier::read(dir, "case.json", dossier::MAX_REVIEW)?
             .ok_or("incomplete case inventory")?;
         let case = Digest::of_bytes(&header_bytes);
+        let (header, packet) = dossier::local_case_locked(dir, case)?;
+        let first = dossier::read(dir, "first.json", dossier::MAX_REVIEW)?;
+        let second = dossier::read(dir, "second.json", dossier::MAX_REVIEW)?;
+        if first.is_some() != second.is_some() {
+            return Err("signed review in progress or local assessment conflicts".into());
+        }
+        let submitting = proposed.is_some_and(|(path, _, _)| path == dir);
+        let recorded = dossier::read(dir, ASSESSMENT, dossier::MAX_REVIEW)?;
+        if first.is_some() {
+            let pins = match &retired {
+                Some(pins) => pins,
+                None => {
+                    let owner = inbox::registry::owner_path(&scope.state)?;
+                    retired.insert(inbox::registry::retired_pins(scope, &owner)?)
+                }
+            };
+            let old = pins.get(dir);
+            if old.is_some() || recorded.is_some() {
+                if submitting {
+                    return Err("signed review already exists".into());
+                }
+                if let Some(bytes) = &recorded {
+                    validate_assessment(bytes, case, &header, scope)?;
+                }
+                if keys.is_none() {
+                    let owner = inbox::registry::owner_path(&scope.state)?;
+                    let state = owner.parent().ok_or("missing owner state")?;
+                    let guard = File::open(state)?;
+                    guard.try_lock_shared()?;
+                    keys = Some(super::reviewer_keys::load(state)?);
+                    keys_guard = Some(guard);
+                }
+                if old.is_some_and(|(pin, _)| *pin != case) {
+                    return Err("retired case changed".into());
+                }
+                let keys = keys.as_ref().ok_or("missing reviewer keys")?;
+                let disposition = dossier::disposition_signed_locked(
+                    dir,
+                    case,
+                    keys,
+                    old.map(|(_, receipt)| *receipt),
+                )?;
+                if old.is_some() {
+                    continue;
+                }
+                if !disposition.eligible_for_owner_review() {
+                    return Err("signed reviews disagree or remain held".into());
+                }
+            }
+        } else if !submitting && header["network"] != scope.network.to_string() {
+            let history = match &previous {
+                Some(history) => history,
+                None => previous.insert(prior_records(scope, store)?),
+            };
+            let network = Digest::from_hex(header["network"].as_str().ok_or("missing network")?)?;
+            if header["target"] != scope.target
+                || packet["network_revision"] != scope.revision.as_str()
+                || !history
+                    .get(&network)
+                    .is_some_and(|pin| packet["network_records_sha256"] == pin.to_string())
+            {
+                return Err("unknown or altered prior case".into());
+            }
+            if let Some(bytes) = &recorded {
+                validate_assessment(bytes, case, &header, scope)?;
+            }
+            continue;
+        }
         if !cases.insert(case.to_string()) {
             return Err("duplicate review case".into());
         }
-        let (header, packet) = dossier::local_case_locked(dir, case)?;
         let context = match &context {
             Some(context) => context,
             None => context.insert(inbox::PacketContext::new(scope, store)?),
@@ -118,43 +215,19 @@ fn inventory(
         if !occurrences.insert((claim.common.id.to_string(), check.common.id.to_string())) {
             return Err("ambiguous cases for the same occurrence".into());
         }
-        let first = dossier::read(dir, "first.json", dossier::MAX_REVIEW)?;
-        let second = dossier::read(dir, "second.json", dossier::MAX_REVIEW)?;
         let assessment = match proposed {
             Some((path, expected, bytes)) if path == dir => {
                 if expected != case {
                     return Err("review case pin changed".into());
                 }
-                if dossier::read(dir, ASSESSMENT, dossier::MAX_REVIEW)?.is_some() {
+                if recorded.is_some() || first.is_some() {
                     return Err("local assessment already recorded".into());
                 }
                 Some(bytes.to_vec())
             }
-            _ => dossier::read(dir, ASSESSMENT, dossier::MAX_REVIEW)?,
+            _ => recorded,
         };
-        if first.is_some() || second.is_some() {
-            if first.is_none() || second.is_none() {
-                return Err("signed review in progress or local assessment conflicts".into());
-            }
-            if let Some(assessment) = assessment {
-                if proposed.is_some_and(|(path, _, _)| path == dir) {
-                    return Err("signed review already exists".into());
-                }
-                validate_assessment(&assessment, case, &header, scope)?;
-                if keys.is_none() {
-                    let owner = inbox::registry::owner_path(&scope.state)?;
-                    let state = owner.parent().ok_or("missing owner state")?;
-                    let guard = File::open(state)?;
-                    guard.try_lock_shared()?;
-                    keys = Some(super::reviewer_keys::load(state)?);
-                    keys_guard = Some(guard);
-                }
-                let keys = keys.as_ref().ok_or("missing reviewer keys")?;
-                let disposition = dossier::disposition_signed_locked(dir, case, keys)?;
-                if !disposition.eligible_for_owner_review() {
-                    return Err("signed reviews disagree or remain held".into());
-                }
-            }
+        if first.is_some() {
             continue;
         }
         if let Some(assessment) = assessment {

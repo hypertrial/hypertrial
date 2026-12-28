@@ -543,11 +543,13 @@ fn process_with_keys_locked(
     Ok(result)
 }
 
-/// Verify current signed assessments while the caller holds the case lock.
+/// A retired pair must match its recorded receipt, even after key revocation.
+/// The caller holds the case lock and never promotes historical dispositions.
 pub(super) fn disposition_signed_locked(
     dir: &Path,
     case: Digest,
     keys: &super::reviewer_keys::Registry,
+    retired: Option<Digest>,
 ) -> Result<Disposition> {
     let mut loaded = None;
     let summary = process_with_keys_locked(
@@ -556,8 +558,11 @@ pub(super) fn disposition_signed_locked(
         None,
         &mut loaded,
         Some(ReviewerState::Loaded(keys)),
-        false,
+        retired.is_some(),
     )?;
+    if let Some(expected) = retired {
+        verify_final(&summary, expected)?;
+    }
     if summary["stage"] != "complete" {
         return Err("signed review is incomplete".into());
     }

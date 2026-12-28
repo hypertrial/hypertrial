@@ -372,9 +372,8 @@ def main():
         assert confirmed["scope"]["holds"] == []
     else:
         assert confirmed["scope"]["holds"]  # Missing sources still constrain the owner review.
-    if supported and args.moves:
-        rechecked = output / "rechecked"
-        shutil.copytree(state, rechecked)
+
+    def recheck(index, rechecked):
         current = execute(
             [
                 "check",
@@ -389,14 +388,45 @@ def main():
                 "--target",
                 target,
                 "--revision",
-                revs[-1],
+                revs[index],
             ],
             timeout=600,
         )
         assert current["command"] == "check"
-        assert current["report"]["revision"] == revs[-1]
-        assert current["report"]["network"] != head(7)
+        assert current["report"]["revision"] == revs[index]
+        assert current["report"]["network"] != head(index)
         print("PASS same-revision recheck created a separate replacement head", flush=True)
+
+    if supported and args.moves:
+        rechecked = output / "rechecked"
+        shutil.copytree(state, rechecked)
+        recheck(7, rechecked)
+        if two_cases:
+            # Recheck the failure before its repair. The runner correctly
+            # refuses to rewrite a revision with stored successor networks.
+            prefix = output / "rechecked-failure"
+            project = state / "targets" / target
+            keep = set(revs[:4])
+            reports = set()
+            for revision in keep:
+                pins = (project / "revisions" / revision / "HEAD").read_text().split()
+                if len(pins) == 2:
+                    reports.add(f"{pins[1]}.json")
+
+            def later_entries(directory, names):
+                path = Path(directory)
+                if path == project / "revisions":
+                    return set(names) - keep
+                if path == project / "networks":
+                    return {
+                        name for name in names if read_json(path / name)["revision"] not in keep
+                    }
+                if path.parent == project / "reports":
+                    return set(names) - reports
+                return set()
+
+            shutil.copytree(state, prefix, ignore=later_entries)
+            recheck(3, prefix)
     assert digests(state) == original
     manifest = dict(
         synthetic=True,

@@ -316,6 +316,173 @@ fn synthetic_registration_binds_owner_and_rejects_conflict_or_changed_source() -
 
 #[test]
 #[ignore = "requires generated synthetic history"]
+fn automatic_refresh_replaces_revoked_reviews_only_with_complete_retained_evidence() -> Result<()> {
+    let _serial = crate::JOURNAL_PROCESS_TEST.lock().unwrap();
+    let trial = PathBuf::from(std::env::var_os("HYPERTRIAL_SYNTHETIC_TRIAL").ok_or("trial")?);
+    let history = trial.join("history");
+    let receipt: Value = serde_json::from_slice(&fs::read(trial.join("synthetic-review.json"))?)?;
+    let revisions: Vec<String> =
+        serde_json::from_slice(&fs::read(history.join("revisions.json"))?)?;
+    let position = revisions
+        .iter()
+        .position(|r| receipt["revision"] == *r)
+        .ok_or("revision")?;
+    let tmp = tempfile::tempdir()?;
+    let owner = tmp.path().join("owner");
+    let state = tmp.path().join("state");
+    let source = tmp.path().join("source");
+    private_dir(&owner)?;
+    copy_at_revision(&history.join("state"), &state, &revisions, position)?;
+    copy_tree(&history.join("repo"), &source)?;
+    let result = std::process::Command::new("git")
+        .args([
+            "-C",
+            source.to_str().ok_or("source")?,
+            "checkout",
+            "--quiet",
+            "--detach",
+            &revisions[position],
+        ])
+        .output()?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let owner = owner.canonicalize()?;
+    let state = state.canonicalize()?;
+    let scope = Scope {
+        state: state.clone(),
+        source: source.canonicalize()?,
+        target: "waiting-queue".into(),
+        revision: Revision::new(&revisions[position])?,
+        network: field(&receipt, "network")?,
+        repo: true,
+        claim_count: 0,
+    };
+    let mut directory = state.into_os_string();
+    directory.push(".hypertrial-cases");
+    let directory = PathBuf::from(directory)
+        .join(&scope.target)
+        .join(scope.revision.as_str());
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&directory)?;
+    let alice = reviewer_keys::tests::make_key(tmp.path(), "alice");
+    let bob = reviewer_keys::tests::make_key(tmp.path(), "bob");
+    let carol = reviewer_keys::tests::make_key(tmp.path(), "carol");
+    let dave = reviewer_keys::tests::make_key(tmp.path(), "dave");
+    for (name, key) in [
+        ("alice", &alice),
+        ("bob", &bob),
+        ("carol", &carol),
+        ("dave", &dave),
+    ] {
+        reviewer_keys::tests::enroll(&owner, name, key);
+    }
+    for (input, name) in [("case", "old-first"), ("second-case", "old-second")] {
+        dossier::synthetic_signed_case(
+            &trial.join(input),
+            &directory.join(name),
+            &owner,
+            &alice,
+            &bob,
+            tmp.path(),
+        )?;
+    }
+    register_internal(&owner, &scope, vec![], true, |_| Ok(()))?;
+    reviewer_keys::tests::revoke(&owner, "alice");
+    assert!(register_internal(&owner, &scope, vec![], true, |_| panic!("revoked pair")).is_err());
+    for (input, name) in [("case", "new-first"), ("second-case", "new-second")] {
+        dossier::synthetic_signed_named(
+            &trial.join(input),
+            &directory.join(name),
+            &owner,
+            [("carol", &carol), ("dave", &dave)],
+            tmp.path(),
+            None,
+        )?;
+    }
+    register_internal(&owner, &scope, vec![], true, |_| panic!("already opted in"))?;
+    let registered = Registry::load(&owner.join(FEEDBACK))?;
+    assert_eq!(registered.projects[&scope.target].cases.len(), 2);
+    assert!(registered.projects[&scope.target].automatic);
+    assert_eq!(registered.projects[&scope.target].retired.len(), 2);
+    let store = scope.pinned()?;
+    let review = scope.load(&store)?;
+    let local = super::super::super::local_findings::projection(&scope, &store, &review)?;
+    assert_eq!(local, json!([]));
+    drop(store);
+    let old_packet = directory.join("old-first/packet.json");
+    let saved = fs::read(&old_packet)?;
+    fs::write(&old_packet, b"altered historical evidence")?;
+    assert!(
+        register_internal(&owner, &scope, vec![], true, |_| panic!("altered history")).is_err()
+    );
+    fs::write(&old_packet, saved)?;
+    fs::rename(directory.join("old-first"), tmp.path().join("withdrawn"))?;
+    assert!(
+        register_internal(&owner, &scope, vec![], true, |_| panic!("missing history")).is_err()
+    );
+    fs::rename(tmp.path().join("withdrawn"), directory.join("old-first"))?;
+    let unsigned = directory.join("old-local");
+    private_dir(&unsigned)?;
+    for file in ["case.json", "packet.json", "blind.json"] {
+        fs::copy(trial.join("case").join(file), unsigned.join(file))?;
+    }
+    {
+        let rechecked = std::env::var_os("HYPERTRIAL_RECHECKED_FAILURE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| trial.join("rechecked-failure"));
+        let old_network = scope.network;
+        merge_tree(&rechecked.join("targets"), &scope.state.join("targets"))?;
+        let network = Store::open_read_only(&scope.state, &scope.target)?
+            .head(&scope.revision)?
+            .ok_or("rechecked head")?;
+        assert_ne!(old_network, network);
+        let new_scope = Scope {
+            network,
+            ..scope.clone()
+        };
+        let current_store = new_scope.pinned()?;
+        let current_review = new_scope.load(&current_store)?;
+        assert!(current_review.holds.contains("store_notices"));
+        drop(current_store);
+        register_internal(&owner, &new_scope, vec![], true, |_| {
+            panic!("already opted in")
+        })?;
+        let registered = Registry::load(&owner.join(FEEDBACK))?;
+        assert_eq!(
+            registered.projects[&scope.target].network,
+            network.to_string()
+        );
+        assert!(registered.projects[&scope.target].cases.is_empty());
+        assert!(
+            present(&owner, "owner/synthetic", |_| panic!(
+                "held review cannot present"
+            ))
+            .is_err()
+        );
+        let store = new_scope.pinned()?;
+        let review = new_scope.load(&store)?;
+        assert_eq!(
+            super::super::super::local_findings::projection(&new_scope, &store, &review)?,
+            json!([])
+        );
+        let packet = unsigned.join("packet.json");
+        let bytes = fs::read(&packet)?;
+        fs::write(&packet, b"altered unsigned historical packet")?;
+        assert!(
+            super::super::super::local_findings::projection(&new_scope, &store, &review).is_err()
+        );
+        fs::write(packet, bytes)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires generated synthetic history"]
 fn synthetic_same_revision_recheck_replaces_registered_head() -> Result<()> {
     let _serial = crate::JOURNAL_PROCESS_TEST.lock().unwrap();
     let trial = PathBuf::from(std::env::var_os("HYPERTRIAL_SYNTHETIC_TRIAL").ok_or("trial")?);
