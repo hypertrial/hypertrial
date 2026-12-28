@@ -571,3 +571,7 @@ hypertrial observe-tests --repo PATH --revision COMMIT --image sha256:IMAGE_ID t
 ```
 
 A complete observation exits zero, even when an assertion fails. Read every entry in `evidence.tests`. An unavailable or skipped test, import error or truncated report exits nonzero with an incomplete response on standard error. The working tree is excluded. This command neither contacts a model nor writes a claim or approval. Existing tests may be informative without an independent control or reachable witness. Keep reviewing the commit and its intended behavior.
+
+### Go package selection
+
+Use `--directory RELATIVE_PACKAGE` with both `inspect-go` and `observe-go` for a [nested package](../../../docs/v2-go-package-selection.md). Omitting it selects the module root. Imports must resolve within the supported module or standard library.

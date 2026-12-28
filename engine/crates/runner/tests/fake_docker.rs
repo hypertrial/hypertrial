@@ -143,12 +143,12 @@ impl Fake {
              start) {start} ;;\n\
              container) printf '%s' '{state}'; exit 0 ;;\n\
              events) cat <<'EOS'\n{events}\nEOS\nexit 0 ;;\n\
-             ps) case \"$*\" in *label=*) cat <<'EOS'\n{sweep_containers}\nEOS\nexit 0 ;; esac; {ps} ;;\n\
+             ps) case \"$*\" in *label=*) if [ -e \"$DIR/list-error\" ]; then exit 1; fi; if [ -e \"$DIR/list-container\" ]; then cat \"$DIR/list-container\"; exit 0; fi; cat <<'EOS'\n{sweep_containers}\nEOS\nexit 0 ;; esac; {ps} ;;\n\
              volume) case \"$2\" in\n\
              create) for a in \"$@\"; do last=$a; done; touch \"$DIR/$last\"; exit 0 ;;\n\
              rm) {volume_rm} ;;\n\
              inspect) case \"$*\" in *dead*) echo '{dead}' ;; *) echo '{live}' ;; esac; exit 0 ;;\n\
-             ls) case \"$*\" in *label=*) cat <<'EOS'\n{sweep_volumes}\nEOS\nexit 0 ;; esac\n\
+             ls) case \"$*\" in *label=*) if [ -e \"$DIR/list-volume-error\" ]; then exit 1; fi; if [ -e \"$DIR/list-volume\" ]; then cat \"$DIR/list-volume\"; exit 0; fi; cat <<'EOS'\n{sweep_volumes}\nEOS\nexit 0 ;; esac\n\
              for a in \"$@\"; do case \"$a\" in name=^*) n=${{a#name=^}}; n=${{n%\\$}}; if [ -e \"$DIR/$n\" ] || {always}; then echo \"$n\"; fi ;; esac; done\n\
              exit 0 ;;\n\
              *) exit 0 ;;\n\
@@ -697,36 +697,96 @@ fn a_failed_volume_removal_keeps_the_verdict_attempts_every_removal_and_refuses_
 }
 
 #[test]
-fn the_startup_sweep_removes_objects_of_dead_processes_and_keeps_live_ones() {
+fn the_sweep_removes_objects_of_dead_processes() {
     let _serial = serial();
     let dead = dead_pid();
-    let live = std::process::id();
     let behaviour = Behaviour {
-        sweep_containers: format!("hypertrial-run-dead {dead}\nhypertrial-run-live {live}"),
-        sweep_volumes: "hypertrial-run-dead-snapshot\nhypertrial-run-live-snapshot".to_owned(),
+        sweep_containers: format!("hypertrial-run-dead {dead}"),
+        sweep_volumes: "hypertrial-run-dead-snapshot".to_owned(),
         dead_owner: dead.to_string(),
-        live_owner: live.to_string(),
         ..Behaviour::healthy()
     };
     let (fake, result) = run_with(behaviour, "sweep", &["true"]);
     result.expect("the run proceeds after the sweep");
     let calls = fake.calls();
-    assert!(
-        calls.contains("rm --force hypertrial-run-dead"),
-        "a dead owner's container is removed: {calls}"
-    );
+    assert!(calls.contains("rm --force hypertrial-run-dead"), "{calls}");
     assert!(
         calls.contains("volume rm --force hypertrial-run-dead-snapshot"),
-        "a dead owner's volume is removed: {calls}"
+        "{calls}"
     );
-    assert!(
-        !calls.contains("rm --force hypertrial-run-live"),
-        "a live owner's container is kept: {calls}"
-    );
-    assert!(
-        !calls.contains("volume rm --force hypertrial-run-live"),
-        "a live owner's volume is kept: {calls}"
-    );
+}
+
+#[test]
+fn every_launch_checks_the_listing_and_refuses_uncertain_or_live_owners() {
+    let _serial = serial();
+    let fake = Fake::new("repeated-sweep", Behaviour::healthy());
+    let snapshot = scratch_dir("repeated-sweep-snapshot");
+    fs::write(snapshot.join("target.txt"), b"target\n").unwrap();
+    let runner = fake.runner();
+    runner.run(&request(&["true"], &snapshot)).unwrap();
+    let directory = fake.program.parent().unwrap();
+    fs::write(
+        directory.join("list-container"),
+        format!("hypertrial-run-dead {}\n", dead_pid()),
+    )
+    .unwrap();
+    runner.run(&request(&["true"], &snapshot)).unwrap();
+    assert!(fake.calls().contains("rm --force hypertrial-run-dead"));
+    let created = fake.count("create ");
+    for listing in [
+        format!("hypertrial-run-live {}\n", std::process::id()),
+        "hypertrial-run-missing\n".to_owned(),
+        "hypertrial-run-zero 0\n".to_owned(),
+        "hypertrial-run-extra 123 456\n".to_owned(),
+        "hypertrial-run-incomplete 123".to_owned(),
+        "unexpected.name 123\n".to_owned(),
+        format!("{}\n", "x".repeat(70_000)),
+    ] {
+        fs::write(directory.join("list-container"), listing).unwrap();
+        assert!(runner.run(&request(&["true"], &snapshot)).is_err());
+        assert_eq!(fake.count("create "), created);
+    }
+    fs::write(directory.join("list-container"), [0xff, b'\n']).unwrap();
+    assert!(runner.run(&request(&["true"], &snapshot)).is_err());
+    assert_eq!(fake.count("create "), created);
+    fs::write(directory.join("list-error"), b"").unwrap();
+    assert!(runner.run(&request(&["true"], &snapshot)).is_err());
+    assert_eq!(fake.count("create "), created);
+}
+
+#[test]
+fn volume_listing_and_unknown_ownership_are_required_before_launch() {
+    let _serial = serial();
+    let fake = Fake::new("volume-sweep", Behaviour::healthy());
+    let snapshot = scratch_dir("volume-sweep-snapshot");
+    fs::write(snapshot.join("target.txt"), b"target\n").unwrap();
+    let runner = fake.runner();
+    let directory = fake.program.parent().unwrap();
+    for listing in [
+        "hypertrial-run-vol\n",
+        "hypertrial-run-truncated",
+        "invalid.volume\n",
+    ] {
+        fs::write(directory.join("list-volume"), listing).unwrap();
+        assert!(runner.run(&request(&["true"], &snapshot)).is_err());
+        assert_eq!(fake.count("create "), 0);
+    }
+    fs::write(directory.join("list-volume-error"), b"").unwrap();
+    assert!(runner.run(&request(&["true"], &snapshot)).is_err());
+    assert_eq!(fake.count("create "), 0);
+}
+
+#[test]
+fn dead_container_cleanup_failure_refuses_the_next_launch() {
+    let _serial = serial();
+    let behaviour = Behaviour {
+        sweep_containers: format!("hypertrial-run-dead {}", dead_pid()),
+        ps: "echo still-present; exit 0".to_owned(),
+        ..Behaviour::healthy()
+    };
+    let (fake, result) = run_with(behaviour, "dead-cleanup", &["true"]);
+    assert!(matches!(result, Err(RunError::CleanupFailed { .. })));
+    assert_eq!(fake.count("create "), 0);
 }
 
 #[test]

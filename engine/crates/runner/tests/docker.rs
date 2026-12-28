@@ -719,10 +719,55 @@ fn the_startup_sweep_removes_a_dead_owners_objects_and_keeps_a_live_owners() {
         pid
     };
     let live = std::process::id();
-    for owner in [dead, live] {
-        let name = format!("hypertrial-sweep-test-{owner}");
+    // Never start the fixtures. Cleanup is restricted to the objects created
+    // by this invocation, including on an assertion failure.
+    struct Fixtures {
+        id: String,
+        volume: Option<String>,
+    }
+    impl Drop for Fixtures {
+        fn drop(&mut self) {
+            docker(&["rm", &self.id]);
+            if let Some(volume) = &self.volume {
+                docker(&["volume", "rm", volume]);
+            }
+        }
+    }
+    let checked = |args: &[&str]| {
+        let output = Command::new(docker_path())
+            .args(["--context", RUNNER_CONTEXT])
+            .args(args)
+            .env_remove("DOCKER_HOST")
+            .env_remove("DOCKER_CONTEXT")
+            .output()
+            .expect("docker runs");
+        assert!(
+            output.status.success(),
+            "Docker fixture command failed: {args:?}"
+        );
+        String::from_utf8(output.stdout)
+            .expect("UTF-8 Docker output")
+            .trim()
+            .to_owned()
+    };
+    let owned = |pid: u32, volume: bool| {
+        let label = format!("label=org.hypertrial.runner.owner={pid}");
+        if volume {
+            checked(&["volume", "ls", "-q", "--filter", &label])
+        } else {
+            checked(&["ps", "-aq", "--filter", &label])
+        }
+    };
+    assert!(checked(&["ps", "-aq", "--filter", LABEL_FILTER]).is_empty());
+    assert!(checked(&["volume", "ls", "-q", "--filter", LABEL_FILTER]).is_empty());
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let create = |owner: u32| {
+        let name = format!("hypertrial-run-test-{nonce}-{owner}");
         let label = format!("org.hypertrial.runner.owner={owner}");
-        docker(&[
+        let id = checked(&[
             "create",
             "--name",
             &name,
@@ -737,45 +782,60 @@ fn the_startup_sweep_removes_a_dead_owners_objects_and_keeps_a_live_owners() {
             &image.to_string(),
             "true",
         ]);
-        docker(&[
-            "volume",
-            "create",
-            "--label",
-            "org.hypertrial.runner=1",
-            "--label",
-            &label,
-            &format!("{name}-snapshot"),
-        ]);
-    }
-    let result = runner()
+        assert_eq!(id.len(), 64, "test container was not created");
+        let mut fixture = Fixtures { id, volume: None };
+        let volume = format!("{name}-snapshot");
+        assert!(
+            checked(&[
+                "volume",
+                "ls",
+                "-q",
+                "--filter",
+                &format!("name=^{volume}$")
+            ])
+            .is_empty()
+        );
+        assert_eq!(
+            checked(&[
+                "volume",
+                "create",
+                "--label",
+                "org.hypertrial.runner=1",
+                "--label",
+                &label,
+                &volume
+            ]),
+            volume
+        );
+        fixture.volume = Some(volume);
+        fixture
+    };
+    let _stale = create(dead);
+    let active = create(live);
+    let runner = runner();
+    let result = runner.run(&request(&image, &["true"], &snapshot()));
+    assert!(
+        matches!(result, Err(RunError::RunnerUnavailable(
+        hypertrial_runner::Unavailable::CliFailed { ref detail }
+    )) if detail.contains("live or uncertain owner")),
+        "expected live-owner refusal: {result:?}"
+    );
+    assert_eq!(
+        checked(&["inspect", "--format", "{{.State.Status}}", &active.id]),
+        "created"
+    );
+    assert_eq!(owned(live, true), active.volume.as_deref().unwrap());
+    drop(active);
+    assert!(owned(live, false).is_empty() && owned(live, true).is_empty());
+    let retry = runner
         .run(&request(&image, &["true"], &snapshot()))
-        .expect("the run proceeds after the sweep");
-    assert_eq!(result.outcome, Outcome::Exited { code: 0 });
+        .expect("retry proceeds after the live owner releases its objects");
+    assert_eq!(retry.outcome, Outcome::Exited { code: 0 });
     assert!(
-        containers_owned_by(dead).is_empty(),
-        "the dead owner's container must be swept"
+        owned(dead, false).is_empty(),
+        "dead container must be swept"
     );
-    assert!(
-        volumes_owned_by(dead).is_empty(),
-        "the dead owner's volume must be swept"
-    );
-    assert!(
-        !containers_owned_by(live).is_empty(),
-        "a live owner's container must be kept"
-    );
-    assert!(
-        !volumes_owned_by(live).is_empty(),
-        "a live owner's volume must be kept"
-    );
-    // Remove the live owner's objects, which this test created on purpose.
-    docker(&["rm", "--force", &format!("hypertrial-sweep-test-{live}")]);
-    docker(&[
-        "volume",
-        "rm",
-        "--force",
-        &format!("hypertrial-sweep-test-{live}-snapshot"),
-    ]);
-    assert!(containers_owned_by(live).is_empty() && volumes_owned_by(live).is_empty());
+    assert!(owned(dead, true).is_empty(), "dead volume must be swept");
 }
 
 #[test]

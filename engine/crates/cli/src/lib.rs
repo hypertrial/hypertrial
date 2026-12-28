@@ -18,6 +18,7 @@ mod observe_tests;
 mod output;
 mod ports;
 mod preparation;
+mod queue_mapping;
 mod queue_proof;
 mod recovery_status;
 mod review;
@@ -53,6 +54,9 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     }
     if args.first().is_some_and(|a| a == "sweep") {
         return sweep::run(&args);
+    }
+    if args.first().is_some_and(|a| a == "queue-mapping") {
+        return queue_mapping::run(&args);
     }
     if args.first().is_some_and(|a| a == "queue-proof") {
         return queue_proof::run(&args);

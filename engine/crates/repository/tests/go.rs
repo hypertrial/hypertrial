@@ -354,6 +354,108 @@ fn long_shared_line_has_bounded_signatures() {
 }
 
 #[test]
+fn large_file_indexes_each_definition_without_scanning_the_whole_file() {
+    let mut source = String::from("package p\n");
+    for n in 0..150 {
+        source.push_str(&format!(
+            "func F{n}() int {{\n    a := {n}\n    b := a + 1\n    c := b + 1\n    d := c + 1\n    e := d + 1\n    return e\n}}\n"
+        ));
+    }
+    assert!(150 * source.lines().count() > 100_000);
+    let changed = source.replacen("a := 73\n", "a := 173\n", 1);
+    let (_temp, snapshot) = snapshot_of(&[("p.go", &source)]);
+    let (_other_temp, changed_snapshot) = snapshot_of(&[("p.go", &changed)]);
+    let index = SymbolIndex::build(&snapshot, &[&Go]).unwrap();
+    let changed_index = SymbolIndex::build(&changed_snapshot, &[&Go]).unwrap();
+    assert!(index.faults().is_empty(), "{:?}", index.faults());
+    assert!(
+        changed_index.faults().is_empty(),
+        "{:?}",
+        changed_index.faults()
+    );
+    for (name, differs) in [("go.F72", false), ("go.F73", true), ("go.F74", false)] {
+        let Resolution::Defined(before) = index.resolve(&symbol(name)) else {
+            panic!("{name}")
+        };
+        let Resolution::Defined(after) = changed_index.resolve(&symbol(name)) else {
+            panic!("{name}")
+        };
+        assert_eq!(
+            index.signature(&before) != changed_index.signature(&after),
+            differs,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn each_definition_on_a_shared_line_tracks_the_line() {
+    let (_temp, original) = snapshot_of(&[("p.go", "package p\nfunc A() {}; func B() {}\n")]);
+    let (_other_temp, changed) =
+        snapshot_of(&[("p.go", "package p\nfunc A() {}; func B() { println(1) }\n")]);
+    let original = SymbolIndex::build(&original, &[&Go]).unwrap();
+    let changed = SymbolIndex::build(&changed, &[&Go]).unwrap();
+    for name in ["go.A", "go.B"] {
+        let Resolution::Defined(before) = original.resolve(&symbol(name)) else {
+            panic!("{name}")
+        };
+        let Resolution::Defined(after) = changed.resolve(&symbol(name)) else {
+            panic!("{name}")
+        };
+        assert_ne!(
+            original.signature(&before),
+            changed.signature(&after),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn atomic_scope_keeps_token_order_for_other_language_implementations() {
+    struct ReverseTokens;
+    impl Language for ReverseTokens {
+        fn name(&self) -> &'static str {
+            Go.name()
+        }
+        fn recognizes(&self, path: &RelPath) -> bool {
+            Go.recognizes(path)
+        }
+        fn scan(&self, path: &RelPath, text: &str) -> hypertrial_repository::Scan {
+            Go.scan(path, text)
+        }
+        fn significant_tokens(&self, text: &str) -> Vec<hypertrial_repository::Token> {
+            let mut tokens = Go.significant_tokens(text);
+            tokens.reverse();
+            tokens
+        }
+        fn atomic_scope(&self, path: &RelPath) -> Option<Symbol> {
+            Go.atomic_scope(path)
+        }
+        fn package_identity(&self, text: &str) -> Option<String> {
+            Go.package_identity(text)
+        }
+    }
+    let (_temp, snapshot) = snapshot_of(&[("p.go", "package p\nfunc A() int {\nreturn 1\n}\n")]);
+    let normal = SymbolIndex::build(&snapshot, &[&Go]).unwrap();
+    let reversed = SymbolIndex::build(&snapshot, &[&ReverseTokens]).unwrap();
+    let Resolution::Defined(a) = normal.resolve(&symbol("go.A")) else {
+        panic!("normal")
+    };
+    let Resolution::Defined(b) = reversed.resolve(&symbol("go.A")) else {
+        panic!("reversed")
+    };
+    let expected = normal
+        .signature(&a)
+        .unwrap()
+        .lines()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    assert_eq!(reversed.signature(&b).unwrap(), expected);
+}
+
+#[test]
 fn excessive_signature_work_faults_the_package() {
     let mut source = String::from("package p\n");
     for n in 0..400 {

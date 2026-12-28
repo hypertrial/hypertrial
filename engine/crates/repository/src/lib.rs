@@ -13,6 +13,7 @@ mod change;
 mod error;
 mod git;
 mod go;
+mod go_package;
 mod index;
 mod language;
 mod lines;
@@ -27,6 +28,7 @@ pub use change::{
 pub use error::{PathRefusal, RepositoryError};
 pub use git::Repository;
 pub use go::Go;
+pub use go_package::{GoPackageError, GoPackageSelection, select_go_package};
 pub use index::{AmbiguityReason, Resolution, SymbolIndex, Unresolved};
 pub use language::{
     Binding, BindingRole, Definition, FileFault, Language, Scan, SymbolKind, Token,

@@ -240,35 +240,53 @@ impl SymbolIndex {
         self.faults.extend(scan.faults);
         if !self.faulted_paths.contains(path) {
             let tokens = language.significant_tokens(text);
-            let lines = LineIndex::new(text);
-            let owners = owners_by_line(&scan.definitions, lines.line_count());
             // Each token is written with its depth relative to the definition's first token, so the shape of a
             // block is kept and its position in the file is not.
             let mut bodies: Vec<(Option<u32>, String)> =
                 vec![(None, String::new()); scan.definitions.len()];
-            for token in &tokens {
-                if language.atomic_scope(path).is_some() {
-                    // A line may contain multiple Go declarations. Retain it for every overlapping
-                    // definition so that changing either declaration cannot go unnoticed.
-                    let line_digest = Digest::of_bytes(token.text.as_bytes());
-                    for (index, definition) in scan.definitions.iter().enumerate() {
-                        if definition.kind != SymbolKind::Module
-                            && definition.lines.start() <= token.line
-                            && token.line <= definition.lines.end()
-                        {
-                            let (base, body) = &mut bodies[index];
-                            let base = *base.get_or_insert(token.depth);
-                            let relative = i64::from(token.depth) - i64::from(base);
-                            body.push_str(&format!("{relative}|{line_digest}\n"));
-                        }
+            if language.atomic_scope(path).is_some() {
+                // Hash each token once and include it in every overlapping definition,
+                // including declarations sharing a line. Go tokens are in line order;
+                // keep support for other implementations that return them out of order.
+                let digests: Vec<_> = tokens
+                    .iter()
+                    .map(|token| Digest::of_bytes(token.text.as_bytes()))
+                    .collect();
+                let ordered = tokens.windows(2).all(|pair| pair[0].line <= pair[1].line);
+                for (index, definition) in scan.definitions.iter().enumerate() {
+                    if definition.kind == SymbolKind::Module {
+                        continue;
                     }
-                    continue;
+                    let (start, end) = if ordered {
+                        (
+                            tokens.partition_point(|token| token.line < definition.lines.start()),
+                            tokens.partition_point(|token| token.line <= definition.lines.end()),
+                        )
+                    } else {
+                        (0, tokens.len())
+                    };
+                    for (token, digest) in tokens[start..end].iter().zip(&digests[start..end]) {
+                        if token.line < definition.lines.start()
+                            || token.line > definition.lines.end()
+                        {
+                            continue;
+                        }
+                        let (base, body) = &mut bodies[index];
+                        let base = *base.get_or_insert(token.depth);
+                        let relative = i64::from(token.depth) - i64::from(base);
+                        body.push_str(&format!("{relative}|{digest}\n"));
+                    }
                 }
-                if let Some(Some(owner)) = owners.get(token.line as usize) {
-                    let (base, body) = &mut bodies[*owner];
-                    let base = *base.get_or_insert(token.depth);
-                    let relative = i64::from(token.depth) - i64::from(base);
-                    body.push_str(&format!("{relative}|{}\n", token.text));
+            } else {
+                let lines = LineIndex::new(text);
+                let owners = owners_by_line(&scan.definitions, lines.line_count());
+                for token in &tokens {
+                    if let Some(Some(owner)) = owners.get(token.line as usize) {
+                        let (base, body) = &mut bodies[*owner];
+                        let base = *base.get_or_insert(token.depth);
+                        let relative = i64::from(token.depth) - i64::from(base);
+                        body.push_str(&format!("{relative}|{}\n", token.text));
+                    }
                 }
             }
             for (definition, (_, body)) in scan.definitions.iter().zip(bodies) {
