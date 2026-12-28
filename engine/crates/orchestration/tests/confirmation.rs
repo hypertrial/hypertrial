@@ -208,6 +208,46 @@ fn minimizes_the_same_violation_and_produces_a_pinned_unreviewed_packet() {
 }
 
 #[test]
+fn removes_unrelated_setup_but_retains_subject_preconditions() {
+    let mut fixture = Fixture::new();
+    let mut rows: Vec<_> = fixture
+        .network
+        .records()
+        .map(|r| serde_json::to_value(r).unwrap())
+        .collect();
+    let check = rows
+        .iter_mut()
+        .find(|r| r["id"] == "check-full-enqueue")
+        .unwrap();
+    let steps = check["body"]["steps"].as_array_mut().unwrap();
+    let unrelated = json!({"call":{"operation":"WaitingQueue.size","args":[]},"expect":{"returns":null},"observations":[]});
+    steps.insert(1, unrelated.clone());
+    fixture.network = Network::new(
+        rows.iter()
+            .map(|r| Record::from_value(r).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    let runner = Runner::new(None);
+    let packet = confirm(&fixture.request(&runner)).unwrap();
+    let data: Value = serde_json::from_slice(packet.bytes()).unwrap();
+    let reduced = data["minimized_check"]["body"]["steps"].as_array().unwrap();
+    assert_eq!(reduced.len(), 3);
+    assert!(!reduced.contains(&unrelated));
+    assert_eq!(reduced[0]["call"]["operation"], "WaitingQueue.__init__");
+    assert_eq!(reduced[1]["call"]["args"], json!(["a"]));
+    assert_eq!(reduced[2]["call"]["args"], json!(["b"]));
+    assert_ne!(data["original_result"]["id"], data["fresh_result"]["id"]);
+    assert_eq!(
+        data["runs"].as_u64().unwrap(),
+        runner.calls.load(Ordering::SeqCst) as u64
+    );
+    let mut limited = fixture.request(&runner);
+    limited.max_runs = 2;
+    assert!(confirm(&limited).is_err());
+}
+
+#[test]
 fn refuses_incomplete_inputs_without_a_packet() {
     for faulty in [
         "runner",
@@ -288,7 +328,41 @@ fn stored_mismatch_must_match_the_fresh_run() {
         f.network = Network::new(records).unwrap();
     };
     install(&mut f, &mut stored, &log);
-    assert!(confirm_matching(&f.request(&Runner::new(None)), &stored).is_ok());
+    let packet = confirm_matching(&f.request(&Runner::new(None)), &stored).unwrap();
+    let mut data: Value = serde_json::from_slice(packet.bytes()).unwrap();
+    let member = |value: &Value, kind: &str| {
+        let mut tagged = value.clone();
+        tagged["type"] = json!(kind);
+        Record::from_value(&tagged).unwrap()
+    };
+    let Record::Check(original_check) = member(&data["original_check"], "check") else {
+        panic!()
+    };
+    let Record::Check(reduced_check) = member(&data["minimized_check"], "check") else {
+        panic!()
+    };
+    let Record::Result(original_result) = member(&data["original_result"], "result") else {
+        panic!()
+    };
+    let Record::Result(fresh_result) = member(&data["fresh_result"], "result") else {
+        panic!()
+    };
+    let Record::Claim(claim) = f.network.get(&f.claim).unwrap() else {
+        panic!()
+    };
+    let verify = |packet: &Value| {
+        hypertrial_orchestration::confirmation::verify_archived_mismatch(
+            packet,
+            claim.subject(),
+            &original_check,
+            &reduced_check,
+            &original_result,
+            &fresh_result,
+        )
+    };
+    assert!(verify(&data).is_ok());
+    data["fingerprint"]["call"]["value"] = json!("changed");
+    assert!(verify(&data).is_err());
 
     log["runs"][0]["report"]["steps"][2]["call"]["value"] = json!("different");
     install(&mut f, &mut stored, &log);

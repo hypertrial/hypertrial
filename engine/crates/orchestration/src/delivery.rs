@@ -115,7 +115,18 @@ pub fn preview(
         .iter()
         .map(|f| clone_candidate(&f.candidate))
         .collect();
-    let ranked = report.rank(week, &candidates).ok_or("invalid ranking")?;
+    let priorities = findings
+        .iter()
+        .map(|f| {
+            f.disposition
+                .priority()
+                .map(|p| (f.candidate.id, p))
+                .ok_or("missing agreed priority")
+        })
+        .collect::<std::result::Result<std::collections::BTreeMap<_, _>, _>>()?;
+    let ranked = report
+        .rank_prioritized(week, &candidates, &priorities)
+        .ok_or("invalid ranking")?;
     Ok(Delivery {
         journal,
         items: ranked.into_iter().map(item).collect(),
@@ -222,6 +233,9 @@ mod tests {
     use serde_json::json;
 
     fn disposition(verdict: Verdict) -> (Digest, Disposition) {
+        disposition_with_impact(verdict, Impact::High)
+    }
+    fn disposition_with_impact(verdict: Verdict, impact: Impact) -> (Digest, Disposition) {
         let claim = json!({"id":"claim","subject":"queue.put","statement":{"condition":"full","guarantee":"reject"}});
         let check =
             json!({"id":"check","method":"trace","body":{},"failing_control":{},"witness":{}});
@@ -238,7 +252,7 @@ mod tests {
             evidence,
             first.view_digest(),
             Verdict::CodeViolation,
-            Impact::High,
+            impact,
             "reviewed",
             "fix it",
         )
@@ -249,7 +263,7 @@ mod tests {
             evidence,
             second.view_digest(),
             verdict,
-            Impact::High,
+            impact,
             "reviewed",
             "fix it",
         )
@@ -526,5 +540,34 @@ mod tests {
         assert_eq!(next.journal, tip);
         assert!(next.items.is_empty());
         assert!(preview(d.path(), 2, 0, &all, &trust).is_err());
+    }
+    #[test]
+    fn agreed_impact_breaks_rank_ties_before_digest() {
+        let dir = dir();
+        let (high_packet, high) = disposition_with_impact(Verdict::CodeViolation, Impact::Critical);
+        let (low_packet, low) = disposition_with_impact(Verdict::CodeViolation, Impact::Low);
+        let failure = result("failure");
+        let fresh = result("fresh");
+        let mut critical = finding(high_packet, &high, &failure, &fresh, 1);
+        let mut minor = finding(low_packet, &low, &failure, &fresh, 2);
+        let a = critical.candidate.id;
+        let b = minor.candidate.id;
+        critical.candidate.id = a.max(b);
+        minor.candidate.id = a.min(b);
+        let expected = critical.candidate.id;
+        let ranked = preview(
+            dir.path(),
+            1,
+            1,
+            &[minor, critical],
+            &Trust {
+                findings: true,
+                events: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(ranked.items[0].finding, expected);
+        assert!(!ranked.items[0].deferred);
+        assert!(ranked.items[1].deferred);
     }
 }

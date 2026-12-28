@@ -13,6 +13,14 @@ fn clean(kind: Category) -> History {
     for i in 0..20 {
         assert!(history.shown(pin(i), kind, 1));
         assert!(history.answer(pin(i), Answer::Fix, 2));
+        assert!(history.audit_shadow(
+            ShadowAudit {
+                finding: pin(i),
+                evidence: pin(1000 + i),
+                false_block: false
+            },
+            |category, audit| category == kind && audit.finding == pin(i)
+        ));
     }
     history
 }
@@ -78,7 +86,12 @@ proptest! {
             check:pin(50),previous:prior.then_some((pin(50),&previous)),
             failure:&failed,fresh:&fresh,same_violation:matching,minimized:pin(40),
             reviews:[assessment(80,blind),assessment(if independent {81}else{80},false)],suggested_fix:"Restore the capacity guard"};
-        if !has_room {history.shown(pin(42),kind,2);}
+        if !has_room {
+            prop_assert!(history.shown(pin(42),kind,2));
+            let audit = ShadowAudit {finding:pin(42),evidence:pin(1042),false_block:false};
+            prop_assert!(history.audit_shadow(audit,|category,_|category == kind));
+        }
+        prop_assert!(history.metrics(kind).earned);
         let output=rank(&history,2,1,&[candidate]).unwrap();
         prop_assert_eq!(output.iter().any(|p|p.would_block),
             personal && prior && has_room && blind && independent && witness && code && matching && applicable);
@@ -151,4 +164,42 @@ fn a_model_result_or_a_disagreement_cannot_be_a_confirmed_implementation_failure
     mismatch.artifact = Artifact::Executable;
     candidate.previous = Some((pin(5), &mismatch));
     assert!(!rank(&history, 2, 1, &[candidate]).unwrap()[0].would_block);
+}
+
+#[test]
+fn false_blocks_outlive_the_answer_window_and_missing_audits_cannot_be_silence() {
+    let kind = Category::BreaksApprovedClaim;
+    let mut history = clean(kind);
+    assert!(history.shown(pin(80), kind, 2));
+    assert!(!history.metrics(kind).earned);
+    assert_eq!(history.metrics(kind).ignored, 1);
+    let adverse = ShadowAudit {
+        finding: pin(80),
+        evidence: pin(1080),
+        false_block: true,
+    };
+    assert!(history.audit_shadow(adverse, |_, _| true));
+    assert!(!history.audit_shadow(
+        ShadowAudit {
+            false_block: false,
+            ..adverse
+        },
+        |_, _| true
+    ));
+    for n in 81..=100 {
+        assert!(history.shown(pin(n), kind, 3));
+        assert!(history.answer(pin(n), Answer::Fix, 1));
+        assert!(history.audit_shadow(
+            ShadowAudit {
+                finding: pin(n),
+                evidence: pin(n + 1000),
+                false_block: false
+            },
+            |_, _| true
+        ));
+    }
+    let metrics = history.metrics(kind);
+    assert_eq!(metrics.unaudited, 0);
+    assert_eq!(metrics.false_blocks, 1);
+    assert!(!metrics.earned);
 }

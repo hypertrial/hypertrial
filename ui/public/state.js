@@ -1,11 +1,29 @@
 export const format = "hypertrial-review/1";
 export const screens = ["Change review", "Decision inbox", "Claim detail", "Trusted base", "Settings", "Ledger"];
+/** A malformed policy must never enable an owner action. */
+export function validSettings(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value))
+        return false;
+    const settings = value;
+    const integer = (v, min, max) => typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max;
+    const transfers = settings.transfers;
+    if (!transfers || typeof transfers !== "object" || Array.isArray(transfers))
+        return false;
+    const sources = transfers;
+    return typeof settings.tip === "string" && /^[a-f0-9]{64}$/.test(settings.tip) &&
+        integer(settings.week, 0, Number.MAX_SAFE_INTEGER) &&
+        integer(settings.weekly_limit, 1, 1000) && integer(settings.next_weekly_limit, 1, 1000) &&
+        integer(settings.fast_seconds, 1, 86400) && typeof settings.nightly === "boolean" &&
+        integer(settings.used, 0, Number.MAX_SAFE_INTEGER) && integer(settings.registered_projects, 0, Number.MAX_SAFE_INTEGER) &&
+        typeof sources.anthropic === "string" && typeof sources.openai === "string";
+}
 /** Refuse ambiguous feedback before offering a personal action. */
 export function validFeedback(value) {
     if (!value || typeof value !== "object" || Array.isArray(value))
         return false;
     const f = value;
     if ((f.history_complete !== undefined && typeof f.history_complete !== "boolean") ||
+        (f.approved_break_disabled !== undefined && typeof f.approved_break_disabled !== "boolean") ||
         (f.behavior_changed_disabled !== undefined && typeof f.behavior_changed_disabled !== "boolean"))
         return false;
     const digest = (v) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);

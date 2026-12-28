@@ -90,7 +90,7 @@ impl CheckRunner for FailAfter<'_> {
 
 // Two stated claims share the stable README source. The code can change without
 // silently losing the independent requirement. These are test-only replies.
-fn supported_model() -> FakeModel {
+fn supported_model(two_cases: bool) -> FakeModel {
     let model = FakeModel::new();
     let mut stated = stated_reply();
     stated["claims"].as_array_mut().unwrap().push(json!({
@@ -125,10 +125,57 @@ fn supported_model() -> FakeModel {
         ok(
             "call-fidelity-2",
             3_000,
-            fidelity_reply(&["part_of_claim", "stronger"], true),
+            fidelity_reply(
+                &[
+                    "part_of_claim",
+                    if two_cases {
+                        "part_of_claim"
+                    } else {
+                        "stronger"
+                    },
+                ],
+                true,
+            ),
         ),
     );
-    model.script("checks", ok("call-checks", 5_000, enqueue_reply()));
+    let mut checks = enqueue_reply();
+    if two_cases {
+        // A silent rejection returns None without inserting. The ordinary
+        // control checks only the return value, so that defect would make it
+        // pass. Require the deliberately wrong insertion as well.
+        let mut control = enqueue_control();
+        control["steps"][2]["observations"] = size(2);
+        checks["checks"][0]["failing_control"] = json!(control.to_string());
+        // Exercise a distinct size-preservation failure at a different capacity.
+        let prefix = || {
+            vec![
+                step(INIT, json!([2]), returns(Value::Null), json!([])),
+                step(ENQUEUE, json!(["first"]), returns(Value::Null), size(1)),
+                step(ENQUEUE, json!(["second"]), returns(Value::Null), size(2)),
+            ]
+        };
+        let mut body = prefix();
+        body.push(step(
+            ENQUEUE,
+            json!(["third"]),
+            raises("waiting_queue.QueueFull"),
+            size(2),
+        ));
+        let mut control = prefix();
+        control.push(step(
+            ENQUEUE,
+            json!(["third"]),
+            returns(Value::Null),
+            json!([]),
+        ));
+        checks["checks"].as_array_mut().unwrap().push(check_item(
+            2,
+            trace(body),
+            trace(control),
+            trace(prefix()),
+        ));
+    }
+    model.script("checks", ok("call-checks", 5_000, checks));
     model
 }
 
@@ -138,6 +185,11 @@ fn supported_model() -> FakeModel {
 fn vm_history_has_real_checks_empty_commits_regression_and_resume() {
     let image = std::env::var("HYPERTRIAL_ADAPTERS_TEST_IMAGE").expect("pinned image");
     let supported = std::env::var_os("HYPERTRIAL_SUPPORTED_SCENARIO").is_some();
+    let two_cases = std::env::var_os("HYPERTRIAL_SYNTHETIC_TWO_CASES").is_some();
+    assert!(
+        !two_cases || supported,
+        "two-case fixture requires supported scenario"
+    );
     let output = PathBuf::from(std::env::var_os("DEMO_OUT").expect("new output path"));
     fs::create_dir(&output).expect("DEMO_OUT must not already exist");
     let fx = Fixture::new(&[(
@@ -161,7 +213,7 @@ class QueueTests(unittest.TestCase):
         work: fx.scratch.clone(),
     };
     let model = if supported {
-        supported_model()
+        supported_model(two_cases)
     } else {
         happy_model()
     };
@@ -196,10 +248,20 @@ class QueueTests(unittest.TestCase):
     let original_readme = fs::read(&readme).unwrap();
     for n in 1..=7 {
         match n {
+            3 if two_cases => replace(
+                &code,
+                "raise QueueFull(item)",
+                "if self.capacity == 1:\n                return None\n            self._items.append(item)\n            raise QueueFull(item)",
+            ),
             3 => replace(
                 &code,
                 "raise QueueFull(item)",
                 "self._items.append(item)\n            raise QueueFull(item)",
+            ),
+            4 if two_cases => replace(
+                &code,
+                "if self.capacity == 1:\n                return None\n            self._items.append(item)\n            raise QueueFull(item)",
+                "raise QueueFull(item)",
             ),
             4 => replace(
                 &code,
@@ -346,7 +408,7 @@ class QueueTests(unittest.TestCase):
     fs::write(
         output.join("scenario.json"),
         serde_json::to_vec_pretty(&json!({
-            "synthetic":true,"supported_regression":supported,"defect_revision":3,
+            "synthetic":true,"supported_regression":supported,"two_cases":two_cases,"defect_revision":3,
             "missing_source_revision": if supported { Some(5) } else { None },
             "restored_source_revision": if supported { Some(6) } else { None }
         }))
@@ -391,7 +453,7 @@ fn supported_history_keeps_documentation_until_it_is_removed() {
     let repo = Repository::open(&fx.repo).unwrap();
     let nonces = FixtureNonces::default();
     let runner = Runner::default();
-    let model = supported_model();
+    let model = supported_model(false);
     let built = build(&BuildInput {
         repo: &fx.repo,
         revision: &fx.revision,

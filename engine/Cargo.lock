@@ -425,6 +425,7 @@ dependencies = [
  "hypertrial-decision",
  "hypertrial-model",
  "hypertrial-orchestration",
+ "hypertrial-publication",
  "hypertrial-repository",
  "hypertrial-runner",
  "serde",

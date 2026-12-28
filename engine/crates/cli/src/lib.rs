@@ -74,6 +74,10 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     if args.first().is_some_and(|a| {
         a == "api"
             || a == "present"
+            || a == "discover-review"
+            || a == "register-review"
+            || a == "reconcile-feedback"
+            || a == "prepare-report"
             || a == "reenable-feedback"
             || a == "reproduce"
             || a == "review-stage"

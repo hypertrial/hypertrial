@@ -157,10 +157,36 @@ def main():
     else:
         assert "missing_sources" in bug["holds"]
     assert all(not c["personal_approval"] for c in bug["data"]["claims"].values())
-    finding = next(
-        f for f in bug["data"]["findings"] if f["kind"] == "behavior_changed" and f["checks"]
-    )
-    claim, check = finding["claim"], finding["checks"][0]
+    two_cases = scenario.get("two_cases", False)
+    pairs = [
+        (finding["claim"], item)
+        for finding in bug["data"]["findings"]
+        if finding["kind"] == "behavior_changed"
+        for item in finding["checks"]
+    ]
+    if two_cases:
+        # Bind fixes and priorities to the actual checks, independent of finding order.
+        assert len(pairs) == len(set(pairs)) == 2, pairs
+        by_capacity = {}
+        for candidate_claim, candidate_check in pairs:
+            records = api(3, "get_evidence", claim=candidate_claim)["data"]["records"]
+            steps = records[candidate_check]["body"]["steps"]
+            capacity = steps[0]["call"]["args"]
+            assert capacity in ([1], [2]), capacity
+            capacity = capacity[0]
+            assert capacity not in by_capacity and len(steps) == capacity + 2
+            assert steps[0]["call"]["operation"] == "WaitingQueue.__init__"
+            assert all(step["call"]["operation"] == "WaitingQueue.enqueue" for step in steps[1:])
+            assert steps[-1]["expect"] == {"raises": "waiting_queue.QueueFull"}
+            assert steps[-1]["observations"] == [{"name": "WaitingQueue.size", "value": capacity}]
+            by_capacity[capacity] = (candidate_claim, candidate_check)
+        assert set(by_capacity) == {1, 2}
+        claim, check = by_capacity[1]
+        other_claim, other_check = by_capacity[2]
+        checked_pairs = [by_capacity[1], by_capacity[2]]
+    else:
+        claim, check = pairs[0]
+        checked_pairs = [(claim, check)]
     print("PASS empty commits, wrong pins, missing source and held approval", flush=True)
 
     good_test = execute(
@@ -197,21 +223,23 @@ def main():
         timeout=600,
     )
     assert sweep["status"] == "advisory" and sweep["permitted_to_block"] is False
-    selected = [row for row in sweep["observations"] if row["check"] == check]
-    assert len(selected) == 1 and selected[0]["result"]["outcome"] == "failed"
     repaired = execute(
         ["sweep", *scope(4), "--image", args.image, "--tier", "deep", "--max-runs", "192"],
         timeout=600,
     )
     assert repaired["status"] == "advisory" and repaired["permitted_to_block"] is False
-    matching = [row for row in repaired["observations"] if row["check"] == check]
-    assert len(matching) == 1 and matching[0]["result"]["outcome"] == "passed"
-    assert not any(
-        item["kind"] == "behavior_changed"
-        and item.get("claim") == claim
-        and check in item.get("checks", [])
-        for item in api(4)["data"]["findings"]
-    )
+    repaired_findings = api(4)["data"]["findings"]
+    for checked_claim, checked_check in checked_pairs:
+        selected = [row for row in sweep["observations"] if row["check"] == checked_check]
+        assert len(selected) == 1 and selected[0]["result"]["outcome"] == "failed"
+        matching = [row for row in repaired["observations"] if row["check"] == checked_check]
+        assert len(matching) == 1 and matching[0]["result"]["outcome"] == "passed"
+        assert not any(
+            item["kind"] == "behavior_changed"
+            and item.get("claim") == checked_claim
+            and checked_check in item.get("checks", [])
+            for item in repaired_findings
+        )
     print("PASS agent-drafted checks ran against the changed commit", flush=True)
 
     def triage(i, c, k):
@@ -244,41 +272,99 @@ def main():
     disagreement = output / "disagreement"
     shutil.copytree(case, disagreement)
 
-    def stage(path, operation, payload=None, final=None):
-        command = ["review-stage", operation, path, case_pin]
+    def stage(path, operation, payload=None, final=None, *, pin=case_pin):
+        command = ["review-stage", operation, path, pin]
         if final is not None:
             command.append(final)
         return execute(command, payload)
 
-    def submit(path, stage_view, reviewer, verdict, blind=False):
+    def submit(
+        path,
+        stage_view,
+        reviewer,
+        verdict,
+        blind=False,
+        *,
+        pin=case_pin,
+        impact="moderate",
+        fix="Restore the capacity guard",
+    ):
         payload = dict(
             reviewer=reviewer,
             evidence=stage_view["evidence"],
             view=stage_view["view_sha256"],
             verdict=verdict,
-            impact="moderate",
+            impact=impact,
             reasoning="Synthetic isolated assessment",
-            suggested_fix="Restore the capacity guard",
+            suggested_fix=fix,
         )
         if blind:
             payload["blind_attested"] = True
-        return stage(path, "record", payload)
+        return stage(path, "record", payload, pin=pin)
 
-    def finish(path, second_verdict):
-        first_view = stage(path, "show")
+    def finish(
+        path, second_verdict, *, pin=case_pin, impact="moderate", fix="Restore the capacity guard"
+    ):
+        first_view = stage(path, "show", pin=pin)
         assert first_view["stage"] == "first" and "first_review" not in first_view["view"]
-        second_view = submit(path, first_view, "synthetic-reviewer-1", "code_violation", True)
+        second_view = submit(
+            path,
+            first_view,
+            "synthetic-reviewer-1",
+            "code_violation",
+            True,
+            pin=pin,
+            impact=impact,
+            fix=fix,
+        )
         assert second_view["stage"] == "second" and "first_review" in second_view["view"]
         # A restarted coordinator recovers the identical pinned view.
-        assert stage(path, "show") == second_view
-        final = submit(path, second_view, "synthetic-reviewer-2", second_verdict)
+        assert stage(path, "show", pin=pin) == second_view
+        final = submit(
+            path,
+            second_view,
+            "synthetic-reviewer-2",
+            second_verdict,
+            pin=pin,
+            impact=impact,
+            fix=fix,
+        )
         assert final["stage"] == "complete" and final["permitted_to_block"] is False
-        verified = stage(path, "verify", final=final["final_sha256"])
+        verified = stage(path, "verify", final=final["final_sha256"], pin=pin)
         assert verified["final_sha256"] == final["final_sha256"]
         return final
 
     confirmed = finish(case, "code_violation")
     held = finish(disagreement, "harness_or_mapping")
+    second_receipt = None
+    second_confirmed = None
+    if two_cases:
+        second_case = output / "second-case"
+        second_receipt = execute(
+            [
+                "reproduce",
+                *scope(3),
+                "--image",
+                args.image,
+                "--max-runs",
+                "24",
+                "--review-dir",
+                second_case,
+            ],
+            triage(3, other_claim, other_check),
+            timeout=600,
+        )
+        assert second_receipt["status"] == "awaiting_blind_review"
+        second_confirmed = finish(
+            second_case,
+            "code_violation",
+            pin=second_receipt["case_sha256"],
+            impact="low",
+            fix="Restore the full queue size",
+        )
+        assert second_confirmed["scope"]["holds"] == []
+        assert second_confirmed["disposition"]["eligible_for_owner_review"] is True
+        assert second_confirmed["disposition"]["priority"] == 4
     assert confirmed["disposition"]["eligible_for_owner_review"] is True
     assert confirmed["disposition"]["priority"] == 3
     assert held["disposition"]["hold"] is not None and held["disposition"]["priority"] is None
@@ -330,6 +416,14 @@ def main():
         permitted_to_block=False,
         permitted_to_publish=False,
     )
+    if two_cases:
+        manifest["second_case"] = dict(
+            claim=other_claim,
+            check=other_check,
+            case_sha256=second_receipt["case_sha256"],
+            final_sha256=second_confirmed["final_sha256"],
+            packet_sha256=second_receipt["packet_sha256"],
+        )
     (output / "synthetic-review.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(
         "PASS reproduction, blind review, independent-view pins, disagreement hold and unchanged store",

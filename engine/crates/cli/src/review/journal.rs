@@ -248,7 +248,11 @@ pub(super) fn record(
     req: &Request,
     owner: Option<&str>,
 ) -> Result<()> {
-    record_with(scope, review, req, owner, super::confirmation::require)
+    record_with(scope, review, req, owner, |scope, req, statement, actor| {
+        let pin = super::confirmation::require(scope, req, statement, actor)?;
+        scope.revalidate()?;
+        Ok(pin)
+    })
 }
 
 fn record_with(
@@ -374,8 +378,10 @@ mod tests {
         let mut req = Request {
             format: super::super::FORMAT.into(),
             operation: Operation::Approve,
+            allow_held_feedback: false,
             proof_policy: None,
             feedback: None,
+            settings: None,
             claim: Some("claim".into()),
             reason: Some("Synthetic test".into()),
             expected_log: Some(read(&scope, &view.history).unwrap().digest.to_string()),

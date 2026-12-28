@@ -164,6 +164,14 @@ fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
+/// Refuse a writable path that overlaps the source, including resolved aliases.
+pub(crate) fn reject_source_overlap(path: &Path, source: &Path) -> io::Result<()> {
+    if overlaps(&resolve(path)?, &source.canonicalize()?) {
+        return Err(io::Error::other("writable path overlaps target source"));
+    }
+    Ok(())
+}
+
 /// The directory of a target's scratch: exports and check work directories, outside the store's files.
 fn scratch_dir(state: &Path, target: &str) -> PathBuf {
     state.join("scratch").join(target)

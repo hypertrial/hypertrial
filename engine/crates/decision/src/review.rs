@@ -43,11 +43,25 @@ pub enum Answer {
     NotUseful,
 }
 
+/// A separate assessment of the consequences of a hypothetical block.
+/// The evidence digest must bind the finding, scope and outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShadowAudit {
+    /// The exact previously presented occurrence.
+    pub finding: Digest,
+    /// Independently retained evidence for this particular judgment.
+    pub evidence: Digest,
+    /// Whether this block would have been incorrect.
+    pub false_block: bool,
+}
+
 /// Aggregates persisted by replaying an ordered, owner-specific event stream.
 #[derive(Default, Debug)]
 pub struct History {
     presented: BTreeMap<Digest, (Category, u64)>,
     answered: BTreeSet<Digest>,
+    audited: BTreeSet<Digest>,
+    audit_evidence: BTreeSet<Digest>,
     categories: BTreeMap<Category, Track>,
     weeks: BTreeMap<u64, usize>,
     seconds: u64,
@@ -57,6 +71,8 @@ pub struct History {
 struct Track {
     generation: u64,
     answers: VecDeque<Answer>,
+    unaudited: usize,
+    false_blocks: usize,
     off: bool,
     total: usize,
     fixed: usize,
@@ -76,7 +92,11 @@ pub struct Metrics {
     pub ignored: usize,
     /// Paused by the noise threshold.
     pub disabled: bool,
-    /// Enough clean responses to consider shadow blocking.
+    /// Current category presentations without an independently audited outcome.
+    pub unaudited: usize,
+    /// Incorrect shadow blocks since the most recent category reactivation.
+    pub false_blocks: usize,
+    /// Enough clean responses and audited outcomes to consider shadow blocking.
     pub earned: bool,
 }
 
@@ -89,7 +109,9 @@ impl History {
         }
         let generation = self.categories.entry(kind).or_default().generation;
         self.presented.insert(id, (kind, generation));
-        self.categories.entry(kind).or_default().total += 1;
+        let track = self.categories.entry(kind).or_default();
+        track.total += 1;
+        track.unaudited += 1;
         *self.weeks.entry(week).or_default() += 1;
         true
     }
@@ -124,6 +146,32 @@ impl History {
         }
         true
     }
+    /// Apply one authenticated outcome. The caller must independently verify
+    /// the binding and the judgment. Neither a Fix nor silence supplies it.
+    pub fn audit_shadow(
+        &mut self,
+        audit: ShadowAudit,
+        verify: impl FnOnce(Category, &ShadowAudit) -> bool,
+    ) -> bool {
+        let Some(&(category, generation)) = self.presented.get(&audit.finding) else {
+            return false;
+        };
+        if self.audited.contains(&audit.finding)
+            || self.audit_evidence.contains(&audit.evidence)
+            || !verify(category, &audit)
+        {
+            return false;
+        }
+        self.audited.insert(audit.finding);
+        self.audit_evidence.insert(audit.evidence);
+        let track = self.categories.entry(category).or_default();
+        if generation == track.generation {
+            track.unaudited -= 1;
+            track.false_blocks += usize::from(audit.false_block);
+        }
+        true
+    }
+
     /// Replay an explicit re-enable after a category revision. A fresh record
     /// of usefulness must be earned. Lifetime action counts remain available.
     pub fn reenable(&mut self, kind: Category) {
@@ -132,6 +180,8 @@ impl History {
         {
             t.off = false;
             t.answers.clear();
+            t.unaudited = 0;
+            t.false_blocks = 0;
             t.generation = t.generation.saturating_add(1);
         }
     }
@@ -150,7 +200,13 @@ impl History {
             fixes: t.fixed,
             ignored: t.total - t.answered,
             disabled: t.off,
-            earned: !t.off && t.answers.len() == 20 && t.answers.iter().all(|a| *a == Answer::Fix),
+            unaudited: t.unaudited,
+            false_blocks: t.false_blocks,
+            earned: !t.off
+                && t.unaudited == 0
+                && t.false_blocks == 0
+                && t.answers.len() == 20
+                && t.answers.iter().all(|a| *a == Answer::Fix),
         }
     }
 }
@@ -240,10 +296,9 @@ impl Candidate<'_> {
             && !self.suggested_fix.trim().is_empty()
     }
 
-    fn eligible(&self, metrics: Metrics) -> bool {
+    fn approved_break(&self) -> bool {
         self.category == Category::BreaksApprovedClaim
             && self.authority == Authority::Personal
-            && metrics.earned
             && self.previous.is_some_and(|(check, r)| {
                 check == self.check
                     && r.common.revision != self.failure.common.revision
@@ -273,6 +328,25 @@ pub fn rank(
     weekly_limit: usize,
     items: &[Candidate<'_>],
 ) -> Option<Vec<Preview>> {
+    rank_prioritized(history, week, weekly_limit, items, &BTreeMap::new())
+}
+
+/// Rank with independently verified priority values from 1 (highest) to 4.
+/// An empty map preserves the original ranking. A nonempty map must cover the queue exactly.
+pub fn rank_prioritized(
+    history: &History,
+    week: u64,
+    weekly_limit: usize,
+    items: &[Candidate<'_>],
+    priorities: &BTreeMap<Digest, u8>,
+) -> Option<Vec<Preview>> {
+    if !priorities.is_empty()
+        && (priorities.len() != items.len()
+            || priorities.values().any(|p| !(1..=4).contains(p))
+            || items.iter().any(|item| !priorities.contains_key(&item.id)))
+    {
+        return None;
+    }
     let mut ids = BTreeSet::new();
     let mut sorted = Vec::new();
     for c in items {
@@ -283,12 +357,18 @@ pub fn rank(
         if m.disabled || history.presented.contains_key(&c.id) || !c.confirmed() {
             continue;
         }
-        sorted.push((c.eligible(m), m, c.id));
+        sorted.push((
+            c.approved_break(),
+            m,
+            *priorities.get(&c.id).unwrap_or(&4),
+            c.id,
+        ));
     }
-    sorted.sort_by(|(a, x, i), (b, y, j)| {
+    sorted.sort_by(|(a, x, p, i), (b, y, q, j)| {
         let left = (x.fixes as u128) * (y.answered.max(1) as u128);
         let right = (y.fixes as u128) * (x.answered.max(1) as u128);
         b.cmp(a)
+            .then_with(|| p.cmp(q))
             .then_with(|| right.cmp(&left))
             .then_with(|| i.cmp(j))
     });
@@ -297,11 +377,11 @@ pub fn rank(
         sorted
             .into_iter()
             .enumerate()
-            .map(|(i, (eligible, _, id))| Preview {
+            .map(|(i, (approved_break, metrics, _, id))| Preview {
                 id,
                 rank: i + 1,
                 deferred: i >= left,
-                would_block: eligible && i < left,
+                would_block: approved_break && metrics.earned && i < left,
             })
             .collect(),
     )

@@ -1,0 +1,463 @@
+//! Local assessments have no personal or independent-review authority.
+use super::{Digest, Result, Scope, Store, Value, case_dirs, dossier, graph::Review, inbox, json};
+use serde::Deserialize;
+use std::{
+    ffi::OsString,
+    fs::File,
+    io::{self, Read},
+    path::Path,
+};
+
+const ASSESSMENT: &str = "local-assessment.json";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Assessment {
+    format: String,
+    case: String,
+    packet: String,
+    revision: String,
+    author_session: String,
+    reviewer_session: String,
+    verdict: String,
+    independence_declared: bool,
+}
+
+fn session(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b':'))
+}
+
+fn validate_assessment(bytes: &[u8], case: Digest, header: &Value, scope: &Scope) -> Result<()> {
+    let a: Assessment = serde_json::from_slice(bytes)?;
+    if a.format != "hypertrial-local-assessment/1"
+        || a.case != case.to_string()
+        || header["packet"] != a.packet
+        || a.revision != scope.revision.as_str()
+        || !session(&a.author_session)
+        || !session(&a.reviewer_session)
+        || a.author_session.eq_ignore_ascii_case(&a.reviewer_session)
+        || a.verdict != "code_violation"
+        || !a.independence_declared
+    {
+        return Err("invalid local assessment or changed scope".into());
+    }
+    Ok(())
+}
+
+fn reviewed(
+    case: Digest,
+    scope: &Scope,
+    header: &Value,
+    claim: &hypertrial_contracts::Claim,
+    check: &hypertrial_contracts::Check,
+    bytes: &[u8],
+) -> Result<Value> {
+    validate_assessment(bytes, case, header, scope)?;
+    Ok(json!({
+        "format":"hypertrial-local-finding/1",
+        "case_sha256":case,
+        "assessment_sha256":Digest::of_bytes(bytes),
+        "claim":claim.common.id,
+        "check":check.common.id,
+        "summary":"A fresh reproduction, passing witness and failing control matched the stored code failure.",
+        "status":"reproduced_local_finding",
+        "reviewer_independence":"declared_unverified",
+        "independently_confirmed":false,
+        "permitted_to_block":false,
+        "permitted_to_publish":false,
+        "owner_approved":false,
+    }))
+}
+
+// Keep every case locked while the inventory is checked. A second case for
+// the same occurrence is ambiguous even if its assessment is not yet complete.
+fn inventory(
+    scope: &Scope,
+    store: &Store,
+    review: &Review,
+    proposed: Option<(&Path, Digest, &[u8])>,
+) -> Result<Value> {
+    let (dirs, _inventory) = case_dirs(scope)?;
+    if proposed.is_some_and(|(path, _, _)| !dirs.iter().any(|dir| dir == path)) {
+        return Err("case is outside the current local inventory".into());
+    }
+    let mut guards = Vec::new();
+    for dir in &dirs {
+        let lock = File::open(dir)?;
+        if proposed.is_some_and(|(path, _, _)| path == dir) {
+            lock.try_lock()?;
+        } else {
+            lock.try_lock_shared()?;
+        }
+        guards.push(lock);
+    }
+    let mut findings = Vec::new();
+    let mut context = None;
+    let mut keys_guard = None;
+    let mut keys = None;
+    let mut occurrences = std::collections::BTreeSet::new();
+    let mut cases = std::collections::BTreeSet::new();
+    for dir in &dirs {
+        let header_bytes = dossier::read(dir, "case.json", dossier::MAX_REVIEW)?
+            .ok_or("incomplete case inventory")?;
+        let case = Digest::of_bytes(&header_bytes);
+        if !cases.insert(case.to_string()) {
+            return Err("duplicate review case".into());
+        }
+        let (header, packet) = dossier::local_case_locked(dir, case)?;
+        let context = match &context {
+            Some(context) => context,
+            None => context.insert(inbox::PacketContext::new(scope, store)?),
+        };
+        let (claim, check, _, _, _) =
+            inbox::validate_packet(scope, context, review, &header, &packet)?;
+        if !occurrences.insert((claim.common.id.to_string(), check.common.id.to_string())) {
+            return Err("ambiguous cases for the same occurrence".into());
+        }
+        let first = dossier::read(dir, "first.json", dossier::MAX_REVIEW)?;
+        let second = dossier::read(dir, "second.json", dossier::MAX_REVIEW)?;
+        let assessment = match proposed {
+            Some((path, expected, bytes)) if path == dir => {
+                if expected != case {
+                    return Err("review case pin changed".into());
+                }
+                if dossier::read(dir, ASSESSMENT, dossier::MAX_REVIEW)?.is_some() {
+                    return Err("local assessment already recorded".into());
+                }
+                Some(bytes.to_vec())
+            }
+            _ => dossier::read(dir, ASSESSMENT, dossier::MAX_REVIEW)?,
+        };
+        if first.is_some() || second.is_some() {
+            if first.is_none() || second.is_none() {
+                return Err("signed review in progress or local assessment conflicts".into());
+            }
+            if let Some(assessment) = assessment {
+                if proposed.is_some_and(|(path, _, _)| path == dir) {
+                    return Err("signed review already exists".into());
+                }
+                validate_assessment(&assessment, case, &header, scope)?;
+                if keys.is_none() {
+                    let owner = inbox::registry::owner_path(&scope.state)?;
+                    let state = owner.parent().ok_or("missing owner state")?;
+                    let guard = File::open(state)?;
+                    guard.try_lock_shared()?;
+                    keys = Some(super::reviewer_keys::load(state)?);
+                    keys_guard = Some(guard);
+                }
+                let keys = keys.as_ref().ok_or("missing reviewer keys")?;
+                let disposition = dossier::disposition_signed_locked(dir, case, keys)?;
+                if !disposition.eligible_for_owner_review() {
+                    return Err("signed reviews disagree or remain held".into());
+                }
+            }
+            continue;
+        }
+        if let Some(assessment) = assessment {
+            findings.push(reviewed(case, scope, &header, &claim, &check, &assessment)?);
+        }
+    }
+    if case_dirs(scope)?.0 != dirs {
+        return Err("case inventory changed during validation".into());
+    }
+    if let Some((dir, _, bytes)) = proposed {
+        scope.revalidate()?;
+        dossier::write_once(dir, ASSESSMENT, bytes)?;
+    }
+    drop(guards);
+    drop(keys_guard);
+    Ok(json!(findings))
+}
+
+pub(super) fn projection(scope: &Scope, store: &Store, review: &Review) -> Result<Value> {
+    inventory(scope, store, review, None)
+}
+
+pub(super) fn assess(args: &[OsString]) -> Result<()> {
+    let [
+        _,
+        _,
+        dir,
+        case,
+        state,
+        target,
+        revision,
+        network,
+        kind,
+        source,
+    ] = args
+    else {
+        return Err("expected review-stage assess-local CASE_DIRECTORY CASE_SHA256 STATE TARGET REVISION NETWORK --repo|--snapshot PATH".into());
+    };
+    let case = Digest::from_hex(case.to_str().ok_or("invalid case digest")?)?;
+    let scope = Scope::parse(&[
+        "api".into(),
+        state.clone(),
+        target.clone(),
+        revision.clone(),
+        network.clone(),
+        kind.clone(),
+        source.clone(),
+    ])?;
+    let mut bytes = Vec::new();
+    io::stdin()
+        .take(dossier::MAX_REVIEW + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > dossier::MAX_REVIEW {
+        return Err("assessment too large".into());
+    }
+    let result = assess_bytes(&scope, Path::new(dir), case, &bytes)?;
+    println!("{result}");
+    Ok(())
+}
+
+fn assess_bytes(scope: &Scope, dir: &Path, case: Digest, bytes: &[u8]) -> Result<Value> {
+    let absolute = std::path::absolute(dir)?;
+    let dir = absolute.canonicalize()?;
+    if dir != absolute {
+        return Err("case path must not use aliases".into());
+    }
+    if !case_dirs(scope)?.0.contains(&dir) {
+        return Err("case is outside the current local inventory".into());
+    }
+    let store = scope.pinned()?;
+    let review = scope.load(&store)?;
+    let mut findings = inventory(scope, &store, &review, Some((&dir, case, bytes)))?;
+    let rows = findings.as_array_mut().ok_or("invalid findings")?;
+    let selected = rows
+        .iter()
+        .position(|row| row["case_sha256"] == case.to_string())
+        .ok_or("local finding missing")?;
+    Ok(rows.remove(selected))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires the stored synthetic two-case trial"]
+    fn synthetic_reproduction_is_bound_to_the_review_and_assessment() -> Result<()> {
+        use std::{fs, os::unix::fs::DirBuilderExt};
+
+        let trial = std::path::PathBuf::from(
+            std::env::var_os("HYPERTRIAL_SYNTHETIC_TRIAL").ok_or("missing synthetic trial")?,
+        );
+        let receipt: Value =
+            serde_json::from_slice(&fs::read(trial.join("synthetic-review.json"))?)?;
+        let revision = receipt["revision"].as_str().ok_or("revision")?;
+        let tmp = tempfile::tempdir()?;
+        let state = trial.join("history/state").canonicalize()?;
+        let source = trial.join("history/trees").join(revision).canonicalize()?;
+        // A separate state is used so case discovery cannot affect the retained fixture.
+        fn copy(src: &Path, dst: &Path) -> Result<()> {
+            fs::DirBuilder::new().mode(0o700).create(dst)?;
+            for entry in fs::read_dir(src)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    copy(&entry.path(), &dst.join(entry.file_name()))?;
+                } else if entry.file_type()?.is_file() {
+                    fs::copy(entry.path(), dst.join(entry.file_name()))?;
+                } else {
+                    return Err("unexpected fixture link".into());
+                }
+            }
+            Ok(())
+        }
+        let state_copy = tmp.path().join("state");
+        copy(&state, &state_copy)?;
+        let scope = Scope::parse(&[
+            "api".into(),
+            state_copy.into(),
+            receipt["target"].as_str().ok_or("target")?.into(),
+            revision.into(),
+            receipt["network"].as_str().ok_or("network")?.into(),
+            "--snapshot".into(),
+            source.into(),
+        ])?;
+        let dir = tmp
+            .path()
+            .join("state.hypertrial-cases")
+            .join(&scope.target)
+            .join(revision)
+            .join("case");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        for name in ["case.json", "packet.json", "blind.json"] {
+            fs::copy(trial.join("case").join(name), dir.join(name))?;
+        }
+        let case = Digest::from_hex(receipt["case_sha256"].as_str().ok_or("case")?)?;
+        let packet = Digest::from_hex(receipt["packet_sha256"].as_str().ok_or("packet")?)?;
+        let store = scope.pinned()?;
+        let review = scope.load(&store)?;
+        assert_eq!(projection(&scope, &store, &review)?, json!([]));
+        let assessment = json!({"format":"hypertrial-local-assessment/1","case":case,"packet":packet,
+            "revision":revision,"author_session":"author","reviewer_session":"assessor",
+            "verdict":"code_violation","independence_declared":true});
+        let bytes = serde_json::to_vec(&assessment)?;
+        assert!(assess_bytes(&scope, &trial.join("case"), case, &bytes).is_err());
+        let mut wrong = assessment.clone();
+        wrong["reviewer_session"] = json!("AUTHOR");
+        let dir = dir.canonicalize()?;
+        assert!(assess_bytes(&scope, &dir, case, &serde_json::to_vec(&wrong)?).is_err());
+        assert!(!dir.join(ASSESSMENT).exists());
+        let duplicate = dir.with_file_name("duplicate");
+        copy(&dir, &duplicate)?;
+        assert!(assess_bytes(&scope, &dir, case, &bytes).is_err());
+        assert!(!dir.join(ASSESSMENT).exists());
+        fs::remove_dir_all(&duplicate)?;
+        let assessed = assess_bytes(&scope, &dir, case, &bytes)?;
+        assert_eq!(assessed["status"], "reproduced_local_finding");
+        assert!(assess_bytes(&scope, &dir, case, &bytes).is_err());
+        let items = projection(&scope, &store, &review)?;
+        assert_eq!(items[0]["case_sha256"], case.to_string());
+        assert_eq!(items[0]["reviewer_independence"], "declared_unverified");
+        assert_eq!(items[0]["independently_confirmed"], false);
+        assert_eq!(items[0]["permitted_to_publish"], false);
+        assert!(!scope.state.join("owner-feedback-v1").exists());
+        // A signed review in progress or dispute cannot coexist with a local finding.
+        fs::copy(trial.join("case/first.json"), dir.join("first.json"))?;
+        assert!(projection(&scope, &store, &review).is_err());
+        fs::copy(trial.join("case/second.json"), dir.join("second.json"))?;
+        assert!(projection(&scope, &store, &review).is_err());
+        fs::remove_file(dir.join("first.json"))?;
+        fs::remove_file(dir.join("second.json"))?;
+        let duplicate = dir.with_file_name("duplicate");
+        copy(&dir, &duplicate)?;
+        assert!(projection(&scope, &store, &review).is_err());
+        fs::remove_dir_all(&duplicate)?;
+        let (header, packet) = dossier::local_case_locked(&dir, case)?;
+        let context = inbox::PacketContext::new(&scope, &store)?;
+        for (key, value) in [
+            ("triage", json!({"category":"model"})),
+            ("snapshot", json!(Digest::of_bytes(b"other"))),
+            ("fresh_log", json!({})),
+            ("original_log", json!({})),
+        ] {
+            let mut changed = packet.clone();
+            changed[key] = value;
+            assert!(
+                inbox::validate_packet(&scope, &context, &review, &header, &changed).is_err(),
+                "{key}"
+            );
+        }
+        // A copied reproduction cannot stand in for an independently fresh run.
+        let mut reused = packet.clone();
+        reused["fresh_result"] = packet["original_result"].clone();
+        reused["fresh_log"] = packet["original_log"].clone();
+        assert!(inbox::validate_packet(&scope, &context, &review, &header, &reused).is_err());
+
+        // Discovery validates both signed assessments and refuses partial or altered pairs.
+        let keys = tmp.path().join("reviewer-keys");
+        fs::DirBuilder::new().mode(0o700).create(&keys)?;
+        let alice = super::super::reviewer_keys::tests::make_key(tmp.path(), "local-test-alice");
+        let bob = super::super::reviewer_keys::tests::make_key(tmp.path(), "local-test-bob");
+        super::super::reviewer_keys::tests::enroll(&keys, "alice", &alice);
+        super::super::reviewer_keys::tests::enroll(&keys, "bob", &bob);
+        let signed = tmp.path().join("signed");
+        let (signed_case, signed_final) = dossier::synthetic_signed_case(
+            &trial.join("case"),
+            &signed,
+            &keys,
+            &alice,
+            &bob,
+            tmp.path(),
+        )?;
+        let registry = super::super::reviewer_keys::load(&keys)?;
+        assert_eq!(
+            dossier::discover_signed(&signed, &registry)?,
+            Some((signed_case, signed_final))
+        );
+        super::super::reviewer_keys::tests::enroll(&scope.state, "alice", &alice);
+        super::super::reviewer_keys::tests::enroll(&scope.state, "bob", &bob);
+        fs::copy(signed.join("first.json"), dir.join("first.json"))?;
+        fs::copy(signed.join("second.json"), dir.join("second.json"))?;
+        assert_eq!(projection(&scope, &store, &review)?, json!([]));
+        assert_eq!(fs::read(dir.join(ASSESSMENT))?, bytes);
+        let unrelated = dir.with_file_name("unrelated");
+        fs::DirBuilder::new().mode(0o700).create(&unrelated)?;
+        for name in ["case.json", "packet.json", "blind.json"] {
+            fs::copy(trial.join("second-case").join(name), unrelated.join(name))?;
+        }
+        let second = &receipt["second_case"];
+        let second_assessment = json!({"format":"hypertrial-local-assessment/1",
+            "case":second["case_sha256"],"packet":second["packet_sha256"],"revision":revision,
+            "author_session":"author","reviewer_session":"assessor", "verdict":"code_violation",
+            "independence_declared":true});
+        dossier::write_once(
+            &unrelated,
+            ASSESSMENT,
+            &serde_json::to_vec(&second_assessment)?,
+        )?;
+        assert_eq!(
+            projection(&scope, &store, &review)?
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        fs::remove_dir_all(unrelated)?;
+        let disagreement = tmp.path().join("signed-disagreement");
+        dossier::synthetic_signed_case(
+            &trial.join("disagreement"),
+            &disagreement,
+            &keys,
+            &alice,
+            &bob,
+            tmp.path(),
+        )?;
+        fs::copy(disagreement.join("first.json"), dir.join("first.json"))?;
+        fs::copy(disagreement.join("second.json"), dir.join("second.json"))?;
+        assert!(projection(&scope, &store, &review).is_err());
+        fs::write(dir.join("second.json"), b"corrupt")?;
+        assert!(projection(&scope, &store, &review).is_err());
+        fs::remove_file(signed.join("second.json"))?;
+        assert!(dossier::discover_signed(&signed, &registry).is_err());
+        fs::write(dir.join("packet.json"), b"altered")?;
+        assert!(projection(&scope, &store, &review).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sessions_and_scope_are_strictly_bound() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let scope = Scope::parse(&[
+            "api".into(),
+            root.path().into(),
+            "queue".into(),
+            "a".repeat(40).into(),
+            "b".repeat(64).into(),
+            "--repo".into(),
+            root.path().into(),
+        ])?;
+        let case = Digest::of_bytes(b"case");
+        let packet = Digest::of_bytes(b"packet");
+        let header = json!({"packet":packet});
+        let good = json!({"format":"hypertrial-local-assessment/1","case":case,"packet":packet,"revision":scope.revision,"author_session":"session-one","reviewer_session":"session-two","verdict":"code_violation","independence_declared":true});
+        let encode = |v: &Value| serde_json::to_vec(v).unwrap();
+        assert!(validate_assessment(&encode(&good), case, &header, &scope).is_ok());
+        for (key, value) in [
+            ("reviewer_session", json!("SESSION-ONE")),
+            ("reviewer_session", json!("x\nignored")),
+            ("packet", json!(Digest::of_bytes(b"other"))),
+            ("case", json!(Digest::of_bytes(b"other"))),
+            ("revision", json!("b".repeat(40))),
+            ("verdict", json!("unresolved")),
+            ("independence_declared", json!(false)),
+        ] {
+            let mut bad = good.clone();
+            bad[key] = value;
+            assert!(
+                validate_assessment(&encode(&bad), case, &header, &scope).is_err(),
+                "{key}"
+            );
+        }
+        Ok(())
+    }
+}

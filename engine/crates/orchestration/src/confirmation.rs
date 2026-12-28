@@ -245,8 +245,8 @@ pub fn verify_archived_mismatch(
     let tree = digest("adapter_tree")?;
     let mut expected = check.clone();
     expected.body = minimized.body.clone();
-    if &expected != minimized || !check.body.steps().starts_with(minimized.body.steps()) {
-        return held("not a prefix minimization");
+    if &expected != minimized {
+        return held("minimization changed other check fields");
     }
     validate_run_log(
         check,
@@ -258,13 +258,63 @@ pub fn verify_archived_mismatch(
     )?;
     validate_run_log(minimized, &packet["fresh_log"], subject, fresh, tree, &env)?;
     let observed = fingerprint(check, &packet["original_log"], subject)?;
+    let reduced = fingerprint(minimized, &packet["fresh_log"], subject)?;
     if observed != fingerprint(check, &packet["stored_log"], subject)?
-        || observed.1 != fingerprint(minimized, &packet["fresh_log"], subject)?.1
+        || observed.1 != reduced.1
         || observed.1 != packet["fingerprint"]
+        || !valid_reduction(check, minimized, subject, observed.0, reduced.0)
     {
         return held("archived failures differ");
     }
     Ok(())
+}
+
+// A matching output cannot establish that a different subject history reaches
+// the same state. Preserve its preceding calls and all constructors while
+// allowing unrelated setup and trailing steps to be tested for deletion.
+fn protected_setup(step: &Step, subject: &hypertrial_contracts::Symbol) -> bool {
+    match step {
+        Step::Call(call) => {
+            let operation = call.call.operation.as_str();
+            let local_subject = subject
+                .as_str()
+                .split_once('.')
+                .map_or(subject.as_str(), |(_, s)| s);
+            operation.ends_with(".__init__")
+                || operation == local_subject
+                || operation == subject.as_str()
+        }
+        Step::Assign(_) | Step::Repeat(_) => false,
+    }
+}
+
+fn valid_reduction(
+    original: &Check,
+    reduced: &Check,
+    subject: &hypertrial_contracts::Symbol,
+    original_failure: usize,
+    reduced_failure: usize,
+) -> bool {
+    let before = original.body.steps();
+    let after = reduced.body.steps();
+    if original_failure >= before.len() || reduced_failure >= after.len() {
+        return false;
+    }
+    let mut remaining = after.iter();
+    let mut next = remaining.next();
+    for step in before {
+        if next == Some(step) {
+            next = remaining.next();
+        }
+    }
+    next.is_none()
+        && before[original_failure] == after[reduced_failure]
+        && before[..original_failure]
+            .iter()
+            .filter(|s| protected_setup(s, subject))
+            .eq(after[..reduced_failure]
+                .iter()
+                .filter(|s| protected_setup(s, subject)))
 }
 
 // Identical expectation, observed mismatch, call and reached symbols are all
@@ -460,8 +510,15 @@ fn confirm_inner(req: &Request<'_>, stored: Option<&CheckOutcome>) -> Result<Pac
     }
     let mut current = check.clone();
     let mut calls = 1;
-    let mut i = failure_index + 1;
+    let mut failure = failure_index;
+    let mut i = 0;
     while i < current.body.steps().len() {
+        if i == failure
+            || (i < failure && protected_setup(&current.body.steps()[i], claim.subject()))
+        {
+            i += 1;
+            continue;
+        }
         let mut steps = current.body.steps().to_vec();
         steps.remove(i);
         let Ok(body) = Trace::new(steps) else {
@@ -486,7 +543,10 @@ fn confirm_inner(req: &Request<'_>, stored: Option<&CheckOutcome>) -> Result<Pac
             && fingerprint(&candidate, &log, claim.subject())?.1 == expected
         {
             current = candidate;
-            i = failure_index + 1;
+            if i < failure {
+                failure -= 1;
+            }
+            i = 0;
         } else {
             i += 1;
         }
@@ -523,3 +583,63 @@ fn confirm_inner(req: &Request<'_>, stored: Option<&CheckOutcome>) -> Result<Pac
 
 /// Review of a completed reproduction. No owner authority is granted here.
 pub mod reviews;
+
+#[cfg(test)]
+mod minimization_tests {
+    use super::*;
+
+    #[test]
+    fn archived_reduction_must_preserve_subject_setup_and_step_order() {
+        let rows: Vec<Value> = serde_json::from_str(include_str!(
+            "../../contracts/tests/fixtures/waiting_queue.json"
+        ))
+        .unwrap();
+        let Record::Check(check) = Record::from_value(
+            rows.iter()
+                .find(|v| v["id"] == "check-full-enqueue")
+                .unwrap(),
+        )
+        .unwrap() else {
+            panic!("check missing")
+        };
+        let Record::Claim(claim) = Record::from_value(
+            rows.iter()
+                .find(|v| v["id"] == "claim-full-rejects")
+                .unwrap(),
+        )
+        .unwrap() else {
+            panic!("claim missing")
+        };
+        let mut before = check.clone();
+        let mut steps = before.body.steps().to_vec();
+        let mut unrelated = steps[1].clone();
+        if let Step::Call(ref mut call) = unrelated {
+            call.call.operation = hypertrial_contracts::Symbol::new("WaitingQueue.size").unwrap();
+        }
+        steps.insert(1, unrelated);
+        before.body = Trace::new(steps).unwrap();
+        assert!(valid_reduction(&before, &check, claim.subject(), 3, 2));
+        let mut without_setup = check.clone();
+        without_setup.body = Trace::new(vec![
+            check.body.steps()[0].clone(),
+            check.body.steps()[2].clone(),
+        ])
+        .unwrap();
+        assert!(!valid_reduction(
+            &before,
+            &without_setup,
+            claim.subject(),
+            3,
+            1
+        ));
+        let mut reordered = check.clone();
+        reordered.body = Trace::new(vec![
+            check.body.steps()[1].clone(),
+            check.body.steps()[0].clone(),
+            check.body.steps()[2].clone(),
+        ])
+        .unwrap();
+        assert!(!valid_reduction(&before, &reordered, claim.subject(), 3, 2));
+        assert!(!valid_reduction(&before, &check, claim.subject(), 20, 2));
+    }
+}

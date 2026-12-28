@@ -1,4 +1,4 @@
-import { cutoffRecords, format, historyCount, inbox, sameReview, screens, validFeedback, validHistory } from "./state.js";
+import { cutoffRecords, format, historyCount, inbox, sameReview, screens, validFeedback, validHistory, validSettings } from "./state.js";
 const secret = location.hash.slice(1);
 history.replaceState(null, "", "/");
 const content = document.querySelector("#content");
@@ -188,8 +188,11 @@ async function detail(panel, view, c) {
     const path = view.data.trust?.paths[c.id];
     if (path) {
         panel.append(node("h2", "What the evidence supports"), row("First unverified link", path.first_unestablished.replaceAll("_", " ")));
-        for (const link of path.links)
+        for (const link of path.links) {
             panel.append(row(link.from + " → " + link.to, link.status.replaceAll("_", " ")));
+            if (typeof link.missing_evidence === "string")
+                panel.append(node("p", link.missing_evidence, "muted"));
+        }
         panel.append(fold("Observed results", path.observations), fold("Dependencies", path.dependencies));
     }
     panel.append(decisions(view, c));
@@ -198,16 +201,139 @@ function warn(message) {
     alertBox.hidden = false;
     alertBox.textContent = message;
 }
+function localFindings(panel, data) {
+    const values = data.local_findings;
+    if (values === undefined && data.local_findings_held === undefined)
+        return;
+    const rows = Array.isArray(values) ? values.map(recordObject) : [];
+    const pin = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+    if (data.local_findings_held !== undefined || !Array.isArray(values) || rows.length > 256 ||
+        new Set(rows.map(r => r.case_sha256)).size !== rows.length ||
+        rows.some(r => r.format !== "hypertrial-local-finding/1" || r.status !== "reproduced_local_finding" ||
+            r.reviewer_independence !== "declared_unverified" || r.independently_confirmed !== false ||
+            r.permitted_to_block !== false || r.permitted_to_publish !== false || r.owner_approved !== false ||
+            !pin(r.case_sha256) || !pin(r.assessment_sha256) || !recordText(r.check) ||
+            typeof r.claim !== "string" || !Object.hasOwn(data.claims, r.claim))) {
+        panel.append(node("p", "Local findings are on hold. Check the case files and refresh.", "note warning"));
+        return;
+    }
+    if (!rows.length)
+        return;
+    panel.append(node("h2", "Reproduced local findings"), node("p", "A fresh run reproduced each failure. The assessing agent declared independence, which remains unverified. These findings stay out of the signed inbox.", "muted"));
+    for (const r of rows) {
+        const claim = data.claims[recordText(r.claim)];
+        const section = node("article");
+        section.append(node("h3", claim.sentence), row("Failed check", recordText(r.check)), fold("Reproduction evidence", { claim: r.claim, case_sha256: r.case_sha256, assessment_sha256: r.assessment_sha256 }));
+        panel.append(section);
+    }
+}
+function draftObservations(panel, value) {
+    const onboarding = recordObject(value);
+    const existing = recordObject(onboarding.existing_tests);
+    const receipt = recordObject(onboarding.receipt);
+    const tests = existing.tests;
+    panel.append(node("h2", "Agent draft and existing tests"), node("p", "These observations describe this revision only. They cannot establish intent or approve a claim.", "muted"));
+    if (existing.format !== "hypertrial-existing-tests/1" || !Array.isArray(tests) || !tests.length ||
+        !tests.every(t => t && typeof t.id === "string" && t.id && ["passed", "failed"].includes(t.outcome)) ||
+        receipt.format !== "hypertrial-observation/1" || !recordText(receipt.outcome) || !recordText(receipt.control_outcome)) {
+        panel.append(node("p", "Draft observations are incomplete.", "note warning"));
+        return;
+    }
+    for (const test of tests)
+        panel.append(row(test.id, test.outcome));
+    panel.append(row("Draft trace", recordText(receipt.outcome)), row("Negative control", recordText(receipt.control_outcome)), fold("Draft digest and observation receipts", onboarding));
+}
 function feedbackNotices(panel, feedback) {
     if (feedback.history_complete === false)
         panel.append(node("p", "Earlier finding feedback is unavailable. This history is incomplete.", "note warning"));
+    if (feedback.approved_break_disabled === true)
+        panel.append(node("p", "Approved-claim break findings are paused. An owner may review and re-enable this category.", "note warning"));
     if (feedback.behavior_changed_disabled === true)
         panel.append(node("p", "Behavior-changed findings are paused. An owner can use reenable-feedback with a reviewed revision to re-enable the category.", "note warning"));
+}
+function settingsForm(view, settings) {
+    const form = node("form");
+    const weekly = node("input");
+    weekly.id = "settings-weekly";
+    weekly.type = "number";
+    weekly.min = "1";
+    weekly.max = "1000";
+    weekly.step = "1";
+    weekly.required = true;
+    weekly.value = String(settings.next_weekly_limit);
+    const weeklyLabel = node("label", "Finding allowance starting next week");
+    weeklyLabel.htmlFor = weekly.id;
+    const fast = node("input");
+    fast.id = "settings-fast";
+    fast.type = "number";
+    fast.min = "1";
+    fast.max = "86400";
+    fast.step = "1";
+    fast.required = true;
+    fast.value = String(settings.fast_seconds);
+    const fastLabel = node("label", "Fast review target in seconds");
+    fastLabel.htmlFor = fast.id;
+    const nightly = node("input");
+    nightly.id = "settings-nightly";
+    nightly.type = "checkbox";
+    nightly.checked = settings.nightly;
+    const nightlyLabel = node("label", "Allow scheduled nightly sweeps", "checkbox-label");
+    nightlyLabel.htmlFor = nightly.id;
+    const submit = node("button", "Update settings", "primary");
+    submit.type = "submit";
+    form.append(node("h2", "Review settings"), row("This week", `${settings.used} of ${settings.weekly_limit} findings presented`), row("Registered projects", String(settings.registered_projects)), node("p", "The allowance resets Monday at 00:00 UTC. An allowance change applies next week.", "muted"), node("p", "A fresh biometric confirmation is required for every settings change.", "note"), weeklyLabel, weekly, fastLabel, fast, nightlyLabel, nightly, node("p", "An external scheduler must start each nightly sweep.", "muted"), submit);
+    form.onsubmit = async (event) => {
+        event.preventDefault();
+        const limit = Number(weekly.value);
+        const seconds = Number(fast.value);
+        if (!weekly.value || !fast.value || !Number.isSafeInteger(limit) || limit < 1 || limit > 1000 ||
+            !Number.isSafeInteger(seconds) || seconds < 1 || seconds > 86400 || submit.disabled)
+            return;
+        submit.disabled = true;
+        const ticket = generation;
+        try {
+            const result = await api("update_settings", { expected_log: view.log, settings: { tip: settings.tip, week: settings.week,
+                    weekly_limit: limit, fast_seconds: seconds, nightly: nightly.checked } });
+            if (!sameReview(view, result))
+                throw Error();
+            if (ticket === generation)
+                await render("Settings");
+        }
+        catch {
+            if (ticket === generation)
+                warn("Settings unconfirmed. Refresh and check the current settings before trying again.");
+        }
+    };
+    return form;
+}
+function reviewTiming(value, delivery = false) {
+    if (value == null || typeof value !== "object" || Array.isArray(value))
+        return null;
+    const t = value;
+    const duration = (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? (n / 1000).toFixed(2) + " s" : null;
+    if (delivery) {
+        const confirmed = duration(t.confirmation_elapsed_ms);
+        const shown = duration(t.delivery_elapsed_ms);
+        if (!confirmed || !shown || typeof t.timely_delivery !== "boolean")
+            return null;
+        return node("p", "Signed reviews verified after " + confirmed + " · Presented after " + shown +
+            (t.timely_delivery ? " · Within budget" : " · No timely delivery credit"), "muted");
+    }
+    const elapsed = duration(t.initial_elapsed_ms);
+    if (!elapsed || !Number.isSafeInteger(t.budget_seconds))
+        return node("p", "First result pending", "note");
+    const state = t.first_result_status !== "advisory" ? "incomplete" : t.initial_within_budget === true ? "within budget" : "late";
+    return node("p", "First local result in " + elapsed + " · " + state + " · " + t.budget_seconds + " s budget", "note");
 }
 function feedbackCard(view, feedback, item) {
     const card = node("section", "", "feedback-card");
     const claim = view.data.claims[item.claim];
     card.append(node("h3", claim?.id === item.claim ? claim.subject : item.claim), node("p", "Confirmed finding · Priority " + item.impact + " · Rank " + item.rank), node("p", "Suggested fix · " + item.suggested_fix), row("Finding", item.finding), row("Check", item.check));
+    if (item.category === "breaks_approved_claim")
+        card.append(node("p", "Breaks an approved claim · Advisory only", "note"));
+    const timing = reviewTiming(item.timing, true);
+    if (timing)
+        card.append(timing);
     if (claim?.id === item.claim)
         card.append(button("View claim " + item.claim, () => showClaim(claim), "link"));
     if (item.answer !== null) {
@@ -310,7 +436,7 @@ async function render(next) {
         return b;
     }));
     try {
-        const view = await api("get_guarantees");
+        const view = await api("get_guarantees", { allow_held_feedback: true });
         if (ticket !== generation)
             return;
         document.querySelector("#target").textContent = view.target;
@@ -323,6 +449,9 @@ async function render(next) {
         panel.append(node("div", "Advisory review", "eyebrow"), title);
         if (view.holds.length)
             panel.append(node("p", "On hold · " + view.holds.map(s => s.replaceAll("_", " ")).join(", "), "note warning"));
+        if (d.feedback_held === true) {
+            panel.append(node("p", "Signed feedback and owner settings are on hold. Local review remains available.", "note warning"));
+        }
         switch (next) {
             case "Change review": {
                 const metrics = node("div", "", "metrics");
@@ -331,7 +460,33 @@ async function render(next) {
                     m.append(node("strong", n?.toString() ?? "—"), node("span", label));
                     metrics.append(m);
                 }
-                panel.append(metrics, node("h2", "Claims at this revision"));
+                panel.append(metrics);
+                if (d.onboarding != null)
+                    draftObservations(panel, d.onboarding);
+                localFindings(panel, d);
+                const timing = reviewTiming(d.timing);
+                if (timing) {
+                    panel.append(timing);
+                    const records = d.timing.observations;
+                    if (Array.isArray(records) && records.length) {
+                        panel.append(node("h2", "First sweep observations"));
+                        for (const record of records) {
+                            if (record && typeof record.check === "string" && typeof record.outcome === "string") {
+                                panel.append(row(record.check, record.outcome.replaceAll("_", " ")));
+                            }
+                        }
+                        panel.append(node("p", "These observations need review before they can support a finding.", "muted"));
+                    }
+                    const delivered = validFeedback(d.feedback) ? d.feedback.items.filter(i => i.current && i.revision === view.revision && i.network === view.network) : [];
+                    for (const item of delivered) {
+                        const detail = reviewTiming(item.timing, true);
+                        if (detail)
+                            panel.append(detail);
+                    }
+                    if (!delivered.length && Array.isArray(d.findings) && d.findings.length)
+                        panel.append(node("p", "Independent confirmation or presentation pending", "muted"));
+                }
+                panel.append(node("h2", "Claims at this revision"));
                 if (claims.length) {
                     const head = node("div", "", "claim head");
                     head.append(node("span", "Behavior"), node("span", "Evidence"), node("span", "Approval"));
@@ -345,7 +500,9 @@ async function render(next) {
             case "Decision inbox": {
                 const pending = inbox(view.ledger);
                 panel.append(node("h2", "Confirmed findings"));
-                if (d.feedback == null)
+                if (d.feedback_held === true)
+                    panel.append(node("p", "The signed journal could not be verified.", "muted"));
+                else if (d.feedback == null)
                     panel.append(node("p", "No confirmed findings available at this revision", "muted"));
                 else if (!validFeedback(d.feedback))
                     panel.append(node("p", "Finding feedback is unavailable. Refresh to try again.", "note warning"));
@@ -377,14 +534,21 @@ async function render(next) {
             case "Trusted base":
                 panel.append(row("Revision", view.revision), row("Network", view.network), node("h2", "Execution environment"), node("pre", JSON.stringify(d.environment ?? "No environment recorded", null, 2)), node("p", "Trace evidence applies to the checked examples. Deployment correspondence remains unverified."));
                 for (const [id, item] of Object.entries(d.trust?.trusted_base ?? {})) {
-                    panel.append(node("h2", item.kind.replaceAll("_", " ")), fold(id, item.record), row("Personally approved claims", item.personally_approved.join(", ") || "None"));
+                    panel.append(node("h2", item.kind.replaceAll("_", " ")), fold(id, item.record), row("Personally approved claims", item.personally_approved.join(", ") || "None"), row("Suspended approvals", item.suspended_approvals?.join(", ") || "None"));
                     for (const cid of item.claims)
                         if (d.claims[cid])
                             panel.append(claimRow(d.claims[cid]));
                 }
                 break;
             case "Settings":
-                panel.append(node("p", "Session policy is read-only"), row("Access", "Local owner"), row("Enforcement", "Disabled"), row("Model calls", "Disabled in this session"), row("Review scope", "One revision and network"), row("Recorded model spend (USD)", d.spent_usd ?? "Unavailable"), fold("Stored run limits", d.limits));
+                panel.append(row("Access", "Local owner"), row("Enforcement", "Disabled"), row("Model calls", "Disabled in this session"), row("Review scope", "One revision and network"), row("Recorded model spend (USD)", d.spent_usd ?? "Unavailable"), fold("Stored run limits", d.limits));
+                if (d.settings == null)
+                    panel.append(node("p", "Session policy is read-only"));
+                else if (!validSettings(d.settings))
+                    panel.append(node("p", "Settings are unavailable. Refresh to try again.", "note warning"));
+                else {
+                    panel.append(settingsForm(view, d.settings), node("h2", "Transfer permissions"), node("p", "Transfer permissions are managed by the owner outside this screen.", "muted"), row("Anthropic", d.settings.transfers.anthropic), row("OpenAI", d.settings.transfers.openai));
+                }
                 break;
             case "Ledger":
                 panel.append(node("h2", "Owner decisions and requests"));
@@ -394,7 +558,9 @@ async function render(next) {
                     panel.append(row(entry.at, entry.actor), node("p", entry.operation.replaceAll("_", " ") + " · " + entry.claim), node("p", entry.reason, "note"));
                 }
                 panel.append(node("h2", "Finding responses"));
-                if (d.feedback == null)
+                if (d.feedback_held === true)
+                    panel.append(node("p", "The signed journal could not be verified.", "muted"));
+                else if (d.feedback == null)
                     panel.append(node("p", "No finding feedback available", "muted"));
                 else if (!validFeedback(d.feedback))
                     panel.append(node("p", "Finding feedback is unavailable. Refresh to try again.", "note warning"));

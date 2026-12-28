@@ -1,10 +1,30 @@
 # Failure confirmation
 
+## Signed reviewer submissions
+
+Current delivery requires two owner-enrolled reviewer keys. The owner verifies each reviewer's identity independently, then runs `hypertrial review-stage keys enroll STATE REVIEWER PUBLIC_KEY_FILE`. The state directory must be private. The supplied file contains one OpenSSH Ed25519 public key, with an optional comment. No private key is imported. The macOS dialog displays the reviewer, public key, state path and before and after registry digests. A fresh biometric confirmation is required. `hypertrial review-stage keys revoke STATE REVIEWER` requires the same confirmation. An identifier or key cannot be reused, including after revocation.
+
+The private registry preserves each enrollment and revocation in order and verifies the reconstructed key state on every read. It does not authenticate an operating-system account that can directly rewrite the registry or installed binary. The local owner protects those files. Revoked public keys remain available to verify old signatures without restoring their eligibility.
+
+An existing registry without its initialization marker is held for explicit reconciliation. After checking the private state and its backup, run `hypertrial review-stage keys reconcile STATE`. This also works before feedback setup. If an initialized registry is missing, restore the complete verified state, including all revocations. See [feedback recovery](v2-feedback-recovery.md).
+
+Obtain a restricted first-stage view with `hypertrial review-stage show-signed CASE_DIRECTORY CASE_SHA256 STATE`. Inspect it for information that could compromise blinding before sending it to the first reviewer. The response names the role, case, target, revision, packet digest and view digest. The coordinator must independently establish isolation and reviewer independence. Signatures alone establish neither.
+
+The reviewer prepares a JSON payload with the following exact fields. Use the actual response values and a reviewed finding. The first review sets `role` to `first` and `blind_attested` to true. The second sets `role` to `second` and `blind_attested` to false. `reviewer` must be the enrolled identifier. The `evidence` and `view` fields are the digests from that reviewer's own view. `suggested_fix` is required for a confirmed violation. The accepted verdict and impact values are listed below.
+
+```json
+{"format":"hypertrial-signed-review/1","role":"first","case":"CASE_SHA256","target":"TARGET","revision":"REVISION","review":{"reviewer":"REVIEWER","evidence":"PACKET_SHA256","view":"VIEW_SHA256","verdict":"code_violation","impact":"high","reasoning":"The subject grows after the expected error.","suggested_fix":"Reject without changing the queue.","blind_attested":true}}
+```
+
+Send that payload to `hypertrial review-stage canonicalize-review` on standard input and save its output bytes as `review-payload.json`. The reviewer signs those bytes locally with `ssh-keygen -Y sign -n hypertrial-review-v1 -f PRIVATE_KEY review-payload.json`. The private key remains with the reviewer. The resulting `review-payload.json.sig` contains the signature. Wrap the parsed payload and the exact signature text in one JSON object with keys `payload` and `signature`, then submit that object on standard input to `hypertrial review-stage record-signed CASE_DIRECTORY CASE_SHA256 STATE`. Preserve the raw submission. The command returns the second review's restricted view. Repeat with the second reviewer and a different enrolled key.
+
+Retain the final digest independently. `hypertrial review-stage verify-signed CASE_DIRECTORY CASE_SHA256 STATE FINAL_SHA256` validates both signatures against the current registry, the exact case, reviewer roles and views. The result remains advisory. If a reviewer is revoked, current verification fails. `verify-signed-history` with the same arguments checks the retained signatures using the retained public keys and labels the output historical only. It never authorizes a current presentation or proves the signature predates revocation. Older unsigned review-stage records remain available as historical material and cannot pass signed verification. Real identity, separation, blindness and the owner's biometric actions must be established independently of synthetic tests.
+
 A finding starts with a claim and a check connected by a claim-to-obligation and check-to-obligation edge in one validated network. The caller supplies the target revision, pinned source tree, exact adapter tree digest, runner image and harness, and a separately made triage assessment with an evidence digest. Assessments other than code failures leave the case held. This module does not decide whether a claim states a valid requirement, conduct the classification, accept a model amendment or authenticate a reviewer.
 
 Run the original check afresh under the pinned environment with a newly allocated result and nonce. Require an engine-produced trace result, a failed body, a failed control, a reachable witness, subject coverage, an intact adapter log and matching tree, revision, result, image and harness pins. A missing or malformed mismatch is incomplete. The original adapter log's first mismatched step supplies a fingerprint of the written step, call outcome, observations, mismatch detail and reached symbols. Its original round must be absent, it must not precede the first subject entry, and multiple mismatches are held. Repeats are unsupported until their individual rounds can be minimized soundly.
 
-Preserve the complete trace prefix through the mismatched step, including all setup and calls that establish preconditions. Attempt deletion only after that step. Invalid traces, passes and outcomes with a different mismatch do not establish a smaller reproducer. Restart the trailing-step scan whenever a deletion preserves the fingerprint. Reject malformed or unavailable runner output, environmental changes and exhausted run budgets. The result is deletion-minimal only for trailing steps. Keep the original witness and control. Rerun the final result once more using a fresh result ID and nonce. An incomplete run never yields a packet.
+Use the [bounded setup and trailing-step search](v2-minimization.md). Keep the subject call, protected setup, witness and control. Require the same failure fingerprint and a separate fresh rerun with a new result ID and nonce. An incomplete run never yields a packet.
 
 The packet contains the reduced check, the original and final outcomes and logs, triage and all pins. Its canonical digest is intended as the input to two subsequent independent reviews. A packet is not itself a report, an owner decision, a finding with two reviews, an authorization to publish, or a proof that the triage assessment was correct. Persist and review it before using any shadow decision. Target execution remains the responsibility of the isolated runner implementation.
 
@@ -22,9 +42,9 @@ The first review must bind both the packet and blind-view digests. After it is r
 
 A ready disposition means only that it can be presented for owner review. It gives no owner approval, permission to block or permission to publish. This in-memory workflow does not persist reviews or establish that real independent reviewers performed them. Persist the canonical disposition with the immutable original packet and preserve the review process evidence separately.
 
-## Private review coordination
+## Historical unsigned review coordination
 
-Use this workflow only under a trusted local coordinator. A reviewer must never have access to the case directory. No step dispatches a model, obtains owner approval, authorizes publication or enforces a change.
+Use this unsigned workflow only for historical material or synthetic trials under a trusted local coordinator. Use the signed procedure above for the shared owner inbox. A reviewer must never have access to the case directory. No step dispatches a model, obtains owner approval, authorizes publication or enforces a change.
 
 1. Add `--review-dir PATH` at the end of a qualified `reproduce` command. Use a new private directory outside the target and historical store. Retain the returned `case_sha256` separately. The case binds target, network, prior holds, packet and blind view. The original output format remains available when this flag is omitted
 2. Use `hypertrial review-stage show PATH CASE_SHA256`. Inspect for identifying free text, then give only the returned first-stage view and its two pins to an independent reviewer. Use a fresh restricted context, without prior judgments or access to the packet

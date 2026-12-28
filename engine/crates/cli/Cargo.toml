@@ -23,6 +23,7 @@ hypertrial-contracts.workspace = true
 hypertrial-decision.workspace = true
 hypertrial-model.workspace = true
 hypertrial-orchestration.workspace = true
+hypertrial-publication = { path = "../publication" }
 hypertrial-repository.workspace = true
 hypertrial-runner.workspace = true
 serde.workspace = true
