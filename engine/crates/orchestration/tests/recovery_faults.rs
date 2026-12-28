@@ -9,7 +9,7 @@ use hypertrial_orchestration::store::{JournalEntry, Store, TransferOutcome};
 use serde_json::json;
 use std::fs;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Barrier, mpsc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 fn intent(stage: &str) -> JournalEntry {
@@ -82,34 +82,41 @@ fn replay_rejects_a_settlement_with_a_different_stage() {
 fn competing_resumes_cannot_both_hold_the_store_writer_lock() {
     let (_temp, state, store) = fresh();
     drop(store);
-    let ready = Arc::new(Barrier::new(3));
-    let release = Arc::new(Barrier::new(3));
     let (send, receive) = mpsc::channel();
     let mut workers = Vec::new();
+    let mut releases = Vec::new();
     for _ in 0..2 {
         let state = state.clone();
-        let ready = Arc::clone(&ready);
-        let release = Arc::clone(&release);
         let send = send.clone();
+        let (release, wait) = mpsc::channel::<()>();
+        releases.push(release);
         workers.push(std::thread::spawn(move || {
-            ready.wait();
-            let result = Store::open(&state, TARGET);
-            let status = match &result {
-                Ok(_) => "opened",
-                Err(Error::Locked { .. }) => "locked",
-                Err(other) => panic!("unexpected store error: {other}"),
-            };
-            send.send(status).unwrap();
-            release.wait();
-            drop(result);
+            let result = std::panic::catch_unwind(|| {
+                let store = Store::open(&state, TARGET);
+                let status = match &store {
+                    Ok(_) => "opened".to_owned(),
+                    Err(Error::Locked { .. }) => "locked".to_owned(),
+                    Err(other) => format!("unexpected store error: {other}"),
+                };
+                let _ = send.send(status);
+                let _ = wait.recv_timeout(Duration::from_secs(30));
+            });
+            if result.is_err() {
+                let _ = send.send("worker panicked".to_owned());
+            }
         }));
     }
-    ready.wait();
-    let mut results = [receive.recv().unwrap(), receive.recv().unwrap()];
-    release.wait();
+    drop(send);
+    let results = [
+        receive.recv_timeout(Duration::from_secs(10)),
+        receive.recv_timeout(Duration::from_secs(10)),
+    ];
+    drop(releases);
     for worker in workers {
         worker.join().unwrap();
     }
+    let [first, second] = results;
+    let mut results = [first.unwrap(), second.unwrap()];
     results.sort();
     assert_eq!(results, ["locked", "opened"]);
     assert!(
@@ -158,7 +165,10 @@ fn recovery_subprocess_writer() {
         run.append_journal(&transfer("claims-stated")).unwrap();
     }
     assert!(matches!(boundary.as_str(), "intent" | "reply" | "settled"));
-    fs::write(ready, boundary).unwrap();
+    let ready = std::path::PathBuf::from(ready);
+    let temporary = ready.with_extension("pending");
+    fs::write(&temporary, boundary).unwrap();
+    fs::rename(temporary, ready).unwrap();
     loop {
         std::thread::sleep(Duration::from_secs(60));
     }
