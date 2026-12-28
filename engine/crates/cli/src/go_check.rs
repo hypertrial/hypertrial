@@ -495,6 +495,7 @@ mod tests {
     }
     #[test]
     fn full_command_binds_revision_input_and_receipt_without_authority() {
+        let _serial = crate::JOURNAL_PROCESS_TEST.lock().unwrap();
         let dir = fixture();
         git(dir.path(), &["init", "--quiet"]);
         git(dir.path(), &["add", "go.mod", "queue.go"]);

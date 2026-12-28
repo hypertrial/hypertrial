@@ -330,7 +330,31 @@ mod tests {
     use hypertrial_contracts::Revision;
     use serde_json::json;
     #[test]
+    fn contested_journal_read_remains_unavailable() {
+        let _serial = crate::JOURNAL_PROCESS_TEST.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let scope = Scope {
+            state: dir.path().into(),
+            target: "queue".into(),
+            revision: Revision::new(&"a".repeat(40)).unwrap(),
+            network: Digest::of_bytes(b"test"),
+            source: dir.path().into(),
+            repo: false,
+            claim_count: 1,
+        };
+        let journal = dir.path().join("review-v1");
+        fs::create_dir(&journal).unwrap();
+        let guard = File::open(journal).unwrap();
+        guard.try_lock().unwrap();
+        let error = read(&scope, &History::default()).err().unwrap();
+        assert!(format!("{error:?}").contains("WouldBlock"), "{error:?}");
+        drop(guard);
+        assert!(read(&scope, &History::default()).is_ok());
+    }
+
+    #[test]
     fn a_terminal_name_alone_never_grants_a_personal_decision() {
+        let _serial = crate::JOURNAL_PROCESS_TEST.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let scope = Scope {
             state: dir.path().to_path_buf(),
@@ -407,6 +431,7 @@ mod tests {
 
     #[test]
     fn inherited_approval_is_revocable_and_part_of_the_concurrency_pin() {
+        let _serial = crate::JOURNAL_PROCESS_TEST.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let scope = |ch: &str| Scope {
             state: dir.path().to_path_buf(),
@@ -471,6 +496,7 @@ mod tests {
 
     #[test]
     fn quotes_require_unused_delegation_and_rulings_do_not_grant_evidence() {
+        let _serial = crate::JOURNAL_PROCESS_TEST.lock().unwrap();
         use Operation::*;
         let dir = tempfile::tempdir().unwrap();
         let scope = Scope {

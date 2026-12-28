@@ -115,3 +115,7 @@ pub fn execute_with(args: &[OsString], env: &dyn Environment) -> Outcome {
         Ok(Command::Report(report)) => commands::report_command(&report),
     }
 }
+
+// Test processes can inherit a journal lock between fork and exec.
+#[cfg(test)]
+static JOURNAL_PROCESS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
