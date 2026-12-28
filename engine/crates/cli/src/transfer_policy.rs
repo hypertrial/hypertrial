@@ -19,8 +19,20 @@ struct Policy {
 const DENIED: &str = "missing or invalid owner transfer policy for this target, provider and model";
 
 pub(super) fn load(setup: &ModelSetup<'_>) -> Result<AllowRule, String> {
-    let dir = setup.state.join("transfer-policy");
-    let path = dir.join(format!("{}.{}.json", setup.target, setup.provider.name()));
+    let (model, bodies) = policy(setup.state, setup.target, setup.provider.name())?;
+    if model != setup.model {
+        return Err(DENIED.into());
+    }
+    Ok(allow_rule().restrict_bodies(bodies))
+}
+
+fn policy(
+    state: &std::path::Path,
+    target: &str,
+    provider: &str,
+) -> Result<(String, BTreeSet<Digest>), String> {
+    let dir = state.join("transfer-policy");
+    let path = dir.join(format!("{target}.{provider}.json"));
     let directory = dir.symlink_metadata().map_err(|_| DENIED)?;
     let file = path.symlink_metadata().map_err(|_| DENIED)?;
     if !directory.is_dir()
@@ -34,9 +46,9 @@ pub(super) fn load(setup: &ModelSetup<'_>) -> Result<AllowRule, String> {
     let bytes = fs::read(path).map_err(|_| DENIED)?;
     let policy: Policy = serde_json::from_slice(&bytes).map_err(|_| DENIED)?;
     if policy.format != "hypertrial-transfer/1"
-        || policy.target != setup.target
-        || policy.provider != setup.provider.name()
-        || policy.model != setup.model
+        || policy.target != target
+        || policy.provider != provider
+        || policy.model.is_empty()
         || policy.body_sha256.is_empty()
     {
         return Err(DENIED.into());
@@ -47,7 +59,7 @@ pub(super) fn load(setup: &ModelSetup<'_>) -> Result<AllowRule, String> {
             return Err(DENIED.into());
         }
     }
-    Ok(allow_rule().restrict_bodies(bodies))
+    Ok((policy.model, bodies))
 }
 
 #[cfg(test)]
@@ -59,4 +71,15 @@ pub(crate) fn fixture(setup: &ModelSetup<'_>) {
     let policy = serde_json::json!({"format":"hypertrial-transfer/1","target":setup.target,"provider":setup.provider.name(),"model":setup.model,"body_sha256":["0".repeat(64)]});
     fs::write(&path, policy.to_string()).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// Describe the local file only. This never authorizes a request or lists source bytes.
+pub(crate) fn summary(state: &std::path::Path, target: &str, provider: &str) -> String {
+    match policy(state, target, provider) {
+        Ok((_, bodies)) => format!(
+            "{} exact request bodies on file. Sending disabled.",
+            bodies.len()
+        ),
+        Err(_) => "No valid policy. Sending disabled.".into(),
+    }
 }

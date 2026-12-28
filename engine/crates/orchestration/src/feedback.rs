@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 
@@ -228,21 +229,45 @@ fn safe_directory(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn load(dir: &Path) -> Result<(Vec<Event>, Vec<u8>)> {
+fn raw_load(dir: &Path) -> Result<(Vec<Event>, Vec<u8>)> {
     safe_directory(dir)?;
     let path = dir.join("feedback.jsonl");
     let m = match fs::symlink_metadata(&path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((vec![], vec![])),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if dir.join("feedback-protected-v2").exists() {
+                return Err("feedback read barrier missing".into());
+            }
+            return Ok((vec![], vec![]));
+        }
         Err(e) => return Err(e.into()),
     };
-    if !m.is_file() || m.len() > LIMIT {
+    if !m.is_file() || m.len() > LIMIT + READ_BARRIER.len() as u64 {
         return Err("invalid journal file".into());
     }
     let mut bytes = Vec::new();
     fs::File::open(path)?
-        .take(LIMIT + 1)
+        .take(LIMIT + READ_BARRIER.len() as u64 + 1)
         .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT + READ_BARRIER.len() as u64
+        || (!bytes.is_empty() && !bytes.ends_with(b"\n"))
+    {
+        return Err("torn or oversized journal".into());
+    }
+    bytes = logical_bytes(dir, &bytes)?.to_vec();
+    Ok((decode_journal(&bytes)?, bytes))
+}
+const READ_BARRIER: &[u8] = b"hypertrial-feedback-v2\n";
+fn logical_bytes<'a>(dir: &Path, physical: &'a [u8]) -> Result<&'a [u8]> {
+    if dir.join("feedback-protected-v2").exists() {
+        return physical
+            .strip_prefix(READ_BARRIER)
+            .ok_or_else(|| "feedback read barrier missing".into());
+    }
+    Ok(physical)
+}
+
+fn decode_journal(bytes: &[u8]) -> Result<Vec<Event>> {
     if bytes.len() as u64 > LIMIT || (!bytes.is_empty() && !bytes.ends_with(b"\n")) {
         return Err("torn or oversized journal".into());
     }
@@ -258,8 +283,187 @@ fn load(dir: &Path) -> Result<(Vec<Event>, Vec<u8>)> {
     if events.iter().any(|event| !ids.insert(event.id)) {
         return Err("duplicate journal event".into());
     }
+    Ok(events)
+}
+const ANCHOR: &str = "feedback.anchor";
+const INTENT: &str = "feedback.pending";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pending {
+    previous: String,
+    previous_len: u64,
+    next: String,
+    event: String,
+}
+
+fn private_read(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
+    let m = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !m.is_file() || m.len() > limit {
+        return Err("invalid feedback metadata".into());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err("oversized feedback metadata".into());
+    }
+    Ok(Some(bytes))
+}
+
+fn anchor(dir: &Path) -> Result<Option<Digest>> {
+    private_read(&dir.join(ANCHOR), 64)?
+        .map(|bytes| Ok(Digest::from_hex(std::str::from_utf8(&bytes)?)?))
+        .transpose()
+}
+
+fn verify_anchor(dir: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(pin) = anchor(dir)?
+        && (!dir.join("feedback.jsonl").is_file() || pin != Digest::of_bytes(bytes))
+    {
+        return Err("committed feedback journal missing or changed".into());
+    }
+    Ok(())
+}
+
+fn load(dir: &Path) -> Result<(Vec<Event>, Vec<u8>)> {
+    safe_directory(dir)?;
+    let protected = private_read(&dir.join("feedback-protected-v2"), 64)?;
+    let barrier = private_read(&dir.join("feedback.lock"), 64)?;
+    if (protected.is_some() || barrier.as_deref() == Some(LEGACY_BARRIER))
+        && (protected.as_deref() != Some(LEGACY_BARRIER)
+            || barrier.as_deref() != Some(LEGACY_BARRIER))
+    {
+        return Err("legacy writer barrier missing or changed".into());
+    }
+    if private_read(&dir.join(INTENT), LIMIT)?.is_some() {
+        return Err("feedback append interrupted; reconcile before reading".into());
+    }
+    let (events, bytes) = raw_load(dir)?;
+    verify_anchor(dir, &bytes)?;
     Ok((events, bytes))
 }
+
+fn write_atomic(dir: &Path, name: &str, temporary: &str, bytes: &[u8]) -> Result<()> {
+    let temp = dir.join(temporary);
+    if let Ok(meta) = fs::symlink_metadata(&temp)
+        && !meta.is_file()
+    {
+        return Err("unsafe feedback temporary file".into());
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(temp, dir.join(name))?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+fn write_anchor(dir: &Path, pin: Digest) -> Result<()> {
+    write_atomic(
+        dir,
+        ANCHOR,
+        "feedback.anchor.new",
+        pin.to_string().as_bytes(),
+    )
+}
+
+// Complete an interrupted write only after authenticating the recorded event.
+// Both the journal and its prior anchor must match the retained transaction.
+fn recover(dir: &Path, limit: usize, verify: &dyn Fn(&Event) -> bool) -> Result<()> {
+    let Some(data) = private_read(&dir.join(INTENT), LIMIT)? else {
+        return Ok(());
+    };
+    let pending: Pending = serde_json::from_slice(&data)?;
+    if serde_json_canonicalizer::to_vec(&pending)? != data {
+        return Err("invalid feedback transaction".into());
+    }
+    let previous = Digest::from_hex(&pending.previous)?;
+    let next = Digest::from_hex(&pending.next)?;
+    let event = decode(pending.event.as_bytes())?;
+    if !verify(&event) {
+        return Err("interrupted event authentication failed".into());
+    }
+    let physical = private_read(
+        &dir.join("feedback.jsonl"),
+        LIMIT + READ_BARRIER.len() as u64,
+    )?
+    .unwrap_or_default();
+    let bytes = logical_bytes(dir, &physical)?.to_vec();
+    let previous_len = usize::try_from(pending.previous_len)?;
+    if previous_len > bytes.len() || Digest::of_bytes(&bytes[..previous_len]) != previous {
+        return Err("interrupted feedback prefix changed".into());
+    }
+    let current = Digest::of_bytes(&bytes);
+    let current_anchor = anchor(dir)?;
+    if current_anchor.is_some_and(|p| p != previous && p != next) {
+        return Err("interrupted feedback anchor mismatch".into());
+    }
+    let mut intended = bytes[..previous_len].to_vec();
+    let mut line = pending.event.as_bytes().to_vec();
+    line.push(b'\n');
+    if current != next {
+        if !line.starts_with(&bytes[previous_len..]) {
+            return Err("interrupted feedback suffix changed".into());
+        }
+        if current_anchor == Some(next) {
+            return Err("committed journal was truncated".into());
+        }
+        let mut events = decode_journal(&bytes[..previous_len])?;
+        if !events.iter().all(verify) {
+            return Err("event authentication failed".into());
+        }
+        events.push(event.clone());
+        replay(&events, limit, |_, _, _| true)?;
+        intended.extend_from_slice(pending.event.as_bytes());
+        intended.push(b'\n');
+        let header_len = if dir.join("feedback-protected-v2").exists() {
+            READ_BARRIER.len()
+        } else {
+            0
+        };
+        if Digest::of_bytes(&intended) != next
+            || intended.len().saturating_add(header_len) as u64 > LIMIT + READ_BARRIER.len() as u64
+        {
+            return Err("interrupted feedback transaction mismatch".into());
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(dir.join("feedback.jsonl"))?;
+        let header_len = if dir.join("feedback-protected-v2").exists() {
+            READ_BARRIER.len() as u64
+        } else {
+            0
+        };
+        file.set_len(pending.previous_len + header_len)?;
+        file.write_all(&line)?;
+        file.sync_all()?;
+        fs::File::open(dir)?.sync_all()?;
+    } else {
+        let events = decode_journal(&bytes)?;
+        if events.last() != Some(&event) || !events.iter().all(verify) {
+            return Err("interrupted feedback mismatch".into());
+        }
+        replay(&events, limit, |_, _, _| true)?;
+    }
+    write_anchor(dir, next)?;
+    fs::remove_file(dir.join(INTENT))?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
 /// Read and verify all entries. The verifier authenticates every event and its evidence pins.
 pub fn read(dir: &Path, limit: usize, verify: &dyn Fn(&Event) -> bool) -> Result<(Digest, Report)> {
     let (events, bytes) = load(dir)?;
@@ -269,12 +473,118 @@ pub fn read(dir: &Path, limit: usize, verify: &dyn Fn(&Event) -> bool) -> Result
     let report = replay(&events, limit, |_, _, _| true)?;
     Ok((Digest::of_bytes(&bytes), report))
 }
-struct Lock(std::path::PathBuf);
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+const LEGACY_BARRIER: &[u8] = b"hypertrial-feedback-v2\n";
+
+fn acquire_lock(dir: &Path) -> Result<fs::File> {
+    safe_directory(dir)?;
+    let lockpath = dir.join("feedback.lock.v2");
+    if let Ok(meta) = fs::symlink_metadata(&lockpath)
+        && !meta.is_file()
+    {
+        return Err("unsafe feedback lock".into());
     }
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lockpath)?;
+    lock.try_lock()?;
+    let legacy = dir.join("feedback.lock");
+    if legacy.symlink_metadata().is_err()
+        && dir
+            .join("feedback-protected-v2")
+            .symlink_metadata()
+            .is_err()
+    {
+        if private_read(&dir.join(INTENT), LIMIT)?.is_some() {
+            return Err("interrupted feedback append requires recovery before upgrade".into());
+        }
+        let (_, prior) = raw_load(dir)?;
+        verify_anchor(dir, &prior)?;
+    }
+    let created = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&legacy)
+    {
+        Ok(mut file) => {
+            if private_read(&dir.join("feedback-protected-v2"), 64)?.is_some() {
+                return Err("legacy writer barrier was removed".into());
+            }
+            file.write_all(LEGACY_BARRIER)?;
+            file.sync_all()?;
+            fs::File::open(dir)?.sync_all()?;
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if private_read(&legacy, 64)?.as_deref() != Some(LEGACY_BARRIER) {
+                return Err("legacy feedback lock requires reconciliation".into());
+            }
+            false
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let marker = dir.join("feedback-protected-v2");
+    if !created && private_read(&marker, 64)?.is_none() {
+        return Err("legacy writer marker missing or initialization interrupted".into());
+    }
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(marker)
+    {
+        Ok(mut file) => {
+            file.write_all(LEGACY_BARRIER)?;
+            file.sync_all()?;
+            fs::File::open(dir)?.sync_all()?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if private_read(&dir.join("feedback-protected-v2"), 64)?.as_deref()
+                != Some(LEGACY_BARRIER)
+            {
+                return Err("invalid legacy writer marker".into());
+            }
+        }
+        Err(e) => return Err(e.into()),
+    }
+    if created {
+        if private_read(&dir.join(INTENT), LIMIT)?.is_some() {
+            return Err("interrupted feedback append requires recovery before upgrade".into());
+        }
+        let journal = dir.join("feedback.jsonl");
+        let bytes = private_read(&journal, LIMIT)?.unwrap_or_default();
+        decode_journal(&bytes)?;
+        verify_anchor(dir, &bytes)?;
+        let mut guarded = READ_BARRIER.to_vec();
+        guarded.extend_from_slice(&bytes);
+        write_atomic(dir, "feedback.jsonl", "feedback.header.new", &guarded)?;
+    } else {
+        let physical = private_read(
+            &dir.join("feedback.jsonl"),
+            LIMIT + READ_BARRIER.len() as u64,
+        )?
+        .ok_or("feedback read barrier missing")?;
+        logical_bytes(dir, &physical)?;
+    }
+    Ok(lock)
 }
+
+/// Hold older feedback writers before publishing shared policy or registration.
+pub fn protect_legacy_writers(dir: &Path) -> Result<()> {
+    let _lock = acquire_lock(dir)?;
+    Ok(())
+}
+
+/// Reconcile an authenticated append interrupted after its transaction was
+/// persisted. A malformed transaction or changed journal stays held for review.
+pub fn reconcile(dir: &Path, limit: usize, verify: &dyn Fn(&Event) -> bool) -> Result<()> {
+    let _lock = acquire_lock(dir)?;
+    recover(dir, limit, verify)
+}
+
 /// Append a verified event after checking the digest of the entire prior journal.
 /// A stale lock, torn write or rejected callback holds further appends.
 pub fn append(
@@ -285,12 +595,8 @@ pub fn append(
     verify: &dyn Fn(&Event) -> bool,
 ) -> Result<Digest> {
     safe_directory(dir)?;
-    let lockpath = dir.join("feedback.lock");
-    let _file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lockpath)?;
-    let _lock = Lock(lockpath);
+    let _lock = acquire_lock(dir)?;
+    recover(dir, limit, verify)?;
     let (mut events, bytes) = load(dir)?;
     if Digest::of_bytes(&bytes) != expected {
         return Err("stale journal tip".into());
@@ -308,17 +614,29 @@ pub fn append(
     replay(&events, limit, |_, _, _| true)?;
     let mut line = encode(event)?;
     line.push(b'\n');
-    if bytes.len() as u64 + line.len() as u64 > LIMIT {
+    if bytes.len().saturating_add(line.len()) as u64 > LIMIT {
         return Err("journal full".into());
     }
-    let path = dir.join("feedback.jsonl");
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    file.write_all(&line)?;
-    file.sync_all()?;
-    fs::File::open(dir)?.sync_all()?;
     let mut all = bytes;
-    all.extend(line);
-    Ok(Digest::of_bytes(&all))
+    all.extend(&line);
+    let next = Digest::of_bytes(&all);
+    let pending = Pending {
+        previous: expected.to_string(),
+        previous_len: (all.len() - line.len()) as u64,
+        next: next.to_string(),
+        event: String::from_utf8(line[..line.len() - 1].to_vec())?,
+    };
+    if private_read(&dir.join(INTENT), LIMIT)?.is_some() {
+        return Err("another feedback transaction exists".into());
+    }
+    write_atomic(
+        dir,
+        INTENT,
+        "feedback.pending.new",
+        &serde_json_canonicalizer::to_vec(&pending)?,
+    )?;
+    recover(dir, limit, verify)?;
+    Ok(next)
 }
 
 #[cfg(test)]

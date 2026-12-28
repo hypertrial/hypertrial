@@ -1,7 +1,7 @@
 import {expect,test} from "vitest"
 import ts from "typescript"
 import {readFileSync} from "node:fs"
-import {historyCount, inbox, sameReview, validHistory} from "./state"
+import {historyCount, inbox, sameReview, validHistory, validSettings} from "./state"
 
 test("same revision requires the expected log, target and network",()=>{
   const p = {target:"t",network:"n",revision:"r",log:"l"}
@@ -49,4 +49,15 @@ test("source cutoffs combine known lists without inventing records",async()=>{
   expect(cutoffRecords([],null)).toEqual([])
   expect(cutoffRecords([first],{sources_cut_off:[first,{claims:[],sources:["c.py"]}]})).toEqual([first,{claims:[],sources:["c.py"]}])
   expect(cutoffRecords("invalid",{sources_cut_off:[]})).toEqual([])
+})
+
+test("settings require complete, bounded policy and pins",()=>{
+  const settings={tip:"a".repeat(64),week:2,weekly_limit:3,next_weekly_limit:4,fast_seconds:120,nightly:false,
+    used:2,registered_projects:2,transfers:{anthropic:"Not allowed",openai:"Not allowed"}}
+  expect(validSettings(settings)).toBe(true)
+  for (const change of [{tip:"no"},{week:-1},{weekly_limit:0},{next_weekly_limit:1001},
+    {fast_seconds:1.5},{fast_seconds:86401},{nightly:"false"},{used:-1},{registered_projects:1.5},
+    {transfers:{anthropic:"Allowed"}},{transfers:null}]) {
+    expect(validSettings({...settings,...change})).toBe(false)
+  }
 })

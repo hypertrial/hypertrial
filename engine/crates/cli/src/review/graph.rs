@@ -38,7 +38,7 @@ fn closure(index: &Links, start: &str) -> BTreeSet<String> {
 // The record summarizes the whole check, whereas a shared check can reach a
 // different subject in its witness or failing control. Read the pinned trace
 // log for each claim before treating that claim's obligation as corroborated.
-fn trace_qualifies(result: &Value, subject: &Symbol, log: &[u8]) -> bool {
+pub(super) fn trace_qualifies(result: &Value, subject: &Symbol, log: &[u8]) -> bool {
     let Ok(log): std::result::Result<Value, _> = serde_json::from_slice(log) else {
         return false;
     };

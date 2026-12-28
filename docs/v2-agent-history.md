@@ -32,3 +32,9 @@ cargo test --offline --locked --manifest-path engine/Cargo.toml -p hypertrial-cl
 ```
 
 The supported trial keeps a separate copy for a same-revision recheck. The UI test must still find the current claims, with a partial feedback history when a parent pin is superseded. On two private copies it exercises Fix and Not useful separately. It also inserts an agent ruling request during confirmation and requires a stale response to fail without consuming a response slot.
+
+## Additional ranked and browser checks
+
+To produce the two-case fixture, set `HYPERTRIAL_SYNTHETIC_TWO_CASES=1` for generation and the CLI trial, and use fresh output directories for each variant. Keep the original single-case trial. The browser checks run against temporary synthetic copies and use test-only callbacks. Use `HYPERTRIAL_SYNTHETIC_TRIAL` pointing to the appropriate CLI trial output. In the CLI library tests select `synthetic_two_case` and `registry::tests` with the two-case output and `synthetic_ui_response_reaches_next_review` with the single-case output. Include ignored tests and use one test thread. These additional tests cover competing projects, signed submissions made with disposable keys, suspension, reactivation and the next review. Real reviewer identity and owner actions remain separate.
+
+With two cases and `--moves`, the trial also rechecks the failing revision on a separate copy of the synthetic history through that commit. The `rechecked-failure` output supplies the replacement head for the automatic registration regression. That test merges the recheck into a disposable copy retaining the original evidence. It verifies key revocation, replacement signatures, historical pins and the continued presentation hold when a superseded report leaves a store notice.

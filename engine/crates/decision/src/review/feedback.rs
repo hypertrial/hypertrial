@@ -3,7 +3,7 @@
 //! This layer makes no decision on who may write the journal, whether a claim
 //! remains approved, or whether a proposed finding is actually confirmed.
 //! The caller must establish those facts independently before replay.
-use super::{Answer, Candidate, Category, History, Metrics, Preview, rank};
+use super::{Answer, Candidate, Category, History, Metrics, Preview, rank, rank_prioritized};
 use hypertrial_contracts::Digest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -118,6 +118,22 @@ pub struct Report {
     last_week: Option<u64>,
 }
 impl Report {
+    /// Attach independently retained assessments to this exact verified
+    /// journal. Refuse an inconsistent batch without exposing partial credit.
+    /// A legacy journal alone cannot satisfy the shadow gate.
+    pub fn with_shadow_audits(
+        mut self,
+        audits: &[super::ShadowAudit],
+        verify: impl Fn(Category, &super::ShadowAudit) -> bool,
+    ) -> Result<Self, Error> {
+        for audit in audits {
+            if !self.history.audit_shadow(*audit, &verify) {
+                return Err(Error::Unconfirmed);
+            }
+        }
+        Ok(self)
+    }
+
     /// Category totals, including unanswered presentations.
     pub fn category(&self, category: Category) -> Metrics {
         self.history.metrics(category)
@@ -145,6 +161,18 @@ impl Report {
             return None;
         }
         rank(&self.history, week, self.weekly_limit, items)
+    }
+    /// Rank eligible approved breaks first, then verified impact and feedback.
+    pub fn rank_prioritized(
+        &self,
+        week: u64,
+        items: &[Candidate<'_>],
+        priorities: &BTreeMap<Digest, u8>,
+    ) -> Option<Vec<Preview>> {
+        if self.last_week.is_some_and(|last| week < last) {
+            return None;
+        }
+        rank_prioritized(&self.history, week, self.weekly_limit, items, priorities)
     }
 }
 
@@ -295,6 +323,75 @@ mod tests {
     fn replay_ok(events: &[Event], limit: usize) -> Report {
         replay(events, limit, verified).unwrap()
     }
+    #[test]
+    fn replay_never_infers_false_block_judgments_from_usefulness() {
+        let category = Category::BreaksApprovedClaim;
+        let mut events = Vec::new();
+        let mut audits = Vec::new();
+        for n in 0..20 {
+            let finding = pin(n + 101);
+            events.push(shown(2 * n + 1, 1, n + 101, category));
+            events.push(event(
+                2 * n + 2,
+                1,
+                Kind::Answered {
+                    finding,
+                    answer: Answer::Fix,
+                    seconds: 1,
+                },
+            ));
+            audits.push(super::super::ShadowAudit {
+                finding,
+                evidence: pin(n + 301),
+                false_block: false,
+            });
+        }
+        let report = || replay_ok(&events, 20);
+        assert!(!report().category(category).earned);
+        let verify = |kind, a: &super::super::ShadowAudit| kind == category && audits.contains(a);
+        let partial = report()
+            .with_shadow_audits(&audits[..19], verify)
+            .unwrap()
+            .category(category);
+        assert_eq!(partial.unaudited, 1);
+        assert!(!partial.earned);
+        assert!(
+            report()
+                .with_shadow_audits(&audits, verify)
+                .unwrap()
+                .category(category)
+                .earned
+        );
+        let mut adverse = audits.clone();
+        adverse[0].false_block = true;
+        assert!(report().with_shadow_audits(&adverse, verify).is_err());
+        let checked = report()
+            .with_shadow_audits(&adverse, |_, _| true)
+            .unwrap()
+            .category(category);
+        assert_eq!(checked.false_blocks, 1);
+        assert!(!checked.earned);
+        let mut reused = audits.clone();
+        reused[1].evidence = reused[0].evidence;
+        assert!(report().with_shadow_audits(&reused, |_, _| true).is_err());
+        assert!(
+            report()
+                .with_shadow_audits(&[audits[0], audits[0]], verify)
+                .is_err()
+        );
+        assert!(
+            report()
+                .with_shadow_audits(
+                    &[super::super::ShadowAudit {
+                        finding: pin(999),
+                        ..audits[0]
+                    }],
+                    |_, _| true
+                )
+                .is_err()
+        );
+    }
+
     #[test]
     fn replay_counts_silence_unique_answers_and_retained_claims() {
         let c = Category::BehaviorChanged;

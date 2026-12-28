@@ -37,10 +37,12 @@ export interface ResponseBody<T> {
 export interface TrustPath {
   first_unestablished: string
   dependencies: string[]
-  links: {from:string,to:string,status:string}[]
+  links: {from:string,to:string,status:string,missing_evidence?:string|null}[]
   observations: unknown[]
 }
 export interface FeedbackItem {
+  timing?:unknown
+  category?:unknown
   finding:string
   claim:string
   check:string
@@ -55,13 +57,42 @@ export interface FeedbackItem {
   receipt:string
   current:boolean
 }
-export interface Feedback {tip:string,weekly_limit:number,items:FeedbackItem[],history_complete?:boolean,behavior_changed_disabled?:boolean}
+export interface Feedback {tip:string,weekly_limit:number,items:FeedbackItem[],history_complete?:boolean,behavior_changed_disabled?:boolean,approved_break_disabled?:boolean}
+
+export interface OwnerSettings {
+  tip:string
+  week:number
+  weekly_limit:number
+  next_weekly_limit:number
+  fast_seconds:number
+  nightly:boolean
+  used:number
+  registered_projects:number
+  transfers:{anthropic:string,openai:string}
+}
+
+/** A malformed policy must never enable an owner action. */
+export function validSettings(value:unknown): value is OwnerSettings {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const settings = value as Record<string,unknown>
+  const integer = (v:unknown, min:number, max:number) => typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max
+  const transfers = settings.transfers
+  if (!transfers || typeof transfers !== "object" || Array.isArray(transfers)) return false
+  const sources = transfers as Record<string,unknown>
+  return typeof settings.tip === "string" && /^[a-f0-9]{64}$/.test(settings.tip) &&
+    integer(settings.week,0,Number.MAX_SAFE_INTEGER) &&
+    integer(settings.weekly_limit,1,1000) && integer(settings.next_weekly_limit,1,1000) &&
+    integer(settings.fast_seconds,1,86400) && typeof settings.nightly === "boolean" &&
+    integer(settings.used,0,Number.MAX_SAFE_INTEGER) && integer(settings.registered_projects,0,Number.MAX_SAFE_INTEGER) &&
+    typeof sources.anthropic === "string" && typeof sources.openai === "string"
+}
 
 /** Refuse ambiguous feedback before offering a personal action. */
 export function validFeedback(value:unknown): value is Feedback {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false
   const f = value as Record<string,unknown>
   if ((f.history_complete !== undefined && typeof f.history_complete !== "boolean") ||
+      (f.approved_break_disabled !== undefined && typeof f.approved_break_disabled !== "boolean") ||
       (f.behavior_changed_disabled !== undefined && typeof f.behavior_changed_disabled !== "boolean")) return false
   const digest = (v:unknown) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v)
   const integer = (v:unknown, min:number, max:number) => typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max
@@ -82,7 +113,14 @@ export function validFeedback(value:unknown): value is Feedback {
   })
 }
 export interface Summary {
-  trust?: {paths: Record<string,TrustPath>,trusted_base: Record<string,{kind:string,record:unknown,claims:string[],personally_approved:string[]}>}
+  feedback_held?:unknown
+  local_findings?:unknown
+  local_findings_held?:unknown
+  local_findings_incomplete?:unknown
+  onboarding?:unknown
+  timing?:unknown
+  timing_held?:unknown
+  trust?: {paths: Record<string,TrustPath>,trusted_base: Record<string,{kind:string,record:unknown,claims:string[],personally_approved:string[],suspended_approvals?:string[]}>}
   claims: Record<string, Claim>
   findings: unknown[]
   gaps: unknown[]
@@ -95,6 +133,7 @@ export interface Summary {
   environment: unknown
   previous: unknown
   feedback?: unknown
+  settings?: unknown
   spent_usd: string
 }
 export interface Evidence {

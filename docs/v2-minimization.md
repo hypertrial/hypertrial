@@ -1,0 +1,7 @@
+# Bounded reproduction minimization
+
+Confirmation first reruns the complete trace in a fresh environment and compares the failure with the stored result. The search tries deleting individual setup and trailing steps in a deterministic order. It keeps the failed step, earlier calls to the affected subject and constructors. Each candidate must remain a valid structured trace and produce the same failing step, call outcome, observations and reached symbols under the same environment. The existing witness and failing control remain unchanged. After a successful deletion the scan starts again.
+
+Every execution consumes the configured run budget, including the initial and mandatory final reruns. Exhaustion, malformed evidence, unavailable execution and changed environment hold the confirmation. The final run uses a new result and nonce. The archived verifier checks that the reduced steps retain their original order, preserve protected setup and reproduce the original fingerprint. Existing prefix-only packets remain valid under these checks.
+
+This is a bounded single-step deletion search, not a proof of globally minimal setup or semantic state equivalence. A different setup can produce the same recorded observations while differing in unobserved state. Reviewers should inspect the setup and the original failure before attributing the result to code. Repeated trace steps remain unsupported.

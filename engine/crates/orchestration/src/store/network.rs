@@ -147,6 +147,15 @@ impl Store {
             Some(report) => format!("{network} {report}"),
         };
         self.ensure_dirs(&[REVISIONS, revision.as_str()])?;
+        if let (Some((old_network, Some(old_report))), Some(new_report)) =
+            (self.head_entry(revision)?, report)
+            && old_network != *network
+            && manifest.previous.as_ref().is_some_and(|previous| {
+                previous.revision == *revision && previous.network == old_network
+            })
+        {
+            self.write_transition(revision, old_network, old_report, *network, *new_report)?;
+        }
         self.write_atomic(&self.head_path(revision), line.as_bytes())
     }
 

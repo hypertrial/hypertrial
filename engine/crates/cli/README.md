@@ -572,6 +572,8 @@ hypertrial observe-tests --repo PATH --revision COMMIT --image sha256:IMAGE_ID t
 
 A complete observation exits zero, even when an assertion fails. Read every entry in `evidence.tests`. An unavailable or skipped test, import error or truncated report exits nonzero with an incomplete response on standard error. The working tree is excluded. This command neither contacts a model nor writes a claim or approval. Existing tests may be informative without an independent control or reachable witness. Keep reviewing the commit and its intended behavior.
 
-### Go package selection
+### Shared owner review
+
+Use [signed review stages](../../../docs/v2-confirmation.md) and [owner registration and presentation](../../../docs/v2-owner-feedback.md) before responding. The browser can read settings on an owner session. The `update_settings` request uses the current `expected_log` plus a `settings` object with `tip`, `week`, `weekly_limit`, `fast_seconds` and `nightly`. A separate biometric confirmation is required. The allowance changes next Monday UTC. The transfer file remains read-only in the UI.
 
 Use `--directory RELATIVE_PACKAGE` with both `inspect-go` and `observe-go` for a [nested package](../../../docs/v2-go-package-selection.md). Omitting it selects the module root. Imports must resolve within the supported module or standard library.

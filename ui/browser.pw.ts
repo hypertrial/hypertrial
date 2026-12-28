@@ -240,3 +240,168 @@ test("feedback reports incomplete history and a paused category",async({page})=>
   await expect(page.getByText(/Finding feedback is unavailable/)).toBeVisible()
   await expect(page.getByText(/reenable-feedback with a reviewed revision/)).toHaveCount(0)
 })
+
+test("owner updates settings with current pins and sees the refreshed policy",async({page})=>{
+  let policy={tip:"a".repeat(64),week:55,weekly_limit:3,next_weekly_limit:3,fast_seconds:120,nightly:false,
+    used:2,registered_projects:2,transfers:{anthropic:attack,openai:"No permitted requests"}}
+  const writes:unknown[]=[]
+  await page.route("**/review",async route=>{
+    const req=route.request().postDataJSON()
+    if(req.operation==="get_guarantees") return route.fulfill({json:{operation:req.operation,format:req.format,target:"queue",network:"n",revision:"abc",log:"before",owner_session:true,permitted_to_block:false,holds:[],ledger:[],data:{claims:{c:claim},findings:[],gaps:[],settings:policy}}})
+    if(req.operation==="update_settings") {
+      writes.push(req)
+      policy={...policy,tip:"b".repeat(64),next_weekly_limit:req.settings.weekly_limit,fast_seconds:req.settings.fast_seconds,nightly:req.settings.nightly}
+      return route.fulfill({json:{operation:req.operation,format:req.format,target:"queue",network:"n",revision:"abc",log:"before",owner_session:true,permitted_to_block:false,holds:[],ledger:[],data:{}}})
+    }
+    return route.fallback()
+  })
+  await page.setViewportSize({width:375,height:750})
+  await page.goto(origin+"/#"+key)
+  await page.getByRole("button",{name:"Settings",exact:true}).press("Enter")
+  await expect(page.getByText("2 of 3 findings presented")).toBeVisible()
+  await expect(page.getByText(/fresh biometric confirmation/)).toBeVisible()
+  await expect(page.getByText(attack)).toBeVisible()
+  expect(await page.locator("img").count()).toBe(0)
+  expect((await new AxeBuilder({page}).analyze()).violations.map(v=>v.id)).toEqual([])
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(375)
+  await page.getByLabel("Finding allowance starting next week").fill("5")
+  await page.getByLabel("Fast review target in seconds").fill("90")
+  await page.getByLabel("Allow scheduled nightly sweeps").check()
+  await page.getByRole("button",{name:"Update settings"}).click()
+  await expect(page.getByLabel("Finding allowance starting next week")).toHaveValue("5")
+  await expect(page.getByLabel("Fast review target in seconds")).toHaveValue("90")
+  await expect(page.getByLabel("Allow scheduled nightly sweeps")).toBeChecked()
+  expect(writes).toEqual([{format:"hypertrial-review/1",operation:"update_settings",expected_log:"before",settings:{tip:"a".repeat(64),week:55,weekly_limit:5,fast_seconds:90,nightly:true}}])
+})
+
+test("refused settings stay disabled until refresh and malformed settings cannot be changed",async({page})=>{
+  let malformed=false
+  let attempts=0
+  await page.route("**/review",async route=>{
+    const req=route.request().postDataJSON()
+    if(req.operation==="get_guarantees") return route.fulfill({json:{operation:req.operation,format:req.format,target:"queue",network:"n",revision:"abc",log:"before",owner_session:true,permitted_to_block:false,holds:[],ledger:[],data:{claims:{c:claim},findings:[],gaps:[],settings:{tip:malformed?"broken":"a".repeat(64),week:55,weekly_limit:3,next_weekly_limit:3,fast_seconds:120,nightly:false,used:0,registered_projects:1,transfers:{anthropic:"No",openai:"No"}}}}})
+    if(req.operation==="update_settings") { attempts++; return route.fulfill({status:409}) }
+    return route.fallback()
+  })
+  await page.goto(origin+"/#"+key)
+  await page.getByRole("button",{name:"Settings",exact:true}).click()
+  await page.getByLabel("Finding allowance starting next week").fill("1001")
+  await page.getByRole("button",{name:"Update settings"}).click()
+  expect(attempts).toBe(0)
+  await page.getByLabel("Finding allowance starting next week").fill("2")
+  await page.getByRole("button",{name:"Update settings"}).click()
+  await expect(page.getByRole("alert")).toContainText("Settings unconfirmed")
+  await expect(page.getByRole("button",{name:"Update settings"})).toBeDisabled()
+  expect(attempts).toBe(1)
+  malformed=true
+  await page.getByRole("button",{name:"Refresh"}).click()
+  await expect(page.getByText("Settings are unavailable. Refresh to try again.")).toBeVisible()
+  await expect(page.getByRole("button",{name:"Update settings"})).toHaveCount(0)
+})
+
+test("late results remain visible while presentation is pending",async({page})=>{
+  await page.route("**/review", async route=>{
+    const req=route.request().postDataJSON()
+    const data={claims:{c:claim},findings:[{kind:"behavior_changed",claim:"c",sentence:"Queue changed"}],gaps:[],
+      timing:{observations:[{check:"chk-late",outcome:"failed",result_id:"late"}],initial_elapsed_ms:120001,first_result_status:"advisory",initial_within_budget:false,budget_seconds:120}}
+    await route.fulfill({json:{operation:req.operation,data,format:req.format,target:"queue",network:"n",revision:"abc",log:"before",
+      owner_session:true,permitted_to_block:false,holds:[],ledger:[]}})
+  })
+  await page.goto(origin+"/#"+key)
+  await expect(page.getByText(/First local result.*late/)).toBeVisible()
+  await expect(page.getByText("chk-late",{exact:true})).toBeVisible()
+  await expect(page.getByText("Independent confirmation or presentation pending")).toBeVisible()
+  await expect(page.getByText("Behavior changed · Queue changed",{exact:true})).toBeVisible()
+})
+
+test("held agent drafts expose historical observations and handle missing receipts",async({page})=>{
+  let incomplete = false
+  await page.route("**/review", async route=>{
+    const req=route.request().postDataJSON()
+    const data={claims:{c:{...claim,approval_ready:false,status:"proposed",basis:"inferred"}},findings:[],gaps:[],
+      onboarding:{existing_tests:{format:"hypertrial-existing-tests/1",tests:[{id:attack,outcome:"passed"}]},
+        receipt:incomplete ? null : {format:"hypertrial-observation/1",outcome:"passed",control_outcome:"failed"}}}
+    await route.fulfill({json:{operation:req.operation,data,format:req.format,target:"queue",network:"n",revision:"abc",log:"before",
+      owner_session:true,permitted_to_block:false,holds:["incomplete_update"],ledger:[]}})
+  })
+  await page.goto(origin+"/#"+key)
+  await expect(page.getByText("On hold · incomplete update")).toBeVisible()
+  await expect(page.getByText(attack,{exact:true})).toBeVisible()
+  await expect(page.locator("img")).toHaveCount(0)
+  await expect(page.getByText("Negative control",{exact:true})).toBeVisible()
+  await expect(page.getByText("failed",{exact:true})).toBeVisible()
+  incomplete=true
+  await page.getByRole("button",{name:"Refresh"}).click()
+  await expect(page.getByText("Draft observations are incomplete.")).toBeVisible()
+  await expect(page.getByText("Negative control",{exact:true})).toHaveCount(0)
+})
+
+test("local reproductions stay separate from signed feedback and fail closed on changed authority", async ({page})=>{
+  const local={format:"hypertrial-local-finding/1",claim:"c",check:"queue-capacity",case_sha256:key,
+    assessment_sha256:"b".repeat(64),status:"reproduced_local_finding",reviewer_independence:"declared_unverified",
+    independently_confirmed:false,permitted_to_block:false,permitted_to_publish:false,owner_approved:false}
+  let held=false
+  await page.route("**/review", async route=>{
+    const req=route.request().postDataJSON()
+    expect(req.allow_held_feedback).toBe(true)
+    const data={claims:{c:claim},findings:[],gaps:[],feedback_held:true,...(held ? {local_findings_held:true} : {local_findings:[local]})}
+    await route.fulfill({json:{operation:req.operation,data,format:req.format,target:"queue",network:"n",revision:"abc",log:"before",
+      owner_session:true,permitted_to_block:false,holds:[],ledger:[]}})
+  })
+  await page.goto(origin+"/#"+key)
+  const heading=page.getByRole("heading",{name:"Reproduced local findings"})
+  await expect(heading).toBeVisible()
+  await expect(page.getByText(/Signed feedback and owner settings are on hold/)).toBeVisible()
+  await expect(page.getByText(/declared independence, which remains unverified/)).toBeVisible()
+  await expect(page.getByText("queue-capacity")).toBeVisible()
+  await expect(page.getByRole("button",{name:"Fix",exact:true})).toHaveCount(0)
+  local.independently_confirmed=true
+  await page.getByRole("button",{name:"Refresh"}).click()
+  await expect(page.getByText(/Local findings are on hold/)).toBeVisible()
+  await expect(heading).toHaveCount(0)
+  held=true
+  await page.getByRole("button",{name:"Refresh"}).click()
+  await expect(page.getByText(/Local findings are on hold/)).toBeVisible()
+})
+
+test("local review explains a verified difference and warns about incomplete cases and timing", async ({page})=>{
+  const local={format:"hypertrial-local-finding/1",claim:"c",check:"queue-capacity",case_sha256:key,
+    assessment_sha256:"b".repeat(64),status:"reproduced_local_finding",reviewer_independence:"declared_unverified",
+    independently_confirmed:false,permitted_to_block:false,permitted_to_publish:false,owner_approved:false,
+    difference:{expected:'{"raises":"QueueFull"}',observed:'{"returns":null}'}}
+  await page.route("**/review", async route=>{
+    const req=route.request().postDataJSON()
+    const data=req.operation==="get_guarantees" ?
+      {claims:{c:claim},findings:[],gaps:[],local_findings:[local],local_findings_incomplete:true,timing_held:true} :
+      req.operation==="get_evidence" ? {claim,records:{},cited_text:{}} : {affected:[]}
+    await route.fulfill({json:{operation:req.operation,data,format:req.format,target:"queue",network:"n",revision:"abc",log:"before",
+      owner_session:true,permitted_to_block:false,holds:[],ledger:[]}})
+  })
+  await page.goto(origin+"/#"+key)
+  await expect(page.getByText("Local findings are incomplete. A signed review is in progress and its finding is withheld.")).toBeVisible()
+  await expect(page.getByText("Timing is unavailable. This review receives no timing credit.")).toBeVisible()
+  await expect(page.getByText('{"raises":"QueueFull"}')).toBeVisible()
+  await expect(page.getByText('{"returns":null}')).toBeVisible()
+  await page.getByRole("button",{name:"View claim c",exact:true}).click()
+  await expect(page.getByRole("heading",{name:"Claim detail"})).toBeVisible()
+  await expect(page.getByText("Timing is unavailable. This review receives no timing credit.")).toBeVisible()
+})
+
+test("local finding details render bounded text and give a fallback for malformed differences", async ({page})=>{
+  const local={format:"hypertrial-local-finding/1",claim:"c",check:"queue-capacity",case_sha256:key,
+    assessment_sha256:"b".repeat(64),status:"reproduced_local_finding",reviewer_independence:"declared_unverified",
+    independently_confirmed:false,permitted_to_block:false,permitted_to_publish:false,owner_approved:false,
+    difference:{expected:attack,observed:"returned"}}
+  await page.route("**/review", async route=>{
+    const req=route.request().postDataJSON()
+    await route.fulfill({json:{operation:req.operation,data:{claims:{c:claim},findings:[],gaps:[],local_findings:[local]},
+      format:req.format,target:"queue",network:"n",revision:"abc",log:"before",owner_session:true,
+      permitted_to_block:false,holds:[],ledger:[]}})
+  })
+  await page.goto(origin+"/#"+key)
+  await expect(page.getByText(attack,{exact:true})).toBeVisible()
+  await expect(page.locator("img")).toHaveCount(0)
+  local.difference.expected="x".repeat(257)
+  await page.getByRole("button",{name:"Refresh"}).click()
+  await expect(page.getByText("The verified difference is unavailable in this view.")).toBeVisible()
+})

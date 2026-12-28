@@ -1,8 +1,12 @@
 //! Personal feedback is separate from claim decisions. Only a private, verified
 //! case can enter this journal. Authority remains with the trusted local owner.
+pub(super) mod export;
+pub(super) mod policy;
+mod prior;
+pub(super) mod registry;
 use super::{
     Digest, Operation, Request, Result, Scope, Store, Value, confirmation, dossier, graph::Review,
-    journal, json,
+    journal, json, reviewer_keys,
 };
 use hypertrial_contracts::Record;
 use hypertrial_decision::review::{
@@ -47,7 +51,39 @@ fn member(packet: &Value, key: &str, kind: &str) -> Result<Record> {
     }
     Ok(Record::from_value(&value)?)
 }
+fn now_ms() -> Result<u64> {
+    Ok(u64::try_from(
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
+    )?)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WEEK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+struct TestWeekGuard(Option<u64>);
+
+#[cfg(test)]
+impl TestWeekGuard {
+    fn set(week: u64) -> Self {
+        Self(TEST_WEEK.replace(Some(week)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestWeekGuard {
+    fn drop(&mut self) {
+        TEST_WEEK.set(self.0);
+    }
+}
+
 fn week() -> Result<u64> {
+    #[cfg(test)]
+    if let Some(value) = TEST_WEEK.get() {
+        return Ok(value);
+    }
     Ok((SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() / 86400 + 3) / 7)
 }
 fn hash(value: &Value) -> Result<Digest> {
@@ -59,7 +95,9 @@ fn field(value: &Value, key: &str) -> Result<Digest> {
     )?)
 }
 fn dir(scope: &Scope, create: bool) -> Result<Option<PathBuf>> {
-    let path = scope.state.canonicalize()?.join("owner-feedback-v1");
+    let path = registry::owner_path(&scope.state)?;
+    crate::commands::reject_source_overlap(&scope.state.join("owner-feedback-v1"), &scope.source)?;
+    crate::commands::reject_source_overlap(&path, &scope.source)?;
     if create
         && let Err(e) = fs::DirBuilder::new().mode(0o700).create(&path)
         && e.kind() != io::ErrorKind::AlreadyExists
@@ -72,6 +110,35 @@ fn dir(scope: &Scope, create: bool) -> Result<Option<PathBuf>> {
         _ => Err("private feedback directory required".into()),
     }
 }
+pub(super) fn reconcile_feedback(args: &[OsString]) -> Result<()> {
+    let [_, root] = args else {
+        return Err("reconcile-feedback OWNER_STATE".into());
+    };
+    reviewer_keys::reconcile(Path::new(root))?;
+    let path = registry::owner_dir(Path::new(root), false)?;
+    let lock = File::open(&path)?;
+    lock.try_lock()?;
+    policy::reconcile_marker(&path)?;
+    registry::reconcile_marker(&path)?;
+    let policy = policy::read(&path)?;
+    feedback::reconcile(&path, usize::MAX, &|event| {
+        receipt(&path, event).is_ok_and(|v| {
+            let limit = v["weekly_limit"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok());
+            limit.is_some_and(|n| {
+                (1..=1000).contains(&n) && policy.as_ref().is_none_or(|p| p.limit(event.week) == n)
+            })
+        })
+    })?;
+    let ledger = load(&path)?;
+    println!(
+        "{}",
+        json!({"format":"hypertrial-feedback-reconciliation/1","tip":ledger.tip,"weekly_limit":ledger.limit})
+    );
+    Ok(())
+}
+
 fn event_pin(event: &Event) -> Result<Digest> {
     let mut e = event.clone();
     e.id = Digest::of_bytes(b"");
@@ -125,14 +192,18 @@ fn retain(
 }
 struct Checked<'a> {
     dir: &'a Path,
-    attested: Option<(Digest, Digest)>,
+    attested: Vec<(Digest, Digest)>,
 }
 impl Verifier for Checked<'_> {
     fn finding(&self, f: &Finding<'_>, bytes: &[u8]) -> bool {
-        self.attested == Some((f.candidate.id, Digest::of_bytes(bytes)))
+        self.attested
+            .contains(&(f.candidate.id, Digest::of_bytes(bytes)))
     }
     fn queue(&self, findings: &[Finding<'_>]) -> bool {
-        matches!(findings,[one] if self.attested==Some((one.candidate.id,one.disposition_digest)))
+        findings
+            .iter()
+            .map(|f| (f.candidate.id, f.disposition_digest))
+            .eq(self.attested.iter().copied())
     }
     fn event(&self, event: &Event) -> bool {
         receipt(self.dir, event).is_ok()
@@ -142,12 +213,17 @@ struct Ledger {
     tip: Digest,
     sequence: u64,
     limit: Option<usize>,
+    issued: BTreeMap<u64, usize>,
+    replay_limit: usize,
     items: BTreeMap<Digest, Value>,
     order: Vec<Digest>,
     changes: std::collections::BTreeSet<Digest>,
     disabled: bool,
+    approved_break_disabled: bool,
 }
 fn load(dir: &Path) -> Result<Ledger> {
+    #[cfg(test)]
+    super::summary_tests::READS.set(super::summary_tests::READS.get() + 1);
     let events = RefCell::new(Vec::new());
     let (tip, report) = feedback::read(dir, usize::MAX, &|e| {
         if let Ok(r) = receipt(dir, e) {
@@ -161,12 +237,16 @@ fn load(dir: &Path) -> Result<Ledger> {
         tip,
         sequence: 1,
         limit: None,
+        issued: BTreeMap::new(),
+        replay_limit: 0,
         items: BTreeMap::new(),
         order: Vec::new(),
         changes: Default::default(),
         disabled: report.category(Category::BehaviorChanged).disabled,
+        approved_break_disabled: report.category(Category::BreaksApprovedClaim).disabled,
     };
-    let mut issued = BTreeMap::new();
+    let policy = policy::read(dir)?;
+    let now = week()?;
     let mut prefix = Sha256::new();
     for (e, mut r) in events.into_inner() {
         if field(&r, "feedback_tip")?.as_bytes().as_slice() != prefix.clone().finalize().as_slice()
@@ -177,24 +257,44 @@ fn load(dir: &Path) -> Result<Ledger> {
         prefix.update(b"\n");
         let limit = usize::try_from(r["weekly_limit"].as_u64().ok_or("missing limit")?)?;
         if !(1..=1000).contains(&limit)
-            || ledger.limit.replace(limit).is_some_and(|old| old != limit)
+            || e.week > now
+            || policy.as_ref().map_or_else(
+                || ledger.limit.is_some_and(|old| old != limit),
+                |p| p.limit(e.week) != limit,
+            )
         {
             return Err("inconsistent attention limit".into());
         }
+        ledger.limit = Some(limit);
+        ledger.replay_limit = ledger.replay_limit.max(limit);
         ledger.sequence = e.sequence.checked_add(1).ok_or("sequence overflow")?;
         match e.kind {
             Kind::Shown {
                 finding,
-                category: Category::BehaviorChanged,
+                category: category @ (Category::BehaviorChanged | Category::BreaksApprovedClaim),
                 confirmation,
             } => {
-                let count = issued.entry(e.week).or_insert(0usize);
+                let count = ledger.issued.entry(e.week).or_insert(0usize);
                 *count += 1;
-                if *count > limit
+                if (category == Category::BreaksApprovedClaim)
+                    != (r["category"] == "breaks_approved_claim")
+                    || *count > limit
                     || field(&r, "finding")? != finding
                     || field(&r, "disposition")? != confirmation
                 {
                     return Err("unverified presentation".into());
+                }
+                // Only an acknowledged terminal write has a delivery time.
+                let ack =
+                    policy::read_private::<Value>(&dir.join(format!("delivery-{}.json", e.id)))?;
+                if let Some(ack) = ack {
+                    if field(&ack, "presentation")? != e.id
+                        || field(&ack, "finding")? != finding
+                        || !ack["delivery_ms"].is_u64()
+                    {
+                        return Err("invalid presentation acknowledgement".into());
+                    }
+                    r["delivery_ms"] = ack["delivery_ms"].clone();
                 }
                 r["answer"] = Value::Null;
                 ledger.order.push(finding);
@@ -223,10 +323,12 @@ fn load(dir: &Path) -> Result<Ledger> {
                 item["seconds"] = json!(seconds);
             }
             Kind::Reenabled {
-                category: Category::BehaviorChanged,
+                category: category @ (Category::BehaviorChanged | Category::BreaksApprovedClaim),
                 revision,
             } => {
-                if r["operation"] != "reenable_feedback"
+                if (category == Category::BreaksApprovedClaim)
+                    != (r["category"] == "breaks_approved_claim")
+                    || r["operation"] != "reenable_feedback"
                     || field(&r, "category_revision")? != revision
                     || !ledger.changes.insert(revision)
                 {
@@ -236,6 +338,10 @@ fn load(dir: &Path) -> Result<Ledger> {
             _ => return Err("unsupported personal feedback action".into()),
         }
     }
+    if let Some(policy) = policy {
+        ledger.limit = Some(policy.limit(now));
+    }
+    ledger.replay_limit = ledger.replay_limit.max(ledger.limit.unwrap_or(3));
     Ok(ledger)
 }
 type Pins = std::collections::BTreeSet<(String, Digest)>;
@@ -265,18 +371,68 @@ fn ancestry(scope: &Scope, store: &Store) -> Result<(Pins, bool)> {
     }
 }
 
-pub(super) fn projection(scope: &Scope, store: &Store) -> Result<Value> {
-    let Some(path) = dir(scope, false)? else {
-        return Ok(Value::Null);
+fn delivery_timing(item: &Value) -> Option<Value> {
+    let t = &item["intake"];
+    let intake = t["intake_ms"].as_u64()?;
+    let limit = t["budget_seconds"].as_u64()?.checked_mul(1000)?;
+    let confirmation = item["confirmation_ms"].as_u64()?;
+    let delivery = item["delivery_ms"].as_u64()?;
+    let elapsed = delivery.checked_sub(intake)?;
+    if delivery < confirmation {
+        return None;
+    }
+    // A timely no-op, unrelated result or passing rerun cannot earn credit
+    // for a different finding. The receipt already binds this intake to the
+    // project's exact revision and network.
+    let fingerprint = item["failure_sha256"]
+        .as_str()
+        .filter(|s| Digest::from_hex(s).is_ok());
+    let matched = fingerprint.is_some()
+        && item["check"].is_string()
+        && t["observations"].as_array().is_some_and(|rows| {
+            let mut matching = rows.iter().filter(|row| row["check"] == item["check"]);
+            matching.next().is_some_and(|row| {
+                row["outcome"] == "failed" && row["failure_sha256"].as_str() == fingerprint
+            }) && matching.next().is_none()
+        });
+    let timely = matched
+        && t["first_result_status"] == "advisory"
+        && t["first_result_ms"]
+            .as_u64()
+            .is_some_and(|first| first >= intake && first <= delivery)
+        && elapsed <= limit;
+    Some(
+        json!({"confirmation_ms":confirmation,"delivery_ms":delivery,
+        "confirmation_elapsed_ms":confirmation.checked_sub(intake)?,
+        "delivery_elapsed_ms":elapsed,"timely_delivery":timely}),
+    )
+}
+
+// A personal summary must describe one journal tip, including the weekly usage.
+pub(super) fn projection(
+    scope: &Scope,
+    store: &Store,
+    owner: bool,
+) -> Result<(Value, Option<Value>)> {
+    let path = dir(scope, false)?;
+    let guard = path.as_ref().map(File::open).transpose()?;
+    if let Some(lock) = &guard {
+        lock.try_lock_shared()?;
+    }
+    let ledger = path.as_deref().map(load).transpose()?;
+    let settings = owner
+        .then(|| policy::view_locked(scope, path.as_deref().zip(ledger.as_ref())))
+        .transpose()?;
+    let feedback = match ledger {
+        Some(ledger) if ledger.limit.is_some() => history(scope, store, &ledger)?,
+        _ => Value::Null,
     };
-    let lock = File::open(&path)?;
-    lock.try_lock_shared()?;
-    let ledger = load(&path)?;
+    Ok((feedback, settings))
+}
+
+fn history(scope: &Scope, store: &Store, ledger: &Ledger) -> Result<Value> {
     let (revisions, complete) = ancestry(scope, store)?;
     let mut items = Vec::new();
-    if ledger.limit.is_none() {
-        return Ok(Value::Null);
-    }
     for id in &ledger.order {
         let item = &ledger.items[id];
         if item["target"] != scope.target
@@ -293,6 +449,7 @@ pub(super) fn projection(scope: &Scope, store: &Store) -> Result<Value> {
         let mut row = json!({});
         for key in [
             "finding",
+            "category",
             "claim",
             "check",
             "revision",
@@ -307,6 +464,7 @@ pub(super) fn projection(scope: &Scope, store: &Store) -> Result<Value> {
         ] {
             row[key] = item[key].clone();
         }
+        row["timing"] = json!(delivery_timing(item));
         row["current"] = json!(
             item["network"] == scope.network.to_string()
                 && item["revision"] == scope.revision.as_str()
@@ -314,7 +472,7 @@ pub(super) fn projection(scope: &Scope, store: &Store) -> Result<Value> {
         items.push(row);
     }
     Ok(
-        json!({"tip":ledger.tip,"weekly_limit":ledger.limit,"items":items,"behavior_changed_disabled":ledger.disabled,"history_complete":complete}),
+        json!({"tip":ledger.tip,"weekly_limit":ledger.limit,"items":items,"behavior_changed_disabled":ledger.disabled,"approved_break_disabled":ledger.approved_break_disabled,"history_complete":complete}),
     )
 }
 
@@ -388,21 +546,23 @@ fn answer_with(
         "receipt":item["receipt"],"weekly_limit":limit,"seconds":response.seconds,"target":scope.target,"revision":scope.revision,
         "network":scope.network,"expected_log":log,"feedback_tip":ledger.tip});
     retain(&path, &mut event, body, confirm)?;
+    scope.revalidate()?;
     let _decision = journal::guard_decision(scope, &review.history, log)?;
     let tip = delivery::record_response(
         &path,
         ledger.tip,
-        limit,
+        ledger.replay_limit,
         &event,
         &Checked {
             dir: &path,
-            attested: None,
+            attested: Vec::new(),
         },
     )?;
     Ok(json!({"recorded":req.operation,"finding":finding,"tip":tip}))
 }
 
 fn reenable_with(
+    category: Category,
     path: &Path,
     expected: Digest,
     revision: Digest,
@@ -412,7 +572,16 @@ fn reenable_with(
     let lock = File::open(path)?;
     lock.try_lock()?;
     let ledger = load(path)?;
-    if !ledger.disabled || ledger.tip != expected || ledger.changes.contains(&revision) {
+    let (disabled, name, label) = match category {
+        Category::BehaviorChanged => (ledger.disabled, "behavior_changed", "Behavior changed"),
+        Category::BreaksApprovedClaim => (
+            ledger.approved_break_disabled,
+            "breaks_approved_claim",
+            "Breaks an approved claim",
+        ),
+        _ => return Err("unsupported feedback category".into()),
+    };
+    if !disabled || ledger.tip != expected || ledger.changes.contains(&revision) {
         return Err("category is active, stale tip or already reviewed revision".into());
     }
     let limit = ledger.limit.ok_or("missing attention limit")?;
@@ -421,16 +590,15 @@ fn reenable_with(
         id: Digest::of_bytes(b""),
         week: week()?,
         sequence: ledger.sequence,
-        kind: Kind::Reenabled {
-            category: Category::BehaviorChanged,
-            revision,
-        },
+        kind: Kind::Reenabled { category, revision },
     };
     let body = json!({"operation":"reenable_feedback","owner":owner,"target":"All targets in this local state",
-        "claim":"Behavior changed","category_revision":revision,"feedback_tip":expected,"weekly_limit":limit,
-        "scope":"I independently reviewed this revision of the behavior-change category. Resume advisory delivery across this state. Preserve weekly usage and reset recent category performance. No enforcement."});
+        "claim":label,"category":name,"category_revision":revision,"feedback_tip":expected,"weekly_limit":limit,
+        "scope":"I independently reviewed this revision of the selected category. Resume advisory delivery across this state. Preserve weekly usage and reset recent category performance. No enforcement."});
     retain(path, &mut event, body, confirm)?;
-    let tip = feedback::append(path, expected, &event, limit, &|e| receipt(path, e).is_ok())?;
+    let tip = feedback::append(path, expected, &event, ledger.replay_limit, &|e| {
+        receipt(path, e).is_ok()
+    })?;
     Ok(
         json!({"recorded":"reenable_feedback","tip":tip,"permitted_to_block":false,"permitted_to_publish":false}),
     )
@@ -440,7 +608,12 @@ pub(super) fn reenable(args: &[OsString]) -> Result<()> {
     let [prefix @ .., flag, revision, tip] = args else {
         return Err("missing category revision and feedback tip".into());
     };
-    if flag != "--category-revision" || !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+    let category = match flag.to_str() {
+        Some("--category-revision") => Category::BehaviorChanged,
+        Some("--approved-break-revision") => Category::BreaksApprovedClaim,
+        _ => return Err("expected a reviewed category revision".into()),
+    };
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return Err("category changes require an interactive terminal and pins".into());
     }
     let scope = Scope::parse(prefix)?;
@@ -461,40 +634,30 @@ pub(super) fn reenable(args: &[OsString]) -> Result<()> {
     println!(
         "{}",
         reenable_with(
+            category,
             &path,
             expected,
             revision,
             &format!("owner/{owner}"),
-            confirmation::attest
+            |body| {
+                confirmation::attest(body)?;
+                scope.revalidate()
+            }
         )?
     );
     Ok(())
 }
 
 pub(super) fn present(args: &[OsString]) -> Result<()> {
-    let [
-        prefix @ ..,
-        flag,
-        case_path,
-        case,
-        receipt,
-        limit_flag,
-        limit,
-    ] = args
-    else {
-        return Err("missing case pins".into());
-    };
-    if flag != "--case"
-        || limit_flag != "--weekly-limit"
-        || !io::stdin().is_terminal()
-        || !io::stderr().is_terminal()
-    {
-        return Err(
-            "presentation requires an interactive owner terminal, case pins and weekly limit"
-                .into(),
-        );
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return Err("presentation requires an interactive owner terminal".into());
     }
-    let scope = Scope::parse(prefix)?;
+    if args[0] == "register-review" {
+        return registry::register(args);
+    }
+    let [_, root] = args else {
+        return Err("use register-review for each target, then present OWNER_STATE".into());
+    };
     eprintln!(
         "Enter your name for attribution. Confirm only after independently checking both reviewer identities, independence and receipt."
     );
@@ -504,17 +667,51 @@ pub(super) fn present(args: &[OsString]) -> Result<()> {
     if owner.is_empty() || owner.len() > 80 || owner.chars().any(char::is_control) {
         return Err("presentation cancelled".into());
     }
-    let input = Presentation {
-        dir: Path::new(case_path),
-        case: Digest::from_hex(case.to_str().ok_or("case")?)?,
-        receipt: Digest::from_hex(receipt.to_str().ok_or("receipt")?)?,
-        limit: limit.to_str().ok_or("limit")?.parse()?,
-        owner: &format!("owner/{owner}"),
-    };
-    println!("{}", present_with(&scope, &input, confirmation::attest)?);
+    let owner = format!("owner/{owner}");
+    let root = Path::new(root);
+    let result = registry::present(root, &owner, confirmation::attest)?;
+    let mut out = io::stdout().lock();
+    writeln!(out, "{result}")?;
+    out.flush()?;
+    if out.is_terminal() {
+        let delivered = now_ms()?;
+        let path = registry::owner_dir(root, false)?;
+        let guard = File::open(&path)?;
+        guard.try_lock()?;
+        let id = field(&result, "presentation")?;
+        let finding = field(&result, "finding")?;
+        let ledger = load(&path)?;
+        let Some(item) = ledger.items.get(&finding) else {
+            return Err("missing presentation".into());
+        };
+        if hash(&{
+            let mut prior = item.clone();
+            let map = prior
+                .as_object_mut()
+                .ok_or("missing presentation receipt")?;
+            for key in ["answer", "seconds", "delivery_ms"] {
+                map.remove(key);
+            }
+            prior
+        })? != id
+        {
+            return Err("presentation receipt changed".into());
+        }
+        policy::save(
+            &path.join(format!("delivery-{id}.json")),
+            &json!({"presentation":id,"finding":finding,"delivery_ms":delivered}),
+        )?;
+    }
     Ok(())
 }
 
+struct Case<'a> {
+    dir: &'a Path,
+    case: Digest,
+    receipt: Digest,
+}
+
+#[cfg(test)]
 struct Presentation<'a> {
     dir: &'a Path,
     case: Digest,
@@ -523,6 +720,7 @@ struct Presentation<'a> {
     owner: &'a str,
 }
 
+#[cfg(test)]
 fn present_with(
     scope: &Scope,
     input: &Presentation<'_>,
@@ -532,13 +730,103 @@ fn present_with(
     if !(1..=1000).contains(&limit) {
         return Err("weekly limit outside supported range".into());
     }
-    let store = scope.pinned()?;
-    let review = scope.load(&store)?;
-    let (summary, packet, disposition) = dossier::verified(input.dir, input.case, input.receipt)?;
-    let header = &summary["scope"];
+    let cases = [Case {
+        dir: input.dir,
+        case: input.case,
+        receipt: input.receipt,
+    }];
+    present_batch(scope, &cases, limit, input.owner, confirm)
+}
+
+struct Prepared {
+    stored_id: String,
+    pending_previous: Option<hypertrial_contracts::CheckResult>,
+    previous: Option<hypertrial_contracts::CheckResult>,
+    confirmed_ms: Option<u64>,
+    scope: Scope,
+    finding: Digest,
+    pin: Digest,
+    evidence: Digest,
+    original: hypertrial_contracts::CheckResult,
+    fresh: hypertrial_contracts::CheckResult,
+    disposition: hypertrial_orchestration::confirmation::reviews::Disposition,
+    verdict: Value,
+    claim: String,
+    check: String,
+    failure_sha256: Option<String>,
+    statement: Value,
+    original_check: Value,
+    case: Digest,
+    receipt: Digest,
+}
+impl Prepared {
+    fn category(&self) -> Category {
+        if self.previous.is_some() {
+            Category::BreaksApprovedClaim
+        } else {
+            Category::BehaviorChanged
+        }
+    }
+    fn label(&self) -> &'static str {
+        if self.previous.is_some() {
+            "breaks_approved_claim"
+        } else {
+            "behavior_changed"
+        }
+    }
+}
+/// A request-local snapshot for validating every case against the same source.
+pub(super) struct PacketContext {
+    network: hypertrial_contracts::Network,
+    snapshot: Digest,
+    adapter_tree: Digest,
+    records: Digest,
+}
+
+impl PacketContext {
+    pub(super) fn new(scope: &Scope, store: &Store) -> Result<Self> {
+        let (network, manifest) = store.load_network(&scope.revision)?;
+        let tmp = tempfile::tempdir()?;
+        let tree = scope.snapshot(&tmp.path().join("confirmed"))?;
+        if tree.digest() != manifest.snapshot_digest {
+            return Err("changed source".into());
+        }
+        Self::from_verified(network, &tree)
+    }
+
+    pub(super) fn from_verified(
+        network: hypertrial_contracts::Network,
+        tree: &hypertrial_repository::Snapshot,
+    ) -> Result<Self> {
+        let records = Digest::of_bytes(&serde_json_canonicalizer::to_vec(
+            &network.records().collect::<Vec<_>>(),
+        )?);
+        Ok(Self {
+            network,
+            snapshot: tree.digest(),
+            adapter_tree: hypertrial_adapters::snapshot_digest(tree.root())?,
+            records,
+        })
+    }
+}
+
+// Shared by signed delivery and local observations. This verifies the actual
+// pinned source and both archived runs before either workflow can use a case.
+pub(super) fn validate_packet(
+    scope: &Scope,
+    context: &PacketContext,
+    review: &Review,
+    header: &Value,
+    packet: &Value,
+) -> Result<(
+    hypertrial_contracts::Claim,
+    hypertrial_contracts::Check,
+    hypertrial_contracts::CheckResult,
+    hypertrial_contracts::CheckResult,
+    hypertrial_contracts::CheckResult,
+)> {
     if !review.holds.is_empty()
         || header["holds"] != json!([])
-        || !disposition.eligible_for_owner_review()
         || header["target"] != scope.target
         || header["network"] != scope.network.to_string()
         || packet["network_revision"] != scope.revision.as_str()
@@ -549,16 +837,14 @@ fn present_with(
     {
         return Err("incomplete review or changed confirmation scope".into());
     }
-    let (network, manifest) = store.load_network(&scope.revision)?;
-    let records: Vec<_> = network.records().collect();
-    if packet["snapshot"] != manifest.snapshot_digest.to_string()
-        || field(&packet, "network_records_sha256")?
-            != Digest::of_bytes(&serde_json_canonicalizer::to_vec(&records)?)
+    let network = &context.network;
+    if packet["snapshot"] != context.snapshot.to_string()
+        || field(packet, "network_records_sha256")? != context.records
     {
         return Err("confirmation evidence changed".into());
     }
     let record = |key: &str, kind: &str| -> Result<Record> {
-        let r = member(&packet, key, kind)?;
+        let r = member(packet, key, kind)?;
         if r.common().revision != scope.revision || network.get(r.id()) != Some(&r) {
             return Err("packet record not current".into());
         }
@@ -580,7 +866,7 @@ fn present_with(
         return Err("not the reported behavior change".into());
     }
     let run = |key: &str, log: &str| -> Result<_> {
-        let Record::Result(result) = member(&packet, key, "result")? else {
+        let Record::Result(result) = member(packet, key, "result")? else {
             return Err("expected an execution".into());
         };
         if result.common.revision != scope.revision
@@ -593,29 +879,64 @@ fn present_with(
     };
     let original = run("original_result", "original_log")?;
     let fresh = run("fresh_result", "fresh_log")?;
-    let Record::Check(minimized) = member(&packet, "minimized_check", "check")? else {
+    let Record::Check(minimized) = member(packet, "minimized_check", "check")? else {
         return Err("missing reproducer".into());
     };
-    let tmp = tempfile::tempdir()?;
-    let tree = scope.snapshot(&tmp.path().join("confirmed"))?;
-    if tree.digest() != manifest.snapshot_digest
-        || field(&packet, "adapter_tree")? != hypertrial_adapters::snapshot_digest(tree.root())?
+    if field(packet, "adapter_tree")? != context.adapter_tree
         || stored.outcome != hypertrial_contracts::RunOutcome::Failed
         || stored.common.id == original.common.id
         || stored.common.id == fresh.common.id
+        || original.common.id == fresh.common.id
         || packet["stored_log"]["result"] != stored.common.id.as_str()
         || packet["stored_log"]["purpose"] != "changed"
     {
         return Err("changed source or failure evidence".into());
     }
     hypertrial_orchestration::confirmation::verify_archived_mismatch(
-        &packet,
+        packet,
         claim.subject(),
         &check,
         &minimized,
         &original,
         &fresh,
     )?;
+    Ok((claim, check, stored, original, fresh))
+}
+
+fn prepare(
+    scope: &Scope,
+    store: &Store,
+    review: &Review,
+    input: &Case<'_>,
+    keys: Option<&reviewer_keys::Registry>,
+) -> Result<Prepared> {
+    let context = PacketContext::new(scope, store)?;
+    prepare_with_context(scope, store, review, input, keys, &context)
+}
+
+fn prepare_with_context(
+    scope: &Scope,
+    store: &Store,
+    review: &Review,
+    input: &Case<'_>,
+    keys: Option<&reviewer_keys::Registry>,
+    context: &PacketContext,
+) -> Result<Prepared> {
+    let (summary, packet, disposition) = match keys {
+        Some(keys) => dossier::verified_signed_loaded(input.dir, input.case, input.receipt, keys)?,
+        #[cfg(test)]
+        None => dossier::verified(input.dir, input.case, input.receipt)?,
+        #[cfg(not(test))]
+        None => return Err("reviewer registry required".into()),
+    };
+    let header = &summary["scope"];
+    if !disposition.eligible_for_owner_review() {
+        return Err("independent signed assessment required".into());
+    }
+    let (claim, check, stored, original, fresh) =
+        validate_packet(scope, context, review, header, &packet)?;
+    let cid = claim.common.id.as_str();
+    let check_id = check.common.id.as_str();
     let evidence = field(header, "packet")?;
     let verdict = &summary["disposition"];
     let pin = hash(verdict)?;
@@ -627,90 +948,184 @@ fn present_with(
         check_id,
         stored.common.id
     ]))?;
-    let assessment = |name: &str| -> Result<Assessment> {
-        let reviewer = verdict[name]["reviewer"]
-            .as_str()
-            .ok_or("missing reviewer")?;
-        Ok(Assessment {
-            reviewer: Digest::of_bytes(reviewer.as_bytes()),
-            packet: evidence,
-            blind: name == "first",
-            confirmed: verdict[name]["verdict"] == "code_violation",
-        })
+    let pass = prior::passing_predecessor(scope, store, review, &claim, &check)?;
+    let stored_id = stored.common.id.to_string();
+    let (previous, pending_previous) = if prior::supported(
+        review,
+        cid,
+        &std::collections::BTreeSet::from([stored_id.clone()]),
+    ) {
+        (pass, None)
+    } else {
+        (None, pass)
     };
-    let fix = verdict["second"]["suggested_fix"]
-        .as_str()
-        .ok_or("missing fix")?;
-    let candidate = Candidate {
-        id: finding,
-        category: Category::BehaviorChanged,
-        cause: Triage::Code,
-        authority: Authority::None,
-        check: hash(&packet["original_check"])?,
-        previous: None,
-        failure: &original,
-        fresh: &fresh,
-        same_violation: true,
-        minimized: evidence,
-        reviews: [assessment("first")?, assessment("second")?],
-        suggested_fix: fix,
-    };
-    let findings = [Finding {
-        candidate,
-        disposition: &disposition,
-        disposition_digest: pin,
-    }];
+    Ok(Prepared {
+        stored_id,
+        pending_previous,
+        previous,
+        confirmed_ms: None,
+        scope: scope.clone(),
+        finding,
+        pin,
+        evidence,
+        original,
+        fresh,
+        disposition,
+        verdict: verdict.clone(),
+        claim: cid.to_owned(),
+        check: check_id.to_owned(),
+        failure_sha256: crate::sweep::failure_fingerprint(&check, &packet["stored_log"]),
+        statement: serde_json::to_value(claim.statement())?,
+        original_check: packet["original_check"].clone(),
+        case: input.case,
+        receipt: input.receipt,
+    })
+}
+
+#[cfg(test)]
+fn present_batch(
+    scope: &Scope,
+    inputs: &[Case<'_>],
+    limit: usize,
+    owner: &str,
+    confirm: impl FnOnce(&Value) -> Result<()>,
+) -> Result<Value> {
+    if !(1..=1000).contains(&limit) || inputs.is_empty() || inputs.len() > 32 {
+        return Err("invalid batch or weekly limit".into());
+    }
+    let store = scope.pinned()?;
+    let review = scope.load(&store)?;
+    let prepared: Vec<_> = inputs
+        .iter()
+        .map(|c| prepare(scope, &store, &review, c, None))
+        .collect::<Result<_>>()?;
     let path = dir(scope, true)?.ok_or("missing feedback directory")?;
     let lock = File::open(&path)?;
     lock.try_lock()?;
-    let ledger = load(&path)?;
+    present_prepared(&path, &prepared, limit, owner, None, confirm)
+}
+
+fn candidate(p: &Prepared) -> Result<Candidate<'_>> {
+    let reviewer = |name: &str| -> Result<Assessment> {
+        Ok(Assessment {
+            reviewer: Digest::of_bytes(
+                p.verdict[name]["reviewer"]
+                    .as_str()
+                    .ok_or("missing reviewer")?
+                    .as_bytes(),
+            ),
+            packet: p.evidence,
+            blind: name == "first",
+            confirmed: p.verdict[name]["verdict"] == "code_violation",
+        })
+    };
+    let check = hash(&p.original_check)?;
+    Ok(Candidate {
+        id: p.finding,
+        category: p.category(),
+        cause: Triage::Code,
+        authority: if p.previous.is_some() {
+            Authority::Personal
+        } else {
+            Authority::None
+        },
+        check,
+        previous: p.previous.as_ref().map(|value| (check, value)),
+        failure: &p.original,
+        fresh: &p.fresh,
+        same_violation: true,
+        minimized: p.evidence,
+        reviews: [reviewer("first")?, reviewer("second")?],
+        suggested_fix: p.verdict["second"]["suggested_fix"]
+            .as_str()
+            .ok_or("missing fix")?,
+    })
+}
+
+// The caller holds the exclusive owner lock. Replay verifies earlier weeks
+// against their original policy. Only this week's allowance controls selection.
+fn present_prepared(
+    path: &Path,
+    prepared: &[Prepared],
+    limit: usize,
+    owner: &str,
+    inventory: Option<Digest>,
+    confirm: impl FnOnce(&Value) -> Result<()>,
+) -> Result<Value> {
+    let mut findings = Vec::new();
+    for p in prepared {
+        findings.push(Finding {
+            candidate: candidate(p)?,
+            disposition: &p.disposition,
+            disposition_digest: p.pin,
+        });
+    }
+    let ledger = load(path)?;
     if ledger.limit.is_some_and(|n| n != limit) {
         return Err("weekly limit differs from the owner journal".into());
     }
+    let current_week = week()?;
+    let verifier = Checked {
+        dir: path,
+        attested: prepared.iter().map(|p| (p.finding, p.pin)).collect(),
+    };
+    if ledger.issued.get(&current_week).copied().unwrap_or(0) >= limit {
+        return Err("no finding eligible within weekly limit".into());
+    }
+    let replay_limit = ledger.replay_limit.max(limit);
+    let delivery = delivery::preview(path, replay_limit, current_week, &findings, &verifier)?;
+    if delivery.journal != ledger.tip {
+        return Err("stale journal tip".into());
+    }
+    let selected = next_eligible(&delivery.items)?;
+    let chosen = prepared
+        .iter()
+        .find(|p| p.finding == selected.finding)
+        .ok_or("missing ranked finding")?;
     let mut event = Event {
         version: VERSION,
         id: Digest::of_bytes(b""),
-        week: week()?,
+        week: current_week,
         sequence: ledger.sequence,
         kind: Kind::Shown {
-            finding,
-            category: Category::BehaviorChanged,
-            confirmation: pin,
+            finding: chosen.finding,
+            category: chosen.category(),
+            confirmation: chosen.pin,
         },
     };
-    let body = json!({"operation":"present_reviewed_finding","target":scope.target,"revision":scope.revision,"network":scope.network,
-        "claim":cid,"statement":claim.statement(),"check":check_id,"case":input.case,"receipt":input.receipt,"packet":evidence,"disposition":pin,"owner":input.owner,
-        "weekly_limit":limit,"week":event.week,"feedback_tip":ledger.tip,"finding":finding,"impact":verdict["priority"],"rank":1,
-        "scope":"I attest this is the entire confirmed queue for this pinned revision. I independently checked this reproduction, both reviewer identities, first-review blinding, independence and the suggested fix. Authorize one advisory presentation only.",
-        "reviewers":[verdict["first"]["reviewer"],verdict["second"]["reviewer"]],"suggested_fix":fix});
-    // Only one candidate is accepted per command. Check remaining attention before
-    // asking the owner to attest the external evidence and authorizing delivery.
-    let (_, report) = feedback::read(&path, limit, &|e| receipt(&path, e).is_ok())?;
-    let ranks = report
-        .rank(event.week, std::slice::from_ref(&findings[0].candidate))
-        .ok_or("invalid ranking")?;
-    if !matches!(ranks.as_slice(),[one] if !one.deferred && one.id==finding && one.rank==1) {
-        return Err("not eligible within the weekly attention limit".into());
-    }
-    retain(&path, &mut event, body, confirm)?;
-    let verifier = Checked {
-        dir: &path,
-        attested: Some((finding, pin)),
-    };
+    let scope = &chosen.scope;
+    let queue:Vec<_>=prepared.iter().map(|p|json!({"finding":p.finding,"category":p.label(),"case":p.case,"receipt":p.receipt,"packet":p.evidence,"disposition":p.pin,"claim":p.claim,"statement":p.statement,"check":p.check,"impact":p.verdict["priority"],"suggested_fix":p.verdict["second"]["suggested_fix"],"reviewers":[p.verdict["first"]["reviewer"],p.verdict["second"]["reviewer"]]})).collect();
+    let intake =
+        crate::sweep::change_timing(&scope.state, &scope.target, &scope.revision, scope.network)?;
+    let body = json!({"operation":"present_reviewed_finding","category":chosen.label(),"prior_pass":chosen.previous.as_ref().map(|p| &p.common.id),"confirmation_ms":chosen.confirmed_ms,"intake":intake,"target":scope.target,"revision":scope.revision,"network":scope.network,"claim":chosen.claim,"statement":chosen.statement,"check":chosen.check,"failure_sha256":chosen.failure_sha256,"case":chosen.case,"receipt":chosen.receipt,"packet":chosen.evidence,"disposition":chosen.pin,"owner":owner,"weekly_limit":limit,"week":current_week,"feedback_tip":ledger.tip,"finding":chosen.finding,"impact":chosen.verdict["priority"],"rank":selected.rank,"inventory":inventory,"queue_binding":queue_binding(&queue)?,"scope":"I checked this selected reproduction, reviewer identities, first-review blinding, independence and suggested fix. I am confirming this finding only. Authorize this one advisory presentation.","reviewers":[chosen.verdict["first"]["reviewer"],chosen.verdict["second"]["reviewer"]],"suggested_fix":chosen.verdict["second"]["suggested_fix"]});
+    retain(path, &mut event, body, confirm)?;
     let tip = delivery::record_shown(
-        &path,
+        path,
         ledger.tip,
-        limit,
+        replay_limit,
         event.week,
         event.id,
         event.sequence,
         &findings,
-        finding,
+        chosen.finding,
         &verifier,
     )?;
     Ok(
-        json!({"format":"hypertrial-presentation/1","finding":finding,"claim":cid,"check":check_id,"rank":ranks[0].rank,"suggested_fix":fix,"tip":tip,"permitted_to_block":false,"permitted_to_publish":false}),
+        json!({"format":"hypertrial-presentation/1","category":chosen.label(),"presentation":event.id,"target":scope.target,"revision":scope.revision,"finding":chosen.finding,"claim":chosen.claim,"check":chosen.check,"rank":selected.rank,"suggested_fix":chosen.verdict["second"]["suggested_fix"],"tip":tip,"permitted_to_block":false,"permitted_to_publish":false}),
     )
+}
+
+fn queue_binding(queue: &[Value]) -> Result<Value> {
+    Ok(json!({"queue_sha256":hash(&json!(queue))?,"queue_count":queue.len()}))
+}
+
+fn next_eligible(
+    ranks: &[hypertrial_orchestration::delivery::Item],
+) -> Result<&hypertrial_orchestration::delivery::Item> {
+    ranks
+        .iter()
+        .find(|r| !r.deferred)
+        .ok_or_else(|| "no finding eligible within weekly limit".into())
 }
 
 #[cfg(test)]

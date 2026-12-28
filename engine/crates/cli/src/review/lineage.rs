@@ -3,6 +3,7 @@
 use super::{Result, Scope, Store, Value, json};
 use hypertrial_contracts::{Network, Record, RecordId};
 use hypertrial_decision::{ClaimPair, PreservationHold, SupportKind, compare_preservation};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
@@ -62,9 +63,10 @@ impl History {
     pub(super) fn load(
         scope: &Scope,
         store: &Store,
-        mut child: Network,
+        current: &Network,
         claims: &mut BTreeMap<String, Value>,
     ) -> Result<Self> {
+        let mut child = Cow::Borrowed(current);
         let mut history = Self::default();
         let mut candidates: BTreeSet<RecordId> = child
             .records()
@@ -127,7 +129,7 @@ impl History {
             history
                 .0
                 .push((prior, candidates.iter().map(ToString::to_string).collect()));
-            child = parent;
+            child = Cow::Owned(parent);
             previous = manifest.previous;
         }
         Ok(history)
