@@ -208,6 +208,7 @@ function localFindings(panel, data) {
     const rows = Array.isArray(values) ? values.map(recordObject) : [];
     const pin = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
     if (data.local_findings_held !== undefined || !Array.isArray(values) || rows.length > 256 ||
+        (data.local_findings_incomplete !== undefined && data.local_findings_incomplete !== true) ||
         new Set(rows.map(r => r.case_sha256)).size !== rows.length ||
         rows.some(r => r.format !== "hypertrial-local-finding/1" || r.status !== "reproduced_local_finding" ||
             r.reviewer_independence !== "declared_unverified" || r.independently_confirmed !== false ||
@@ -217,13 +218,25 @@ function localFindings(panel, data) {
         panel.append(node("p", "Local findings are on hold. Check the case files and refresh.", "note warning"));
         return;
     }
+    if (data.local_findings_incomplete === true) {
+        panel.append(node("p", "Local findings are incomplete. A signed review is in progress and its finding is withheld.", "note warning"));
+    }
     if (!rows.length)
         return;
     panel.append(node("h2", "Reproduced local findings"), node("p", "A fresh run reproduced each failure. The assessing agent declared independence, which remains unverified. These findings stay out of the signed inbox.", "muted"));
     for (const r of rows) {
         const claim = data.claims[recordText(r.claim)];
         const section = node("article");
-        section.append(node("h3", claim.sentence), row("Failed check", recordText(r.check)), fold("Reproduction evidence", { claim: r.claim, case_sha256: r.case_sha256, assessment_sha256: r.assessment_sha256 }));
+        section.append(node("h3", claim.sentence), row("Failed check", recordText(r.check)));
+        const difference = recordObject(r.difference);
+        if (typeof difference.expected === "string" && difference.expected.length <= 256 &&
+            typeof difference.observed === "string" && difference.observed.length <= 256) {
+            section.append(row("Expected", difference.expected), row("Observed", difference.observed));
+        }
+        else {
+            section.append(node("p", "The verified difference is unavailable in this view.", "muted"));
+        }
+        section.append(button("View claim " + claim.id, () => showClaim(claim), "link"), fold("Reproduction evidence", { claim: r.claim, case_sha256: r.case_sha256, assessment_sha256: r.assessment_sha256 }));
         panel.append(section);
     }
 }
@@ -451,6 +464,9 @@ async function render(next) {
             panel.append(node("p", "On hold · " + view.holds.map(s => s.replaceAll("_", " ")).join(", "), "note warning"));
         if (d.feedback_held === true) {
             panel.append(node("p", "Signed feedback and owner settings are on hold. Local review remains available.", "note warning"));
+        }
+        if (d.timing_held === true) {
+            panel.append(node("p", "Timing is unavailable. This review receives no timing credit.", "note warning"));
         }
         switch (next) {
             case "Change review": {

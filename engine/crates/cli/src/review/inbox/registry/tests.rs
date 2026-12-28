@@ -7,7 +7,7 @@ fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
+pub(super) fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
     private_dir(destination)?;
     for entry in fs::read_dir(source)? {
         let entry = entry?;
@@ -454,6 +454,21 @@ fn automatic_refresh_replaces_revoked_reviews_only_with_complete_retained_eviden
             network,
             ..scope.clone()
         };
+        // Modern rechecks carry proof of the replaced head. Preserve the legacy
+        // hold test below by detaching that proof on the disposable copy only.
+        let proof = new_scope
+            .state
+            .join("targets")
+            .join(&new_scope.target)
+            .join("revisions")
+            .join(new_scope.revision.as_str())
+            .join("history");
+        if proof.try_exists()? {
+            let store = new_scope.pinned()?;
+            assert!(new_scope.load(&store)?.holds.is_empty());
+            drop(store);
+            fs::rename(proof, tmp.path().join("detached-history"))?;
+        }
         let current_store = new_scope.pinned()?;
         let current_review = new_scope.load(&current_store)?;
         assert!(current_review.holds.contains("store_notices"));
@@ -928,9 +943,51 @@ fn synthetic_two_registered_targets_compete_for_one_owner_slot() -> Result<()> {
         Ok(())
     })?;
     assert_eq!(result["target"], "other-queue");
+    let project = Registry::load(&owner_feedback)?.projects["other-queue"].clone();
+    let scope = project.scope("other-queue")?;
+    let tip = load(&owner_feedback)?.tip;
+    suspend_with(&owner, "other-queue", |_| Ok(()))?;
+    assert_eq!(count(&owner_feedback)?, 1);
+    assert!(
+        present(&owner, "owner/synthetic", |_| panic!(
+            "suspension reset usage"
+        ))
+        .is_err()
+    );
+    register_with(&owner, &scope, vec![], |_| Ok(()))?;
+    assert_eq!(load(&owner_feedback)?.tip, tip);
+    let response = crate::review::handle(
+        &scope,
+        br#"{"format":"hypertrial-review/1","operation":"get_guarantees"}"#,
+        Some("owner/synthetic"),
+    )?;
+    assert_eq!(response["data"]["settings"]["used"], 1);
+    assert_eq!(response["data"]["settings"]["registered_projects"], 2);
+    assert_eq!(response["data"]["feedback"]["tip"], tip.to_string());
     assert_eq!(load(&owner_feedback)?.order.len(), 1);
     assert!(present(&owner, "owner/synthetic", |_| panic!("allowance exhausted")).is_err());
     TEST_WEEK.set(Some(current_week + 1));
+    // A verified same-commit recheck on the repaired waiting-queue must
+    // leave the other project's deferred signed finding deliverable below.
+    let latest = revisions.last().ok_or("latest revision")?;
+    let replacement = trial.join("rechecked/targets/waiting-queue");
+    if replacement
+        .join("revisions")
+        .join(latest)
+        .join("history")
+        .try_exists()?
+    {
+        let mut repaired =
+            Registry::load(&owner_feedback)?.projects["waiting-queue"].scope("waiting-queue")?;
+        merge_tree(&replacement, &repaired.state.join("targets/waiting-queue"))?;
+        repaired.revision = Revision::new(latest)?;
+        repaired.source = history.join("trees").join(latest).canonicalize()?;
+        repaired.network = Store::open_read_only(&repaired.state, &repaired.target)?
+            .head(&repaired.revision)?
+            .ok_or("rechecked head")?;
+        register_with(&owner, &repaired, vec![], |_| Ok(()))?;
+        assert_eq!(count(&owner_feedback)?, 2);
+    }
     let first_check = receipt["check"].as_str().ok_or("first check")?;
     let second_check = receipt["second_case"]["check"]
         .as_str()
@@ -1093,6 +1150,7 @@ fn git_checkout_names_keep_trailing_spaces_and_head_changes() -> Result<()> {
             cases: BTreeMap::new(),
             confirmed_ms: BTreeMap::new(),
             automatic: true,
+            suspended: false,
             retired: vec![],
         };
         assert!(verify_automatic_inventory(&project, &scope, None).is_err());

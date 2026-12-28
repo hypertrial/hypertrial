@@ -13,6 +13,8 @@ mod replay;
 mod reproduce;
 mod reviewer_keys;
 mod server;
+#[cfg(test)]
+mod summary_tests;
 
 use case_dirs::case_dirs;
 use hypertrial_contracts::{Digest, Revision};
@@ -86,6 +88,8 @@ impl Scope {
         Ok(())
     }
     fn snapshot(&self, root: &std::path::Path) -> Result<Snapshot> {
+        #[cfg(test)]
+        summary_tests::EXPORTS.set(summary_tests::EXPORTS.get() + 1);
         if self.repo {
             Ok(Repository::open(&self.source)?.export(&self.revision, root)?)
         } else {
@@ -93,6 +97,15 @@ impl Scope {
         }
     }
     fn load(&self, store: &Store) -> Result<graph::Review> {
+        Ok(self.load_with(store, |_, _, _| ())?.0)
+    }
+
+    // The exported tree lives only for this read. Never reuse it for confirmation.
+    fn load_with<T>(
+        &self,
+        store: &Store,
+        project: impl FnOnce(&graph::Review, hypertrial_contracts::Network, &Snapshot) -> T,
+    ) -> Result<(graph::Review, T)> {
         let verified = store.verify();
         if !verified.ok() || verified.notices.iter().any(|n| n.path == ".lock") {
             return Err("store failed integrity verification".into());
@@ -117,7 +130,7 @@ impl Scope {
         if !verified.notices.is_empty() {
             review.holds.insert("store_notices".into());
         }
-        review.history = lineage::History::load(self, store, network, &mut review.claims)?;
+        review.history = lineage::History::load(self, store, &network, &mut review.claims)?;
         if let Some(prev) = manifest.previous {
             let previous = store.network_manifest(&prev.network)?;
             if previous.revision != prev.revision {
@@ -128,7 +141,8 @@ impl Scope {
                 review.holds.insert("predecessor_changed".into());
             }
         }
-        Ok(review)
+        let data = project(&review, network, &snapshot);
+        Ok((review, data))
     }
 }
 
@@ -201,7 +215,13 @@ fn handle(scope: &Scope, input: &[u8], owner: Option<&str>) -> Result<Value> {
     }
     // Hold the shared store lock until the response and any journal change are complete.
     let pin = scope.pinned()?;
-    let review = scope.load(&pin)?;
+    let (review, local) = scope.load_with(&pin, |review, network, snapshot| {
+        (req.operation == GetGuarantees).then(|| {
+            local_findings::summary(scope, &pin, review, || {
+                inbox::PacketContext::from_verified(network, snapshot)
+            })
+        })
+    })?;
     let mut context = scope.clone();
     context.claim_count = review.claims.len();
     let scope = &context;
@@ -281,18 +301,18 @@ fn handle(scope: &Scope, input: &[u8], owner: Option<&str>) -> Result<Value> {
             data["onboarding"] = observation.clone();
         }
         // Unavailable local evidence must not obscure the rest of the review.
-        match local_findings::projection(scope, &pin, &review) {
-            Ok(items) => data["local_findings"] = items,
+        match local.ok_or("missing local review")? {
+            Ok((items, incomplete)) => {
+                data["local_findings"] = items;
+                if incomplete {
+                    data["local_findings_incomplete"] = json!(true);
+                }
+            }
             Err(_) => data["local_findings_held"] = json!(true),
         }
         // Strict clients still get an error for an invalid personal journal.
         // A local-only read can expose the review without any feedback or settings authority.
-        let personal = || -> Result<_> {
-            let feedback = inbox::projection(scope, &pin)?;
-            let settings = owner.map(|_| inbox::policy::view(scope)).transpose()?;
-            Ok((feedback, settings))
-        };
-        match personal() {
+        match inbox::projection(scope, &pin, owner.is_some()) {
             Ok((feedback, settings)) => {
                 data["feedback"] = feedback;
                 if let Some(settings) = settings {
@@ -302,12 +322,16 @@ fn handle(scope: &Scope, input: &[u8], owner: Option<&str>) -> Result<Value> {
             Err(_) if req.allow_held_feedback => data["feedback_held"] = json!(true),
             Err(error) => return Err(error),
         }
-        data["timing"] = json!(crate::sweep::change_timing(
+        match crate::sweep::change_timing(
             &scope.state,
             &scope.target,
             &scope.revision,
-            scope.network
-        )?);
+            scope.network,
+        ) {
+            Ok(timing) => data["timing"] = json!(timing),
+            Err(_) if req.allow_held_feedback => hold_timing(&mut data),
+            Err(error) => return Err(error),
+        }
     }
     let log = journal::read(scope, &review.history)?;
     let annotate = |claim: &mut Value| {
@@ -348,6 +372,20 @@ fn handle(scope: &Scope, input: &[u8], owner: Option<&str>) -> Result<Value> {
     )
 }
 
+// Do not contradict the timing hold with a current delivery credit from
+// feedback. Earlier revisions and the underlying receipts remain intact.
+fn hold_timing(data: &mut Value) {
+    data["timing_held"] = json!(true);
+    if let Some(items) = data
+        .pointer_mut("/feedback/items")
+        .and_then(Value::as_array_mut)
+    {
+        for item in items.iter_mut().filter(|item| item["current"] == true) {
+            item["timing"] = Value::Null;
+        }
+    }
+}
+
 fn execute(args: &[OsString]) -> Result<()> {
     if args[0] == "prepare-report" {
         return inbox::export::run(args);
@@ -357,6 +395,9 @@ fn execute(args: &[OsString]) -> Result<()> {
     }
     if args[0] == "reenable-feedback" {
         return inbox::reenable(args);
+    }
+    if args[0] == "suspend-review" {
+        return inbox::registry::suspend(args);
     }
     if args[0] == "discover-review" {
         return inbox::registry::discover(args);

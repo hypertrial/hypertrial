@@ -116,8 +116,10 @@ export interface Summary {
   feedback_held?:unknown
   local_findings?:unknown
   local_findings_held?:unknown
+  local_findings_incomplete?:unknown
   onboarding?:unknown
   timing?:unknown
+  timing_held?:unknown
   trust?: {paths: Record<string,TrustPath>,trusted_base: Record<string,{kind:string,record:unknown,claims:string[],personally_approved:string[],suspended_approvals?:string[]}>}
   claims: Record<string, Claim>
   findings: unknown[]

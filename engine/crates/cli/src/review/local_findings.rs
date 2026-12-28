@@ -56,6 +56,7 @@ fn reviewed(
     claim: &hypertrial_contracts::Claim,
     check: &hypertrial_contracts::Check,
     bytes: &[u8],
+    packet: &Value,
 ) -> Result<Value> {
     validate_assessment(bytes, case, header, scope)?;
     Ok(json!({
@@ -65,6 +66,7 @@ fn reviewed(
         "claim":claim.common.id,
         "check":check.common.id,
         "summary":"A fresh reproduction, passing witness and failing control matched the stored code failure.",
+        "difference":difference(packet),
         "status":"reproduced_local_finding",
         "reviewer_independence":"declared_unverified",
         "independently_confirmed":false,
@@ -72,6 +74,41 @@ fn reviewed(
         "permitted_to_publish":false,
         "owner_approved":false,
     }))
+}
+
+// The fingerprint has already been checked against the current report and
+// both archived runs. Expose bounded structured values, never process output.
+fn difference(packet: &Value) -> Option<Value> {
+    let fingerprint = &packet["fingerprint"];
+    let observations = fingerprint["observations"].as_array()?;
+    for item in observations {
+        if item["status"] == "mismatched" {
+            let outcome = &item["outcome"];
+            if outcome["status"] != "returned"
+                || outcome["form"] != true
+                || outcome["expected"]["form"] != true
+            {
+                return None;
+            }
+            let expected = outcome.get("expected")?.get("value")?;
+            let observed = outcome.get("value")?;
+            let expected = serde_json::to_string(expected).ok()?;
+            let observed = serde_json::to_string(observed).ok()?;
+            return (expected.len() <= 256 && observed.len() <= 256)
+                .then(|| json!({"expected":expected,"observed":observed}));
+        }
+    }
+    let expected = serde_json::to_string(fingerprint["step"].get("expect")?).ok()?;
+    let call = fingerprint["call"].as_object()?;
+    let status = call.get("status")?.as_str()?;
+    let observed = match status {
+        "returned" => json!({"returns":call.get("value")?}),
+        "raised" => json!({"raises":call.get("name")?}),
+        _ => return None,
+    };
+    let observed = serde_json::to_string(&observed).ok()?;
+    (expected.len() <= 256 && observed.len() <= 256 && expected != observed)
+        .then(|| json!({"expected":expected,"observed":observed}))
 }
 
 // A recheck can replace the network without changing the Git revision.
@@ -108,7 +145,9 @@ fn inventory(
     store: &Store,
     review: &Review,
     proposed: Option<(&Path, Digest, &[u8])>,
-) -> Result<Value> {
+    allow_partial: bool,
+    context_factory: impl FnOnce() -> Result<inbox::PacketContext>,
+) -> Result<(Value, bool)> {
     let (dirs, _inventory) = case_dirs(scope)?;
     if proposed.is_some_and(|(path, _, _)| !dirs.iter().any(|dir| dir == path)) {
         return Err("case is outside the current local inventory".into());
@@ -124,7 +163,9 @@ fn inventory(
         guards.push(lock);
     }
     let mut findings = Vec::new();
+    let mut incomplete = false;
     let mut context = None;
+    let mut context_factory = Some(context_factory);
     let mut keys_guard = None;
     let mut keys = None;
     let mut retired = None;
@@ -138,12 +179,25 @@ fn inventory(
         let (header, packet) = dossier::local_case_locked(dir, case)?;
         let first = dossier::read(dir, "first.json", dossier::MAX_REVIEW)?;
         let second = dossier::read(dir, "second.json", dossier::MAX_REVIEW)?;
-        if first.is_some() != second.is_some() {
+        let pending = first.is_some() != second.is_some();
+        if first.is_none() && second.is_some() {
+            return Err("signed review is missing its first assessment".into());
+        }
+        if pending && !allow_partial {
             return Err("signed review in progress or local assessment conflicts".into());
         }
         let submitting = proposed.is_some_and(|(path, _, _)| path == dir);
         let recorded = dossier::read(dir, ASSESSMENT, dossier::MAX_REVIEW)?;
-        if first.is_some() {
+        if pending {
+            // A partial judgment cannot qualify its own occurrence. Check its
+            // scope and uniqueness below before allowing any unrelated result.
+            if header["network"] != scope.network.to_string() {
+                return Err("pending signed review has stale scope".into());
+            }
+            if let Some(bytes) = &recorded {
+                validate_assessment(bytes, case, &header, scope)?;
+            }
+        } else if first.is_some() {
             let pins = match &retired {
                 Some(pins) => pins,
                 None => {
@@ -208,12 +262,16 @@ fn inventory(
         }
         let context = match &context {
             Some(context) => context,
-            None => context.insert(inbox::PacketContext::new(scope, store)?),
+            None => context.insert(context_factory.take().ok_or("missing packet context")?()?),
         };
         let (claim, check, _, _, _) =
             inbox::validate_packet(scope, context, review, &header, &packet)?;
         if !occurrences.insert((claim.common.id.to_string(), check.common.id.to_string())) {
             return Err("ambiguous cases for the same occurrence".into());
+        }
+        if pending {
+            incomplete = true;
+            continue;
         }
         let assessment = match proposed {
             Some((path, expected, bytes)) if path == dir => {
@@ -231,7 +289,15 @@ fn inventory(
             continue;
         }
         if let Some(assessment) = assessment {
-            findings.push(reviewed(case, scope, &header, &claim, &check, &assessment)?);
+            findings.push(reviewed(
+                case,
+                scope,
+                &header,
+                &claim,
+                &check,
+                &assessment,
+                &packet,
+            )?);
         }
     }
     if case_dirs(scope)?.0 != dirs {
@@ -243,11 +309,24 @@ fn inventory(
     }
     drop(guards);
     drop(keys_guard);
-    Ok(json!(findings))
+    Ok((json!(findings), incomplete))
 }
 
+#[cfg(test)]
 pub(super) fn projection(scope: &Scope, store: &Store, review: &Review) -> Result<Value> {
-    inventory(scope, store, review, None)
+    Ok(inventory(scope, store, review, None, false, || {
+        inbox::PacketContext::new(scope, store)
+    })?
+    .0)
+}
+
+pub(super) fn summary(
+    scope: &Scope,
+    store: &Store,
+    review: &Review,
+    context: impl FnOnce() -> Result<inbox::PacketContext>,
+) -> Result<(Value, bool)> {
+    inventory(scope, store, review, None, true, context)
 }
 
 pub(super) fn assess(args: &[OsString]) -> Result<()> {
@@ -299,7 +378,15 @@ fn assess_bytes(scope: &Scope, dir: &Path, case: Digest, bytes: &[u8]) -> Result
     }
     let store = scope.pinned()?;
     let review = scope.load(&store)?;
-    let mut findings = inventory(scope, &store, &review, Some((&dir, case, bytes)))?;
+    let mut findings = inventory(
+        scope,
+        &store,
+        &review,
+        Some((&dir, case, bytes)),
+        false,
+        || inbox::PacketContext::new(scope, &store),
+    )?
+    .0;
     let rows = findings.as_array_mut().ok_or("invalid findings")?;
     let selected = rows
         .iter()
@@ -311,6 +398,151 @@ fn assess_bytes(scope: &Scope, dir: &Path, case: Digest, bytes: &[u8]) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn difference_uses_bounded_structured_mismatch_values() {
+        let call = json!({"fingerprint":{"step":{"expect":{"raises":"queue.Full"}},"call":{"status":"returned","value":null},"observations":[]}});
+        assert_eq!(
+            difference(&call),
+            Some(json!({"expected":"{\"raises\":\"queue.Full\"}","observed":"{\"returns\":null}"}))
+        );
+        let observation = json!({"fingerprint":{"observations":[{"status":"mismatched","outcome":{"status":"returned","form":true,"expected":{"form":true,"value":2},"value":3}}]}});
+        assert_eq!(
+            difference(&observation),
+            Some(json!({"expected":"2","observed":"3"}))
+        );
+        let oversized = json!({"fingerprint":{"observations":[{"status":"mismatched","outcome":{"status":"returned","form":true,"expected":{"form":true,"value":"x".repeat(300)},"value":3}}]}});
+        assert_eq!(difference(&oversized), None);
+        assert_eq!(difference(&json!({"fingerprint":{}})), None);
+    }
+
+    fn copy(src: &Path, dst: &Path) -> Result<()> {
+        use std::{fs, os::unix::fs::DirBuilderExt};
+        fs::DirBuilder::new().mode(0o700).create(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                copy(&entry.path(), &dst.join(entry.file_name()))?;
+            } else if entry.file_type()?.is_file() {
+                fs::copy(entry.path(), dst.join(entry.file_name()))?;
+            } else {
+                return Err("unexpected fixture link".into());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the stored synthetic two-case trial"]
+    fn summary_keeps_only_distinct_cases_when_one_review_is_pending() -> Result<()> {
+        use std::{fs, os::unix::fs::DirBuilderExt};
+        let trial = std::path::PathBuf::from(
+            std::env::var_os("HYPERTRIAL_SYNTHETIC_TRIAL").ok_or("missing synthetic trial")?,
+        );
+        let receipt: Value =
+            serde_json::from_slice(&fs::read(trial.join("synthetic-review.json"))?)?;
+        let revision = receipt["revision"].as_str().ok_or("revision")?;
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        copy(&trial.join("history/state"), &state)?;
+        let source = trial.join("history/trees").join(revision).canonicalize()?;
+        let scope = Scope::parse(&[
+            "api".into(),
+            state.into(),
+            receipt["target"].as_str().ok_or("target")?.into(),
+            revision.into(),
+            receipt["network"].as_str().ok_or("network")?.into(),
+            "--snapshot".into(),
+            source.into(),
+        ])?;
+        let root = tmp
+            .path()
+            .join("state.hypertrial-cases")
+            .join(&scope.target)
+            .join(revision);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)?;
+        let original = root.join("a");
+        let other = root.join("b");
+        for (src, dst) in [("case", &original), ("second-case", &other)] {
+            fs::DirBuilder::new().mode(0o700).create(dst)?;
+            for name in ["case.json", "packet.json", "blind.json"] {
+                fs::copy(trial.join(src).join(name), dst.join(name))?;
+            }
+        }
+        let case = Digest::from_hex(receipt["case_sha256"].as_str().ok_or("case")?)?;
+        let assessment = json!({"format":"hypertrial-local-assessment/1","case":case,
+            "packet":receipt["packet_sha256"],"revision":revision,"author_session":"author",
+            "reviewer_session":"assessor","verdict":"code_violation","independence_declared":true});
+        let bytes = serde_json::to_vec(&assessment)?;
+        let store = scope.pinned()?;
+        let review = scope.load(&store)?;
+        assess_bytes(&scope, &original.canonicalize()?, case, &bytes)?;
+        fs::copy(
+            trial.join("second-case/first.json"),
+            other.join("first.json"),
+        )?;
+        let read = || {
+            summary(&scope, &store, &review, || {
+                inbox::PacketContext::new(&scope, &store)
+            })
+        };
+        super::super::summary_tests::EXPORTS.set(0);
+        let response = super::super::handle(
+            &scope,
+            br#"{"format":"hypertrial-review/1","operation":"get_guarantees"}"#,
+            None,
+        )?;
+        assert_eq!(super::super::summary_tests::EXPORTS.get(), 1);
+        assert_eq!(response["data"]["local_findings_incomplete"], true);
+        let items = &response["data"]["local_findings"];
+        assert_eq!(items.as_array().unwrap().len(), 1);
+        assert_eq!(items[0]["case_sha256"], case.to_string());
+        assert_eq!(
+            items[0]["difference"]["expected"],
+            "{\"raises\":\"waiting_queue.QueueFull\"}"
+        );
+        assert_eq!(items[0]["difference"]["observed"], "{\"returns\":null}");
+        assert!(projection(&scope, &store, &review).is_err());
+        assert!(
+            assess_bytes(
+                &scope,
+                &other.canonicalize()?,
+                Digest::of_bytes(b"bad"),
+                &bytes
+            )
+            .is_err()
+        );
+        // The outcome is independent of sorted directory order.
+        fs::rename(&original, root.join("c"))?;
+        let (items, partial) = read()?;
+        assert!(partial);
+        assert_eq!(items.as_array().unwrap().len(), 1);
+        fs::remove_file(other.join("first.json"))?;
+        let second = &receipt["second_case"];
+        let second_assessment = json!({"format":"hypertrial-local-assessment/1",
+            "case":second["case_sha256"],"packet":second["packet_sha256"],"revision":revision,
+            "author_session":"author","reviewer_session":"assessor",
+            "verdict":"code_violation","independence_declared":true});
+        dossier::write_once(&other, ASSESSMENT, &serde_json::to_vec(&second_assessment)?)?;
+        let (items, partial) = read()?;
+        assert!(!partial);
+        assert_eq!(items.as_array().unwrap().len(), 2);
+        assert_eq!(
+            items[0]["difference"],
+            json!({"expected":"2","observed":"3"})
+        );
+        // An ambiguous duplicate and missing header still hold the whole list.
+        fs::rename(&other, root.join("saved"))?;
+        copy(&root.join("c"), &root.join("duplicate"))?;
+        assert!(read().is_err());
+        fs::remove_dir_all(root.join("duplicate"))?;
+        fs::remove_file(root.join("saved/case.json"))?;
+        assert!(read().is_err());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires the stored synthetic two-case trial"]
@@ -327,20 +559,6 @@ mod tests {
         let state = trial.join("history/state").canonicalize()?;
         let source = trial.join("history/trees").join(revision).canonicalize()?;
         // A separate state is used so case discovery cannot affect the retained fixture.
-        fn copy(src: &Path, dst: &Path) -> Result<()> {
-            fs::DirBuilder::new().mode(0o700).create(dst)?;
-            for entry in fs::read_dir(src)? {
-                let entry = entry?;
-                if entry.file_type()?.is_dir() {
-                    copy(&entry.path(), &dst.join(entry.file_name()))?;
-                } else if entry.file_type()?.is_file() {
-                    fs::copy(entry.path(), dst.join(entry.file_name()))?;
-                } else {
-                    return Err("unexpected fixture link".into());
-                }
-            }
-            Ok(())
-        }
         let state_copy = tmp.path().join("state");
         copy(&state, &state_copy)?;
         let scope = Scope::parse(&[

@@ -222,6 +222,8 @@ struct Ledger {
     approved_break_disabled: bool,
 }
 fn load(dir: &Path) -> Result<Ledger> {
+    #[cfg(test)]
+    super::summary_tests::READS.set(super::summary_tests::READS.get() + 1);
     let events = RefCell::new(Vec::new());
     let (tip, report) = feedback::read(dir, usize::MAX, &|e| {
         if let Ok(r) = receipt(dir, e) {
@@ -406,18 +408,31 @@ fn delivery_timing(item: &Value) -> Option<Value> {
     )
 }
 
-pub(super) fn projection(scope: &Scope, store: &Store) -> Result<Value> {
-    let Some(path) = dir(scope, false)? else {
-        return Ok(Value::Null);
+// A personal summary must describe one journal tip, including the weekly usage.
+pub(super) fn projection(
+    scope: &Scope,
+    store: &Store,
+    owner: bool,
+) -> Result<(Value, Option<Value>)> {
+    let path = dir(scope, false)?;
+    let guard = path.as_ref().map(File::open).transpose()?;
+    if let Some(lock) = &guard {
+        lock.try_lock_shared()?;
+    }
+    let ledger = path.as_deref().map(load).transpose()?;
+    let settings = owner
+        .then(|| policy::view_locked(scope, path.as_deref().zip(ledger.as_ref())))
+        .transpose()?;
+    let feedback = match ledger {
+        Some(ledger) if ledger.limit.is_some() => history(scope, store, &ledger)?,
+        _ => Value::Null,
     };
-    let lock = File::open(&path)?;
-    lock.try_lock_shared()?;
-    let ledger = load(&path)?;
+    Ok((feedback, settings))
+}
+
+fn history(scope: &Scope, store: &Store, ledger: &Ledger) -> Result<Value> {
     let (revisions, complete) = ancestry(scope, store)?;
     let mut items = Vec::new();
-    if ledger.limit.is_none() {
-        return Ok(Value::Null);
-    }
     for id in &ledger.order {
         let item = &ledger.items[id];
         if item["target"] != scope.target
@@ -771,17 +786,24 @@ pub(super) struct PacketContext {
 impl PacketContext {
     pub(super) fn new(scope: &Scope, store: &Store) -> Result<Self> {
         let (network, manifest) = store.load_network(&scope.revision)?;
-        let records = Digest::of_bytes(&serde_json_canonicalizer::to_vec(
-            &network.records().collect::<Vec<_>>(),
-        )?);
         let tmp = tempfile::tempdir()?;
         let tree = scope.snapshot(&tmp.path().join("confirmed"))?;
         if tree.digest() != manifest.snapshot_digest {
             return Err("changed source".into());
         }
+        Self::from_verified(network, &tree)
+    }
+
+    pub(super) fn from_verified(
+        network: hypertrial_contracts::Network,
+        tree: &hypertrial_repository::Snapshot,
+    ) -> Result<Self> {
+        let records = Digest::of_bytes(&serde_json_canonicalizer::to_vec(
+            &network.records().collect::<Vec<_>>(),
+        )?);
         Ok(Self {
             network,
-            snapshot: manifest.snapshot_digest,
+            snapshot: tree.digest(),
             adapter_tree: hypertrial_adapters::snapshot_digest(tree.root())?,
             records,
         })

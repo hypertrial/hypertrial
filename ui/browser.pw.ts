@@ -363,3 +363,45 @@ test("local reproductions stay separate from signed feedback and fail closed on 
   await page.getByRole("button",{name:"Refresh"}).click()
   await expect(page.getByText(/Local findings are on hold/)).toBeVisible()
 })
+
+test("local review explains a verified difference and warns about incomplete cases and timing", async ({page})=>{
+  const local={format:"hypertrial-local-finding/1",claim:"c",check:"queue-capacity",case_sha256:key,
+    assessment_sha256:"b".repeat(64),status:"reproduced_local_finding",reviewer_independence:"declared_unverified",
+    independently_confirmed:false,permitted_to_block:false,permitted_to_publish:false,owner_approved:false,
+    difference:{expected:'{"raises":"QueueFull"}',observed:'{"returns":null}'}}
+  await page.route("**/review", async route=>{
+    const req=route.request().postDataJSON()
+    const data=req.operation==="get_guarantees" ?
+      {claims:{c:claim},findings:[],gaps:[],local_findings:[local],local_findings_incomplete:true,timing_held:true} :
+      req.operation==="get_evidence" ? {claim,records:{},cited_text:{}} : {affected:[]}
+    await route.fulfill({json:{operation:req.operation,data,format:req.format,target:"queue",network:"n",revision:"abc",log:"before",
+      owner_session:true,permitted_to_block:false,holds:[],ledger:[]}})
+  })
+  await page.goto(origin+"/#"+key)
+  await expect(page.getByText("Local findings are incomplete. A signed review is in progress and its finding is withheld.")).toBeVisible()
+  await expect(page.getByText("Timing is unavailable. This review receives no timing credit.")).toBeVisible()
+  await expect(page.getByText('{"raises":"QueueFull"}')).toBeVisible()
+  await expect(page.getByText('{"returns":null}')).toBeVisible()
+  await page.getByRole("button",{name:"View claim c",exact:true}).click()
+  await expect(page.getByRole("heading",{name:"Claim detail"})).toBeVisible()
+  await expect(page.getByText("Timing is unavailable. This review receives no timing credit.")).toBeVisible()
+})
+
+test("local finding details render bounded text and give a fallback for malformed differences", async ({page})=>{
+  const local={format:"hypertrial-local-finding/1",claim:"c",check:"queue-capacity",case_sha256:key,
+    assessment_sha256:"b".repeat(64),status:"reproduced_local_finding",reviewer_independence:"declared_unverified",
+    independently_confirmed:false,permitted_to_block:false,permitted_to_publish:false,owner_approved:false,
+    difference:{expected:attack,observed:"returned"}}
+  await page.route("**/review", async route=>{
+    const req=route.request().postDataJSON()
+    await route.fulfill({json:{operation:req.operation,data:{claims:{c:claim},findings:[],gaps:[],local_findings:[local]},
+      format:req.format,target:"queue",network:"n",revision:"abc",log:"before",owner_session:true,
+      permitted_to_block:false,holds:[],ledger:[]}})
+  })
+  await page.goto(origin+"/#"+key)
+  await expect(page.getByText(attack,{exact:true})).toBeVisible()
+  await expect(page.locator("img")).toHaveCount(0)
+  local.difference.expected="x".repeat(257)
+  await page.getByRole("button",{name:"Refresh"}).click()
+  await expect(page.getByText("The verified difference is unavailable in this view.")).toBeVisible()
+})

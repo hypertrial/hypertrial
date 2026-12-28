@@ -220,14 +220,27 @@ pub(in crate::review) fn save<T: Serialize>(path: &Path, value: &T) -> Result<()
 }
 
 fn snapshot(scope: &Scope, path: Option<&Path>, now: u64) -> Result<(Policy, Value)> {
-    let (ledger, projects, policy) = match path {
-        Some(path) => {
-            let ledger = load(path)?;
-            let policy = read(path)?.unwrap_or_else(|| Policy::new(ledger.limit.unwrap_or(3)));
-            (Some(ledger), registry::count(path)?, policy)
+    let ledger = path.map(load).transpose()?;
+    snapshot_locked(scope, path.zip(ledger.as_ref()), now)
+}
+
+pub(super) fn view_locked(scope: &Scope, state: Option<(&Path, &Ledger)>) -> Result<Value> {
+    Ok(snapshot_locked(scope, state, week()?)?.1)
+}
+
+fn snapshot_locked(
+    scope: &Scope,
+    state: Option<(&Path, &Ledger)>,
+    now: u64,
+) -> Result<(Policy, Value)> {
+    let policy = match state {
+        Some((path, ledger)) => {
+            read(path)?.unwrap_or_else(|| Policy::new(ledger.limit.unwrap_or(3)))
         }
-        None => (None, 0, Policy::new(3)),
+        None => Policy::new(3),
     };
+    let (inventory, projects) = registry::overview(state.map(|(path, _)| path))?;
+    let ledger = state.map(|(_, ledger)| ledger);
     let last = policy.history.last().map(|e| &e.change);
     let used = ledger
         .as_ref()
@@ -236,7 +249,7 @@ fn snapshot(scope: &Scope, path: Option<&Path>, now: u64) -> Result<(Policy, Val
         .unwrap_or(0);
     let tip = hash(&json!([
         policy.pin()?,
-        registry::pin(path)?,
+        inventory,
         ledger.map_or(Digest::of_bytes(b""), |l| l.tip),
         now,
         scope.target,
@@ -266,7 +279,8 @@ pub(in crate::review) fn timing(state: &Path) -> Result<(u32, bool)> {
         .map_or((120, false), |e| (e.change.fast_seconds, e.change.nightly)))
 }
 
-pub(in crate::review) fn view(scope: &Scope) -> Result<Value> {
+#[cfg(test)]
+fn view(scope: &Scope) -> Result<Value> {
     let path = dir(scope, false)?;
     let _guard = if let Some(ref path) = path {
         let guard = File::open(path)?;

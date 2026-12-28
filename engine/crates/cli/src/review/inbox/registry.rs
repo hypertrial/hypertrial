@@ -47,6 +47,8 @@ pub(super) struct Project {
     confirmed_ms: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "is_false")]
     automatic: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    suspended: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     retired: Vec<Retired>,
 }
@@ -170,19 +172,27 @@ pub(super) fn reconcile_marker(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn pin(path: Option<&Path>) -> Result<Digest> {
-    match path {
-        Some(dir) => Registry::load(dir)?.digest(),
+pub(super) fn overview(path: Option<&Path>) -> Result<(Digest, usize)> {
+    let registry = match path {
+        Some(dir) => Registry::load(dir)?,
         None => Registry {
             version: 1,
             projects: BTreeMap::new(),
-        }
-        .digest(),
-    }
+        },
+    };
+    Ok((
+        registry.digest()?,
+        registry
+            .projects
+            .values()
+            .filter(|project| !project.suspended)
+            .count(),
+    ))
 }
 
+#[cfg(test)]
 pub(super) fn count(path: &Path) -> Result<usize> {
-    Ok(Registry::load(path)?.projects.len())
+    Ok(overview(Some(path))?.1)
 }
 
 fn private(path: &Path) -> Result<()> {
@@ -383,6 +393,51 @@ pub(in crate::review) fn register(args: &[OsString]) -> Result<()> {
     let result = register_with(&root, &scope, cases, confirmation::attest)?;
     println!("{result}");
     Ok(())
+}
+
+pub(in crate::review) fn suspend(args: &[OsString]) -> Result<()> {
+    let [_, root, target] = args else {
+        return Err("suspend-review OWNER_STATE TARGET".into());
+    };
+    let target = target.to_str().ok_or("invalid target")?;
+    crate::commands::valid_target(target).map_err(|e| e.message)?;
+    let result = suspend_with(Path::new(root), target, confirmation::attest)?;
+    println!("{result}");
+    Ok(())
+}
+
+fn suspend_with(
+    root: &Path,
+    target: &str,
+    confirm: impl FnOnce(&Value) -> Result<()>,
+) -> Result<Value> {
+    let root = root.canonicalize()?;
+    let path = owner_dir(&root, false)?;
+    let guard = File::open(&path)?;
+    guard.try_lock()?;
+    let mut registry = Registry::load(&path)?;
+    let previous = registry.digest()?;
+    let feedback = load(&path)?.tip;
+    let project = registry
+        .projects
+        .get_mut(target)
+        .ok_or("project is not registered")?;
+    if project.suspended {
+        return Err("project is already suspended".into());
+    }
+    let body = json!({"operation":"suspend_review","claim":"Suspend a registered project",
+        "target":target,"owner_state":root,"state":project.state,"source":project.source,
+        "revision":project.revision,"network":project.network,"previous":previous,
+        "feedback_tip":feedback,
+        "scope":"Exclude this project from the shared inbox and stop automatic refresh until a new owner opt-in. Preserve its evidence, decisions and attention usage."});
+    project.suspended = true;
+    let next = registry.digest()?;
+    confirm(&body)?;
+    if Registry::load(&path)?.digest()? != previous || load(&path)?.tip != feedback {
+        return Err("owner inventory changed".into());
+    }
+    policy::save_initialized(&path, REGISTRY, COMMITTED, &registry)?;
+    Ok(json!({"suspended":target,"inventory":next}))
 }
 
 // Match the restricted Git environment used for snapshot reads. Only the
@@ -601,6 +656,7 @@ fn register_internal(
         cases: BTreeMap::new(),
         confirmed_ms: BTreeMap::new(),
         automatic: false,
+        suspended: false,
         retired: Vec::new(),
     };
     let mut previously_authorized = false;
@@ -611,8 +667,9 @@ fn register_internal(
         if automatic && (old.source != scope.source || !old.repo || !scope.repo) {
             return Err("automatic registration identity changed".into());
         }
-        previously_authorized = automatic && old.automatic;
-        project.automatic = old.automatic && old.source == scope.source && old.repo == scope.repo;
+        previously_authorized = automatic && old.automatic && !old.suspended;
+        project.automatic =
+            !old.suspended && old.automatic && old.source == scope.source && old.repo == scope.repo;
         project.retired = old.retired.clone();
         if old.revision == project.revision && old.network == project.network {
             project.cases = old.cases.clone();
@@ -886,7 +943,7 @@ pub(in crate::review) fn present(
     let keys = File::open(&root)?;
     keys.try_lock_shared()?;
     let registry = Registry::load(&path)?;
-    if registry.projects.is_empty() {
+    if registry.projects.values().all(|project| project.suspended) {
         return Err("no registered projects".into());
     }
     let inventory = registry.digest()?;
@@ -898,7 +955,11 @@ pub(in crate::review) fn present(
     let mut kept = Vec::new();
     let mut candidates = Vec::new();
     let mut decision_pins = Vec::new();
-    for (target, project) in &registry.projects {
+    for (target, project) in registry
+        .projects
+        .iter()
+        .filter(|(_, project)| !project.suspended)
+    {
         let scope = project.scope(target)?;
         if owner_path(&scope.state)? != path {
             return Err("project owner binding changed".into());
@@ -970,8 +1031,12 @@ pub(in crate::review) fn present(
         {
             return Err("owner inventory changed".into());
         }
-        for (((target, project), (store, _)), decision) in
-            registry.projects.iter().zip(&kept).zip(&decision_pins)
+        for (((target, project), (store, _)), decision) in registry
+            .projects
+            .iter()
+            .filter(|(_, project)| !project.suspended)
+            .zip(&kept)
+            .zip(&decision_pins)
         {
             let scope = project.scope(target)?;
             if owner_path(&scope.state)? != path {
@@ -991,3 +1056,6 @@ pub(in crate::review) fn present(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod suspension_tests;

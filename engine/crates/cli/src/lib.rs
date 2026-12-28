@@ -76,6 +76,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             || a == "present"
             || a == "discover-review"
             || a == "register-review"
+            || a == "suspend-review"
             || a == "reconcile-feedback"
             || a == "prepare-report"
             || a == "reenable-feedback"

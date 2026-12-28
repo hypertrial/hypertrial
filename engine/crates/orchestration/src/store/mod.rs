@@ -7,6 +7,7 @@
 //! logs/<aa>/<sha256>.log       one log, verbatim bytes; the name is the SHA-256 of those bytes
 //! networks/<sha256>.json       one network manifest, RFC 8785 bytes; the name is the SHA-256 of those bytes
 //! revisions/<revision>/HEAD    the network digest that heads the revision: 64 hex, no newline
+//! revisions/<revision>/history/<sha256>.transition  prior and successor network and report digests
 //! runs/<run>/journal.jsonl     one run's model calls: JSON lines of intents and transfers
 //! runs/<run>/index.jsonl       one run's index: opaque JSON-lines text, written by the build loop
 //! ids.json                     the id counters, canonical JSON, one counter per IdKind
@@ -41,6 +42,7 @@ mod network;
 mod objects;
 mod report;
 mod run;
+mod transitions;
 
 pub(crate) use journal::Pairs;
 pub use journal::{JournalEntry, TransferOutcome};
@@ -146,6 +148,8 @@ struct Walk {
     reports: BTreeSet<Digest>,
     /// The engine reports that a HEAD names.
     head_reports: BTreeSet<Digest>,
+    /// Ancestry from successfully audited manifests.
+    ancestry: BTreeMap<Digest, (hypertrial_contracts::Revision, Option<Previous>)>,
     ids: Vec<RecordId>,
 }
 
@@ -475,6 +479,9 @@ impl Store {
         for parent in ["objects", "logs", "revisions", "search", "rejected"] {
             found.extend(subdirectories(&self.root.join(parent)));
         }
+        for revision in subdirectories(&self.root.join("revisions")) {
+            found.extend(subdirectories(&revision));
+        }
         found
     }
 
@@ -594,11 +601,15 @@ impl Store {
                     walk.referenced.insert(reference.digest);
                     walk.ids.push(reference.id.clone());
                 }
+                if audit.errors.is_empty() {
+                    walk.ancestry
+                        .insert(digest, (manifest.revision, manifest.previous));
+                }
             }
         }
     }
 
-    /// Audits each revision: its name is a revision, it holds only HEAD, and HEAD names a network at that revision. A HEAD
+    /// Audits each revision and its optional transition history. HEAD names a network at that revision. A HEAD
     /// that names a report must name a stored report of that network and revision. A HEAD with no report must name a build's
     /// network: one a check or a revise made always names its report, and so a check's or a revise's network has a
     /// `previous`. A build's network with no completed run is an interrupted build, which is a notice.
@@ -613,9 +624,12 @@ impl Store {
                 }
             };
             let mut has_head = false;
+            let mut history = None;
             for child in self.entries(&revision_dir.path, report) {
                 if child.name == "HEAD" && child.kind.is_file() {
                     has_head = true;
+                } else if child.name == "history" && child.kind.is_dir() {
+                    history = Some(child.path);
                 } else {
                     report.fault(self.rel(&child.path), "unexpected entry");
                 }
@@ -625,10 +639,23 @@ impl Store {
                     self.rel(&revision_dir.path),
                     "the revision has no HEAD: an interrupted set_head left it",
                 );
+                if let Some(history) = history {
+                    self.verify_transitions(&revision, &history, None, report, walk);
+                }
                 continue;
             }
             let head_path = self.rel(&revision_dir.path.join("HEAD"));
-            match self.head_entry(&revision) {
+            let head = self.head_entry(&revision);
+            if let Some(history) = history {
+                self.verify_transitions(
+                    &revision,
+                    &history,
+                    head.as_ref().ok().copied().flatten(),
+                    report,
+                    walk,
+                );
+            }
+            match head {
                 Err(error) => report.push_error(&self.root, &error),
                 Ok(None) => {}
                 Ok(Some((network, named_report))) => {
@@ -704,8 +731,8 @@ impl Store {
         }
     }
 
-    /// Notices for the objects, logs and reports nothing names. A crash between writing an object and writing its manifest
-    /// leaves them legitimately, and so does a crash before a HEAD moves; a report a moved HEAD replaced is one too.
+    /// Notices for objects, logs and reports with no verified reference. A replaced report is referenced only when a
+    /// verified transition chain reaches the current HEAD. Interrupted and legacy unproven reports remain notices.
     fn verify_reachability(&self, report: &mut StoreReport, walk: &Walk) {
         for digest in walk.reports.difference(&walk.head_reports) {
             report.notice(
