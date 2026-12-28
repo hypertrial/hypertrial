@@ -48,6 +48,8 @@ def validate_case(case):
 
 def execute(ids):
     sys.path.insert(0, "/snapshot")
+    if os.path.isdir("/snapshot/src"):
+        sys.path.insert(0, "/snapshot/src")
     capture = BoundedOutput()
     observations = []
     with contextlib.redirect_stdout(capture), contextlib.redirect_stderr(capture):

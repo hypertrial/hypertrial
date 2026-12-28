@@ -186,3 +186,30 @@ fn a_sentence_in_another_normalisation_form_is_refused() {
     );
     assert!(parse(&regenerated).is_ok());
 }
+
+#[test]
+fn agent_draft_provenance_round_trips_without_changing_engine_values() {
+    let mut value = serde_json::from_str::<Value>(include_str!("fixtures/waiting_queue.json"))
+        .expect("fixture")
+        .as_array()
+        .expect("array")[0]
+        .clone();
+    value["provenance"] = json!("agent_draft");
+    let record = Record::from_value(&value).expect("agent provenance");
+    assert_eq!(
+        record.common().provenance,
+        hypertrial_contracts::Provenance::AgentDraft
+    );
+    assert_eq!(
+        serde_json::to_value(record).unwrap()["provenance"],
+        "agent_draft"
+    );
+    value["provenance"] = json!("engine");
+    let record = Record::from_value(&value).expect("engine provenance");
+    assert_eq!(
+        record.common().provenance,
+        hypertrial_contracts::Provenance::Engine
+    );
+    value["provenance"] = json!("owner");
+    assert!(Record::from_value(&value).is_err());
+}

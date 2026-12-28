@@ -100,6 +100,8 @@ wire_enum! {
 pub enum Provenance {
     /// The engine produced the record and no model wrote it. Serialized as the string `"engine"`.
     Engine,
+    /// An untrusted local agent drafted this record without a model call by the engine.
+    AgentDraft,
     /// A model wrote the record. Serialized as an object with `model`, `prompt_version`, `call` and `cost_usd`.
     ///
     /// `call` names the model call that wrote the record, and `cost` is that call's cost, not this record's share of
@@ -121,6 +123,7 @@ impl Serialize for Provenance {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Engine => serializer.serialize_str("engine"),
+            Self::AgentDraft => serializer.serialize_str("agent_draft"),
             Self::Model {
                 model,
                 prompt_version,

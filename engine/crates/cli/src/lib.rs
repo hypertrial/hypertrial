@@ -15,6 +15,7 @@ mod env;
 mod go_check;
 mod model;
 mod observe_tests;
+mod onboard;
 mod output;
 mod ports;
 mod preparation;
@@ -49,8 +50,14 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     {
         return go_check::run(&args);
     }
-    if args.first().is_some_and(|a| a == "observe-tests") {
+    if args
+        .first()
+        .is_some_and(|a| a == "observe-tests" || a == "observe-pytest")
+    {
         return observe_tests::run(&args);
+    }
+    if args.first().is_some_and(|a| a == "onboard") {
+        return onboard::run(&args);
     }
     if args.first().is_some_and(|a| a == "sweep") {
         return sweep::run(&args);

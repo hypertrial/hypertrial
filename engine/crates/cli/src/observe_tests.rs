@@ -1,6 +1,6 @@
 //! Local baseline observations for a maintainer without a claim network.
 use hypertrial_adapters::{
-    existing_tests::{ExistingTestsRequest, run_existing_tests},
+    existing_tests::{ExistingTestsRequest, run_existing_pytests, run_existing_tests},
     snapshot_digest,
 };
 use hypertrial_repository::Repository;
@@ -76,7 +76,11 @@ fn execute(args: &[OsString]) -> Result<Value> {
         image_id: input.image,
         test_ids: &input.cases,
     };
-    let evidence = run_existing_tests(&request, &runner)?;
+    let evidence = if args[0] == "observe-pytest" {
+        run_existing_pytests(&request, &runner)?
+    } else {
+        run_existing_tests(&request, &runner)?
+    };
     Ok(
         json!({"format":FORMAT,"revision":revision,"snapshot":snapshot.digest(),
         "status":"observed","evidence":evidence,"controls":"absent","witness":"absent",

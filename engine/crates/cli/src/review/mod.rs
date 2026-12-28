@@ -242,6 +242,10 @@ fn handle(scope: &Scope, input: &[u8], owner: Option<&str>) -> Result<Value> {
         }
     };
     if req.operation == GetGuarantees {
+        if let Some(observation) = review.report.get("onboarding") {
+            // Historical observations of existing tests are separate from claim evidence.
+            data["onboarding"] = observation.clone();
+        }
         data["feedback"] = inbox::projection(scope, &pin)?;
     }
     let log = journal::read(scope, &review.history)?;
