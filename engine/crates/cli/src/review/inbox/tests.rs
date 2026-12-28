@@ -248,6 +248,7 @@ fn seed(dir: &Path, tag: &[u8], answer: bool) -> Result<Digest> {
 
 #[test]
 fn reenable_requires_a_reviewed_revision_and_preserves_usage() -> Result<()> {
+    let _serial = crate::JOURNAL_PROCESS_TEST.lock().unwrap();
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().canonicalize()?;
     let tip = seed(&path, b"test", true)?;
@@ -273,6 +274,7 @@ fn reenable_requires_a_reviewed_revision_and_preserves_usage() -> Result<()> {
 
 #[test]
 fn a_valid_receipt_from_another_history_cannot_be_spliced_in() -> Result<()> {
+    let _serial = crate::JOURNAL_PROCESS_TEST.lock().unwrap();
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
     let a = root.join("a");

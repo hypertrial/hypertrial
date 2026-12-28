@@ -340,6 +340,7 @@ mod tests {
     }
     #[test]
     fn actual_store_is_read_without_writes_and_torn_journal_is_refused() {
+        let _serial = crate::JOURNAL_PROCESS_TEST.lock().unwrap();
         let temp = tempfile::tempdir().unwrap();
         let state = temp.path();
         let store = Store::create(state, "queue").unwrap();
