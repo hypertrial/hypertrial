@@ -47,6 +47,9 @@ class CompatibilityTrialTest(unittest.TestCase):
         result = trial(self.old, self.new, self.old_state, self.new_state)
         self.assertTrue(result["stores"]["reference_created"]["reports_match"])
         self.assertEqual(result["activation"], "partial rejected, upgrade and rollback passed")
+        self.assertEqual(
+            result["retirement"], "interrupted retirement retried, restored and state preserved"
+        )
         self.assertNotEqual(result["old_sha256"], "")
         self.assertEqual(json.loads(json.dumps(result)), result)
 
