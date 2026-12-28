@@ -1,6 +1,6 @@
 # Offline binary compatibility trial
 
-The trial compares two explicitly supplied local CLI binaries against copied synthetic evidence stores made by their respective versions. It verifies the stores, reads every stored report and checks the evidence bytes after each read. It also stages a truncated binary in a disposable directory, confirms that a digest mismatch prevents activation, then activates the full new binary and rolls back to the old one.
+The trial compares two explicitly supplied local CLI binaries against copied synthetic evidence stores made by their respective versions. It verifies the stores, reads every stored report and checks the evidence bytes after each read. It generates an ephemeral test signing key and uses signed, versioned manifests to activate the two binaries in a disposable directory. It rejects a truncated binary, exercises interruption before the switch, retries the upgrade and performs a signed rollback.
 
 Run the generator tests with fake model and runner ports only. The exporter uses the reference revision's existing scripted end-to-end fixture. It requires a clean disposable checkout pinned to `b45862606ff2b5e03bc0f950a6f1a0c38a854739`, temporarily adds one test file and removes it afterward. The output path must not exist. Build the reference CLI offline in that checkout. At the candidate revision use `synthetic_commit_history_survives_two_outages_and_resumes` with a fresh `DEMO_OUT`. Neither fixture exercises a provider, a VM or target code. Keep these outputs out of production stores.
 
@@ -21,9 +21,15 @@ python3 engine/scripts/compatibility_trial.py \
   --new-state /path/to/candidate-fixture/state
 ```
 
-The trial prints SHA-256 digests of both binary inputs, revision counts, pass or held for each binary and store, equality of reports where both can read, and activation results. A held read is retained in the output and must be investigated before drawing a compatibility conclusion. Source and compiler provenance must be recorded separately.
+The trial prints SHA-256 digests of both binary inputs, revision counts, pass or held for each binary and store, equality of reports where both can read, and activation results. A held read is retained in the output and must be investigated before drawing a compatibility conclusion. Source and compiler provenance must be recorded separately. Test signing uses a freshly generated Ed25519 key through the local `ssh-keygen` executable. The key and its allowed-signers file exist only inside the disposable trial directory.
 
-The activation simulation exercises only atomic replacement of local symlinks after checking an executable digest. It does not simulate a process crash, data migration, OS installation, signing, a real release, credential handling, v1 stores, personal approvals or a production rollback. The current format remains a prototype. Preserving a historical store for reading does not convert it into an active network or invent a decision.
+The activation fixture checks a canonical signed manifest, the expected executable digest, existing slot contents and the active symlink before changing the local pointer. Its focused tests cover a different signing key, an unsupported signed manifest, changed signatures and binary bytes, path collisions, interruption before and after the atomic switch, retry and rollback. Run them with `python3 -m unittest discover -s engine/scripts -p 'test_activation_trial.py'`.
+
+The fixture also rehearses removal by moving the entire disposable activation directory to an unused sibling with one filesystem rename. Before retirement and restoration it verifies the signature for every named slot, every slot digest, the active pointer and the complete directory inventory. Unexpected files, links, altered bytes, missing signatures and destination collisions stop the move. An interrupted move can be retried, and the same checks apply when restoring the directory. Synthetic owner state and both synthetic historical stores remain outside the moved directory and are checked for unchanged bytes. No files are deleted by the retirement operation.
+
+The rename is atomic within one filesystem. The private parent and cooperative writers are trusted. A directory lock prevents concurrent cooperating moves. Abrupt termination while holding the lock can leave it behind and requires inspection rather than an automatic retry. These tests inject interruptions at the move boundaries and do not simulate a machine crash, hostile concurrent modification or power loss. This fixture provides no production uninstall or data-deletion procedure.
+
+Interruption is injected at controlled boundaries in a temporary directory. This is development evidence for those paths and does not establish a clean-machine installation, a process-crash test, durable recovery across power loss, data migration, production signing, a real release, credential handling, v1 stores, personal approvals or a production rollback. The signing key and manifest format are for the fixture only. Preserving a historical store for reading does not convert it into an active network or invent a decision.
 
 ## Development Result
 

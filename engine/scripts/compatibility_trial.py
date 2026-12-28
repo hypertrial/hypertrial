@@ -7,11 +7,18 @@ synthetic. Run from any directory with explicit old/new binary and store paths.
 import argparse
 import hashlib
 import json
-import os
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+
+from activation_trial import (
+    activate,
+    make_test_key,
+    restore_fixture,
+    retire_fixture,
+    sign_test_binary,
+)
 
 
 def digest(path):
@@ -65,15 +72,13 @@ def trial(old, new, old_state, new_state):
         old_slot = binaries / "old"
         new_slot = binaries / "new"
         shutil.copy2(old, old_slot)
-        active = root / "current"
-        active.symlink_to(old_slot)
-
-        def activate(slot, expected):
-            if not slot.is_file() or digest(slot) != expected:
-                raise ValueError("binary digest mismatch")
-            pending = root / "pending"
-            pending.symlink_to(slot)
-            os.replace(pending, active)
+        activation_root = root / "activation"
+        activation_root.mkdir(mode=0o700)
+        signing_root = root / "signing"
+        key, allowed = make_test_key(signing_root)
+        old_manifest, old_signature = sign_test_binary(old, key, signing_root, "old")
+        new_manifest, new_signature = sign_test_binary(new, key, signing_root, "new")
+        active = activate(activation_root, old_slot, old_manifest, old_signature, allowed)
 
         for label, source in (("reference_created", old_state), ("current_created", new_state)):
             fixture = root / label
@@ -120,23 +125,73 @@ def trial(old, new, old_state, new_state):
         # A partial staged binary must never displace the active reference binary.
         new_slot.write_bytes(new.read_bytes()[:64])
         try:
-            activate(new_slot, manifest["new_sha256"])
+            activate(activation_root, new_slot, new_manifest, new_signature, allowed)
         except ValueError:
             pass
         else:
             raise ValueError("partial staging was accepted")
-        if active.resolve() != old_slot or observe(active, reference, revisions) != original:
+        if (
+            digest(active) != manifest["old_sha256"]
+            or observe(active, reference, revisions) != original
+        ):
             raise ValueError("failed staging changed active behavior")
         shutil.copy2(new, new_slot)
-        activate(new_slot, manifest["new_sha256"])
-        if active.resolve() != new_slot or observe(active, reference, revisions) != original:
+        try:
+            activate(
+                activation_root, new_slot, new_manifest, new_signature, allowed, interrupt="staged"
+            )
+        except InterruptedError:
+            pass
+        else:
+            raise ValueError("interruption was not exercised")
+        if (
+            digest(active) != manifest["old_sha256"]
+            or observe(active, reference, revisions) != original
+        ):
+            raise ValueError("interrupted staging changed active behavior")
+        activate(activation_root, new_slot, new_manifest, new_signature, allowed)
+        if (
+            digest(active) != manifest["new_sha256"]
+            or observe(active, reference, revisions) != original
+        ):
             raise ValueError("upgrade activation changed historical reports")
-        activate(old_slot, manifest["old_sha256"])
-        if active.resolve() != old_slot or observe(active, reference, revisions) != original:
+        activate(activation_root, old_slot, old_manifest, old_signature, allowed)
+        if (
+            digest(active) != manifest["old_sha256"]
+            or observe(active, reference, revisions) != original
+        ):
             raise ValueError("rollback changed historical reports")
         if reference_before != inventory(reference):
             raise ValueError("activation modified the historical store")
+        # Retire only the disposable activation directory. The stores and the
+        # synthetic owner state remain siblings and must keep their exact bytes.
+        owner_state = root / "owner-state"
+        owner_state.mkdir(mode=0o700)
+        (owner_state / "decisions.json").write_text('{"synthetic":true}')
+        protected = (reference, root / "current_created", owner_state)
+        before_retirement = [inventory(path) for path in protected]
+        retired = root / "retired-activation"
+        signed = [(old_manifest, old_signature), (new_manifest, new_signature)]
+        try:
+            retire_fixture(activation_root, retired, signed, allowed, interrupt="after")
+        except InterruptedError:
+            pass
+        else:
+            raise ValueError("retirement interruption was not exercised")
+        if activation_root.exists() or digest(retired / "current") != manifest["old_sha256"]:
+            raise ValueError("retirement did not preserve the active binary")
+        retire_fixture(activation_root, retired, signed, allowed)
+        restore_fixture(activation_root, retired, signed, allowed)
+        if (
+            digest(active) != manifest["old_sha256"]
+            or observe(active, reference, revisions) != original
+        ):
+            raise ValueError("retirement restore changed historical reports")
+        if before_retirement != [inventory(path) for path in protected]:
+            raise ValueError("retirement changed protected state")
         manifest["activation"] = "partial rejected, upgrade and rollback passed"
+        manifest["activation_signing"] = "ephemeral test key, interrupted staging retried"
+        manifest["retirement"] = "interrupted retirement retried, restored and state preserved"
     return manifest
 
 
