@@ -12,6 +12,8 @@ def digest(data):
 
 
 def main():
+    if not __debug__:
+        raise RuntimeError("assertions must be enabled")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", required=True, type=Path)
     parser.add_argument("--python-image", required=True)

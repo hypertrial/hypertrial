@@ -89,6 +89,9 @@ fn parse(args: &[OsString]) -> Result<Input<'_>> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TraceInput {
+    // Historical requests without a directory authorize the module root only.
+    #[serde(default)]
+    directory: String,
     subject: String,
     toolchain: String,
     body: GoTrace,
@@ -162,6 +165,22 @@ impl<'de> serde::de::Visitor<'de> for UniqueJson {
     }
 }
 
+fn check_root_index(index: &SymbolIndex) -> Result<()> {
+    if let Some(fault) = index
+        .faults()
+        .iter()
+        .find(|f| !f.path.as_str().contains('/'))
+    {
+        return Err(format!(
+            "root package index is incomplete at {:?}: {}",
+            fault.path.as_str(),
+            fault.message
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn allowed(snapshot: &Snapshot, input: &TraceInput, directory: &str) -> Result<GoAllowlist> {
     let selected = if directory.is_empty() {
         None
@@ -179,13 +198,8 @@ fn allowed(snapshot: &Snapshot, input: &TraceInput, directory: &str) -> Result<G
         root = SymbolIndex::build(snapshot, &[&Go])?;
         &root
     };
-    if directory.is_empty()
-        && index
-            .faults()
-            .iter()
-            .any(|fault| !fault.path.as_str().contains('/'))
-    {
-        return Err("root package index is incomplete".into());
+    if directory.is_empty() {
+        check_root_index(index)?;
     }
     let scope = if directory.is_empty() {
         "go".to_owned()
@@ -243,6 +257,9 @@ fn allowed(snapshot: &Snapshot, input: &TraceInput, directory: &str) -> Result<G
 fn execute(args: &[OsString], source: impl Read, runner: &dyn Runner) -> Result<Value> {
     let input = parse(args)?;
     let trace = read_input(source, input.input)?;
+    if trace.directory != input.directory {
+        return Err("reviewed package directory mismatch".into());
+    }
     let repo = Repository::open(input.repo)?;
     let revision = repo.pin(input.revision)?;
     let temp = tempfile::tempdir()?;
@@ -347,13 +364,7 @@ fn inspect(args: &[OsString]) -> Result<Value> {
         snapshot_digest(snapshot.root())?,
     )?;
     let index = SymbolIndex::build(&snapshot, &[&Go])?;
-    if index
-        .faults()
-        .iter()
-        .any(|fault| !fault.path.as_str().contains('/'))
-    {
-        return Err("root package index is incomplete".into());
-    }
+    check_root_index(&index)?;
     let mut operations = std::collections::BTreeSet::new();
     for def in index.definitions() {
         if !def.path.as_str().contains('/')
@@ -556,7 +567,13 @@ mod tests {
         assert!(allowed(&s, &serde_json::from_value(v).unwrap(), "").is_err());
         fs::write(dir.path().join("bad.go"), "package queue\nfunc (\n").unwrap();
         let (_tmp, s) = snap(dir.path());
-        assert!(allowed(&s, &parsed, "").is_err());
+        assert!(
+            allowed(&s, &parsed, "")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("bad.go")
+        );
         fs::remove_file(dir.path().join("bad.go")).unwrap();
         fs::write(
             dir.path().join("duplicate.go"),
@@ -679,7 +696,9 @@ mod tests {
             inspection["files"],
             json!(["pkg/queue/op.go", "pkg/queue/type.go"])
         );
-        let bytes = serde_json::to_vec(&trace()).unwrap();
+        let mut reviewed = trace();
+        reviewed["directory"] = json!("pkg/queue");
+        let bytes = serde_json::to_vec(&reviewed).unwrap();
         let hash = Digest::of_bytes(&bytes).to_string();
         let tree = inspection["snapshot"].as_str().unwrap();
         let args = [
@@ -718,6 +737,23 @@ mod tests {
         assert_eq!(runner.count.load(std::sync::atomic::Ordering::SeqCst), 3);
 
         let no_dispatch = Scripted::new();
+        // Both the root and pkg/queue declare package queue and expose put.
+        // Reusing the digest for the other directory must fail before dispatch.
+        assert_eq!(
+            execute(&args[..11], &bytes[..], &no_dispatch)
+                .unwrap_err()
+                .to_string(),
+            "reviewed package directory mismatch"
+        );
+        let root_bytes = serde_json::to_vec(&trace()).unwrap();
+        let mut unbound = args.clone();
+        unbound[10] = Digest::of_bytes(&root_bytes).to_string().into();
+        assert_eq!(
+            execute(&unbound, &root_bytes[..], &no_dispatch)
+                .unwrap_err()
+                .to_string(),
+            "reviewed package directory mismatch"
+        );
         let mut wrong = args.clone();
         wrong[12] = "pkg/helper".into();
         assert!(execute(&wrong, &bytes[..], &no_dispatch).is_err());

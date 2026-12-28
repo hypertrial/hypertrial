@@ -73,10 +73,9 @@ pub struct DockerRunner {
     shared: Arc<Shared>,
 }
 
-/// State shared by clones of one runner: whether the startup sweep has run, and the objects a failed removal left.
+/// Objects that failed removal, shared by clones of one runner.
 #[derive(Debug, Default)]
 struct Shared {
-    swept: AtomicBool,
     pending: Mutex<Vec<Object>>,
 }
 
@@ -285,59 +284,51 @@ impl DockerRunner {
         }))
     }
 
-    /// Removes the containers and volumes that earlier processes of this engine left behind. Each carries the runner
-    /// label and the id of the process that created it; an object whose process is gone is removed. Runs once per
-    /// runner (clones share the flag). Failures are recorded as pending, so the next run refuses until they are gone.
-    fn sweep_orphans(&self) {
-        if self.shared.swept.swap(true, Ordering::SeqCst) {
-            return;
+    /// With the runner lock held, refuse uncertain ownership and remove dead owners' objects before every run.
+    fn sweep_orphans(&self) -> Result<(), RunError> {
+        let containers = self.sweep_output(&args::container_labelled_args())?;
+        for line in containers.lines().filter(|line| !line.is_empty()) {
+            let mut fields = line.split_whitespace();
+            let name = fields.next().filter(|name| valid_sweep_name(name));
+            let owner = fields.next().and_then(sweep_owner);
+            let (Some(name), Some(owner), None) = (name, owner, fields.next()) else {
+                return Err(sweep_error("invalid container listing"));
+            };
+            self.remove_dead_object(Object::Container(name.to_owned()), owner)?;
         }
-        if let Ok(output) = self.docker_control(
-            &args::container_labelled_args(),
-            CONTROL_TIMEOUT,
-            Feed::Closed,
-        ) && output.code == Some(0)
-        {
-            for line in String::from_utf8_lossy(&output.stdout).lines() {
-                let mut fields = line.split_whitespace();
-                let (Some(name), Some(owner)) = (fields.next(), fields.next()) else {
-                    continue;
-                };
-                if owner.parse::<u32>().is_ok_and(|pid| !process_alive(pid)) {
-                    self.remove_or_keep(Object::Container(name.to_owned()));
-                }
+        let volumes = self.sweep_output(&args::volume_labelled_args())?;
+        for name in volumes.lines().filter(|line| !line.is_empty()) {
+            if !valid_sweep_name(name) {
+                return Err(sweep_error("invalid volume listing"));
             }
+            let output = self.sweep_output(&args::volume_owner_args(name))?;
+            let owner =
+                sweep_owner(output.trim()).ok_or_else(|| sweep_error("invalid volume owner"))?;
+            self.remove_dead_object(Object::Volume(name.to_owned()), owner)?;
         }
-        let Ok(output) =
-            self.docker_control(&args::volume_labelled_args(), CONTROL_TIMEOUT, Feed::Closed)
-        else {
-            return;
-        };
+        Ok(())
+    }
+
+    fn sweep_output(&self, arguments: &[String]) -> Result<String, RunError> {
+        let output = self
+            .docker_control(arguments, CONTROL_TIMEOUT, Feed::Closed)
+            .map_err(|error| sweep_error(&format!("listing failed: {error}")))?;
         if output.code != Some(0) {
-            return;
+            return Err(sweep_error("listing exited unsuccessfully"));
         }
-        for name in String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-        {
-            let owner = self
-                .docker_control(
-                    &args::volume_owner_args(name),
-                    CONTROL_TIMEOUT,
-                    Feed::Closed,
-                )
-                .ok()
-                .filter(|out| out.code == Some(0))
-                .and_then(|out| {
-                    String::from_utf8_lossy(&out.stdout)
-                        .trim()
-                        .parse::<u32>()
-                        .ok()
-                });
-            if owner.is_some_and(|pid| !process_alive(pid)) {
-                self.remove_or_keep(Object::Volume(name.to_owned()));
-            }
+        if !output.stdout.is_empty() && !output.stdout.ends_with(b"\n") {
+            return Err(sweep_error("listing was incomplete"));
+        }
+        String::from_utf8(output.stdout).map_err(|_| sweep_error("listing was not UTF-8"))
+    }
+
+    fn remove_dead_object(&self, object: Object, owner: u32) -> Result<(), RunError> {
+        if process_alive(owner) {
+            return Err(sweep_error("runner object has a live or uncertain owner"));
+        }
+        match self.remove_or_keep(object) {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 
@@ -694,7 +685,7 @@ impl Runner for DockerRunner {
                 reason: "the image declares volumes, which the runner refuses",
             });
         }
-        self.sweep_orphans();
+        self.sweep_orphans()?;
         let plan = staging::plan(request.snapshot(), request.inputs()).map_err(RunError::from)?;
         let names = Names::new(&args::unique_name(), request.inputs().is_some());
         // Removal runs on every path, including a panic, and its failure is never lost behind the verdict. The guard
@@ -711,6 +702,24 @@ impl Runner for DockerRunner {
         let removal = cleanup.finish();
         combine(verdict, removal)
     }
+}
+
+fn sweep_error(detail: &str) -> RunError {
+    RunError::RunnerUnavailable(Unavailable::CliFailed {
+        detail: format!("runner orphan check: {detail}"),
+    })
+}
+
+fn valid_sweep_name(name: &str) -> bool {
+    name.starts_with("hypertrial-run-")
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+fn sweep_owner(owner: &str) -> Option<u32> {
+    owner.parse::<u32>().ok().filter(|pid| *pid != 0)
 }
 
 // Lock the shared runner-owned Docker configuration directory for the entire

@@ -96,6 +96,7 @@ def main():
         source = target.read_text()
         reviewed = json.dumps(
             dict(
+                directory=directory,
                 subject="queue.put",
                 toolchain="go1.27.4",
                 control_step=2,
