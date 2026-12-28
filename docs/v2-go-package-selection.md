@@ -36,3 +36,9 @@ python3 -B engine/scripts/trial_go_feasibility.py --cli "$CLI" --image "$IMAGE" 
 ```
 
 The measured build interval uses Linux uptime readings around compilation and linking. The memory sample reads the container cgroup peak just before reporting. Scratch usage is the final allocated size reported by `du`. It can miss earlier peaks. Function coverage measures each complete role. It cannot attribute all individual steps. Treat the synthetic scheduler and the public development commit as exposed development inputs, and exclude both from scored evaluation.
+
+### Development observation on 28 December 2026
+
+At `7a37eedffb08e635664c8db60f28697bc1da407d` the local CLI digest was `d7ef74ef72335dfd8b5d217335819384651017115d0a0c716a6a0f05b7572f5e` and the Go image was `sha256:f9401bf8ad2b4d1573b6ba33f3458d88109024681f81548fdd2ab1397c8a5216`. The two synthetic scheduler observations took 47.03 and 33.03 seconds alongside other local checks. Each observation compiled three independent roles in the VM. Across all six builds, compilation and linking took 6.42 to 10.98 seconds per role. The largest sampled memory peak was 308,707,328 bytes and the largest final scratch sample was 69,708 KiB. Both bodies and both deliberately failing controls reported 100% function coverage for `calendar.book`. Both witnesses reported 80%. These are repeated development runs with fresh build caches. A warm compiler-cache measurement remains open.
+
+Static inspection of the pinned public root identified 719 operations. The isolated observation stopped at offline dependency listing. Its result was **incomplete**, with no qualifying build, coverage, claim, publication or blocking evidence. The offline profile supports standard library and main-module dependencies only. The failure does not identify a particular missing dependency. These probes cannot establish feasibility on the private scheduler, expressibility on historical fixes, or performance across a real replay.
