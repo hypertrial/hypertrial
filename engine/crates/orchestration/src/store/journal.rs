@@ -21,7 +21,7 @@ use super::{
 use crate::Error;
 use hypertrial_contracts::{Cost, RecordId, Text};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -206,24 +206,34 @@ pub(super) fn encode(entry: &JournalEntry) -> Result<Vec<u8>, Error> {
 
 /// The calls a journal has seen, used to check that its entries pair.
 #[derive(Debug, Default)]
-pub(super) struct Pairs {
-    intents: BTreeSet<String>,
+pub(crate) struct Pairs {
+    intents: BTreeMap<String, Text>,
     transfers: BTreeSet<String>,
 }
 
 impl Pairs {
     /// Admits the next entry, or says why it cannot follow the entries before it: a second intent for a call, a transfer
-    /// with no intent before it, or a second transfer for a call.
-    pub(super) fn admit(&mut self, entry: &JournalEntry) -> Result<(), String> {
+    /// with no matching intent and stage before it, or a second transfer for a call.
+    pub(crate) fn admit(&mut self, entry: &JournalEntry) -> Result<(), String> {
+        entry.check()?;
         match entry {
-            JournalEntry::Intent { call, .. } => {
-                if !self.intents.insert(call.as_str().to_owned()) {
+            JournalEntry::Intent { call, stage, .. } => {
+                if self
+                    .intents
+                    .insert(call.as_str().to_owned(), stage.clone())
+                    .is_some()
+                {
                     return Err(format!("a second intent for {call}"));
                 }
             }
-            JournalEntry::Transfer { call, .. } => {
-                if !self.intents.contains(call.as_str()) {
+            JournalEntry::Transfer { call, stage, .. } => {
+                let Some(expected) = self.intents.get(call.as_str()) else {
                     return Err(format!("a transfer for {call} has no intent before it"));
+                };
+                if expected != stage {
+                    return Err(format!(
+                        "a transfer for {call} has a different stage from its intent"
+                    ));
                 }
                 if !self.transfers.insert(call.as_str().to_owned()) {
                     return Err(format!("a second transfer for {call}"));

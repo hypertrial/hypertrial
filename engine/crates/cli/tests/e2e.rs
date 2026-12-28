@@ -5700,6 +5700,7 @@ fn an_old_run_whose_later_transfers_did_not_reply_is_still_named_by_its_last_rep
             intent["call"] = json!(call);
             let mut transfer = replied.clone();
             transfer["call"] = json!(call);
+            transfer["stage"] = intent["stage"].clone();
             transfer["model"] = json!(model);
             transfer["outcome"] = json!(outcome);
             transfer["charged"] = json!("0.000000");
@@ -5727,6 +5728,40 @@ fn an_old_run_whose_later_transfers_did_not_reply_is_still_named_by_its_last_rep
         &Fakes::complete_run(),
     );
     assert_ne!(same.code, 2, "{:?}", same.stderr);
+}
+
+#[test]
+fn an_old_run_with_a_mismatched_settlement_stage_refuses_resume_without_writes() {
+    let sandbox = Sandbox::new();
+    legacy_claude_run(&sandbox, |text| {
+        let mut lines: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a journal line"))
+            .collect();
+        let transfer = lines
+            .iter_mut()
+            .find(|line| line["kind"] == "transfer")
+            .expect("a transfer");
+        transfer["stage"] = json!("forged-unrelated-stage");
+        lines.iter().map(|line| format!("{line}\n")).collect()
+    });
+    let before = tree(&sandbox.state);
+
+    let resumed = call(
+        &resume_claude_with(&sandbox, "scripted-model"),
+        &Fakes::complete_run(),
+    );
+
+    assert_eq!(resumed.code, 5, "{:?}", resumed.stderr);
+    assert!(
+        resumed
+            .stderr
+            .iter()
+            .any(|line| line.contains("a different stage from its intent")),
+        "{:?}",
+        resumed.stderr
+    );
+    assert_eq!(tree(&sandbox.state), before, "nothing was written");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

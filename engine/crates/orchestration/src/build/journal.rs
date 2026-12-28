@@ -16,7 +16,7 @@ use super::state::{Rejected, StageOut};
 use super::{BuildError, Halt, Step};
 use crate::Error as StoreError;
 use crate::identity::model_field;
-use crate::store::{IndexRules, JournalEntry, RunDir, TransferOutcome};
+use crate::store::{IndexRules, JournalEntry, Pairs, RunDir, TransferOutcome};
 use crate::validate::contract::Unsearchable;
 use hypertrial_contracts::{Cost, Digest, Record, RecordId, Text};
 use serde_json::{Map, Value, json};
@@ -61,19 +61,19 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    /// Reads the run's journal entries. An intent is matched with its transfer by call identifier. The store refuses a
-    /// transfer with no intent, and a second intent or transfer for one call, on write; they are refused here too.
+    /// Recheck the same ordered call and stage pairs as the durable journal
+    /// before replacing any worst-case reservation with a settled amount.
     pub fn read(entries: &[JournalEntry]) -> Step<Self> {
-        let mut intents: BTreeMap<RecordId, Cost> = BTreeMap::new();
-        let mut transfers: BTreeMap<RecordId, (TransferOutcome, Cost)> = BTreeMap::new();
+        let mut pairs = Pairs::default();
+        let mut intents = BTreeMap::new();
+        let mut transfers = BTreeMap::new();
         for entry in entries {
+            pairs.admit(entry).map_err(|reason| corrupt(&reason))?;
             match entry {
                 JournalEntry::Intent {
                     call, worst_case, ..
                 } => {
-                    if intents.insert(call.clone(), *worst_case).is_some() {
-                        return Err(corrupt(&format!("call {call} has two intents")));
-                    }
+                    intents.insert(call, *worst_case);
                 }
                 JournalEntry::Transfer {
                     call,
@@ -81,12 +81,7 @@ impl Ledger {
                     charged,
                     ..
                 } => {
-                    if transfers
-                        .insert(call.clone(), (*outcome, *charged))
-                        .is_some()
-                    {
-                        return Err(corrupt(&format!("call {call} has two transfers")));
-                    }
+                    transfers.insert(call, (*outcome, *charged));
                 }
             }
         }
@@ -103,15 +98,12 @@ impl Ledger {
                 }
                 None => *worst,
             };
-            spent += amount.micro_dollars();
+            spent = spent
+                .checked_add(amount.micro_dollars())
+                .ok_or_else(|| corrupt("total journal cost overflow"))?;
             if amount.micro_dollars() > 0 {
                 billed += 1;
             }
-        }
-        if let Some(call) = transfers.keys().find(|call| !intents.contains_key(*call)) {
-            return Err(corrupt(&format!(
-                "call {call} has a transfer and no intent"
-            )));
         }
         let attempted = count(intents.len());
         Ok(Self {

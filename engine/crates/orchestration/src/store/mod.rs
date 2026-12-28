@@ -42,6 +42,7 @@ mod objects;
 mod report;
 mod run;
 
+pub(crate) use journal::Pairs;
 pub use journal::{JournalEntry, TransferOutcome};
 pub use manifest::{NETWORK_FORMAT, NetworkManifest, NetworkOrigin, Previous, RecordRef};
 pub use report::{Fault, Notice, StoreReport};

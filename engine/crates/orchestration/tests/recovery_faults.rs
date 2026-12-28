@@ -1,0 +1,198 @@
+//! Offline recovery boundaries for model-call accounting and competing writers.
+
+mod common;
+
+use common::{TARGET, call_id, fresh, run_one};
+use hypertrial_contracts::{Cost, Text};
+use hypertrial_orchestration::Error;
+use hypertrial_orchestration::store::{JournalEntry, Store, TransferOutcome};
+use std::fs;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Barrier, mpsc};
+use std::time::{Duration, Instant};
+
+fn intent(stage: &str) -> JournalEntry {
+    JournalEntry::Intent {
+        call: call_id(1),
+        stage: Text::new(stage).unwrap(),
+        worst_case: Cost::from_micro_dollars(5_000),
+    }
+}
+
+fn transfer(stage: &str) -> JournalEntry {
+    JournalEntry::Transfer {
+        call: call_id(1),
+        stage: Text::new(stage).unwrap(),
+        model: Text::new("fixture-model").unwrap(),
+        outcome: TransferOutcome::Replied,
+        charged: Cost::from_micro_dollars(1_200),
+    }
+}
+
+#[test]
+fn settlement_must_belong_to_the_intent_stage_on_append() {
+    let (_temp, state, store) = fresh();
+    let run = store.run_dir(&run_one()).unwrap();
+    run.append_journal(&intent("claims-stated")).unwrap();
+    let journal = state
+        .join("targets")
+        .join(TARGET)
+        .join("runs/run-0001/journal.jsonl");
+    let before = fs::read(&journal).unwrap();
+    assert!(run.append_journal(&transfer("sources-disagree")).is_err());
+    assert_eq!(fs::read(&journal).unwrap(), before);
+}
+
+#[test]
+fn replay_rejects_a_settlement_with_a_different_stage() {
+    let (_temp, state, store) = fresh();
+    store
+        .allocate_id(hypertrial_orchestration::ports::IdKind::Run)
+        .unwrap();
+    let run = store.run_dir(&run_one()).unwrap();
+    run.append_journal(&intent("claims-stated")).unwrap();
+    let journal = state
+        .join("targets")
+        .join(TARGET)
+        .join("runs/run-0001/journal.jsonl");
+    // A forged complete line must fail when replayed, not settle the earlier
+    // reservation under a different stage.
+    run.append_journal(&transfer("claims-stated")).unwrap();
+    let valid = fs::read_to_string(&journal).unwrap();
+    let (intent_line, transfer_line) = valid.split_once('\n').unwrap();
+    let bad = format!(
+        "{}\n{}",
+        intent_line,
+        transfer_line.replace("claims-stated", "sources-disagree")
+    );
+    fs::write(&journal, bad).unwrap();
+    drop(store);
+    let reopened = Store::open(&state, TARGET).unwrap();
+    assert!(
+        reopened
+            .run_dir(&run_one())
+            .unwrap()
+            .journal_entries()
+            .is_err()
+    );
+}
+
+#[test]
+fn competing_resumes_cannot_both_hold_the_store_writer_lock() {
+    let (_temp, state, store) = fresh();
+    drop(store);
+    let ready = Arc::new(Barrier::new(3));
+    let release = Arc::new(Barrier::new(3));
+    let (send, receive) = mpsc::channel();
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        let state = state.clone();
+        let ready = Arc::clone(&ready);
+        let release = Arc::clone(&release);
+        let send = send.clone();
+        workers.push(std::thread::spawn(move || {
+            ready.wait();
+            let result = Store::open(&state, TARGET);
+            let status = match &result {
+                Ok(_) => "opened",
+                Err(Error::Locked { .. }) => "locked",
+                Err(other) => panic!("unexpected store error: {other}"),
+            };
+            send.send(status).unwrap();
+            release.wait();
+            drop(result);
+        }));
+    }
+    ready.wait();
+    let mut results = [receive.recv().unwrap(), receive.recv().unwrap()];
+    release.wait();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    results.sort();
+    assert_eq!(results, ["locked", "opened"]);
+    assert!(
+        Store::open(&state, TARGET).is_ok(),
+        "a finished writer releases its lock"
+    );
+}
+
+// Invoked by the parent test in a disposable process. The ready marker is
+// created only after the actual journal append has completed and synced.
+#[test]
+fn recovery_subprocess_writer() {
+    let Some(state) = std::env::var_os("HYPERTRIAL_TEST_RECOVERY_STATE") else {
+        return;
+    };
+    let ready = std::env::var_os("HYPERTRIAL_TEST_RECOVERY_READY").unwrap();
+    let store = Store::open(std::path::Path::new(&state), TARGET).unwrap();
+    let run = store.run_dir(&run_one()).unwrap();
+    run.append_index(r#"{"kind":"run","run":"run-0001","build":"b","search":"off"}"#)
+        .unwrap();
+    run.append_journal(&intent("claims-stated")).unwrap();
+    fs::write(ready, b"intent synced").unwrap();
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn killed_writer_releases_lock_and_preserves_its_unsettled_reservation() {
+    let (temp, state, store) = fresh();
+    store
+        .allocate_id(hypertrial_orchestration::ports::IdKind::Run)
+        .unwrap();
+    drop(store);
+    let ready = temp.path().join("child-ready");
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "recovery_subprocess_writer", "--nocapture"])
+        .env("HYPERTRIAL_TEST_RECOVERY_STATE", &state)
+        .env("HYPERTRIAL_TEST_RECOVERY_READY", &ready)
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut child = ChildGuard(child);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready.exists() {
+        assert!(Instant::now() < deadline, "writer did not report readiness");
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "writer exited before readiness"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(matches!(
+        Store::open(&state, TARGET),
+        Err(Error::Locked { .. })
+    ));
+    child.0.kill().unwrap();
+    assert!(!child.0.wait().unwrap().success());
+
+    let reopened = Store::open(&state, TARGET).unwrap();
+    assert_eq!(reopened.unsettled_call().unwrap(), Some(call_id(1)));
+    let run = reopened.run_dir(&run_one()).unwrap();
+    assert_eq!(
+        run.journal_entries().unwrap(),
+        vec![intent("claims-stated")]
+    );
+    run.append_journal(&transfer("claims-stated")).unwrap();
+    assert_eq!(reopened.unsettled_call().unwrap(), None);
+    drop(reopened);
+
+    let last = Store::open(&state, TARGET).unwrap();
+    assert_eq!(last.unsettled_call().unwrap(), None);
+    assert_eq!(
+        last.run_dir(&run_one()).unwrap().journal_entries().unwrap(),
+        vec![intent("claims-stated"), transfer("claims-stated")]
+    );
+}
