@@ -664,6 +664,16 @@ impl Runner for DockerRunner {
         let Some(_permit) = gate::acquire(self.cancel.flag()) else {
             return Err(RunError::Cancelled);
         };
+        let directory = config_dir().map_err(|e| {
+            RunError::RunnerUnavailable(Unavailable::CliFailed {
+                detail: format!("runner lock directory: {e}"),
+            })
+        })?;
+        let _runner_lock = lock_runner(&directory).map_err(|e| {
+            RunError::RunnerUnavailable(Unavailable::CliFailed {
+                detail: format!("runner already in use or lock unavailable: {e}"),
+            })
+        })?;
         self.check_cancelled()?;
         self.retry_pending()?;
         self.availability().map_err(RunError::RunnerUnavailable)?;
@@ -701,6 +711,19 @@ impl Runner for DockerRunner {
         let removal = cleanup.finish();
         combine(verdict, removal)
     }
+}
+
+// Lock the shared runner-owned Docker configuration directory for the entire
+// VM job. OS locks are released on process exit and coordinate separate
+// Hypertrial processes using the same configured account.
+fn lock_runner(directory: &Path) -> io::Result<fs::File> {
+    let meta = fs::symlink_metadata(directory)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(io::Error::other("invalid runner lock directory"));
+    }
+    let lock = fs::File::open(directory)?;
+    lock.try_lock()?;
+    Ok(lock)
 }
 
 /// Removes a run's objects when it is finished, or when it is dropped on the way out of a panic or an early return.
@@ -946,6 +969,16 @@ fn process_alive(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn runner_lock_excludes_other_processes_and_releases_on_drop() {
+        let dir = std::env::temp_dir().join(args::unique_name());
+        fs::create_dir(&dir).unwrap();
+        let first = lock_runner(&dir).unwrap();
+        assert!(lock_runner(&dir).is_err());
+        drop(first);
+        assert!(lock_runner(&dir).is_ok());
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn a_relative_binary_is_refused_at_first_use_and_never_resolved_through_path() {

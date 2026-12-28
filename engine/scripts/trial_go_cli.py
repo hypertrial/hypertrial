@@ -61,13 +61,38 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--cli", type=Path, required=True)
     p.add_argument("--image", required=True)
+    p.add_argument(
+        "--nested", action="store_true", help="exercise a nested package and local import"
+    )
     args = p.parse_args()
     with tempfile.TemporaryDirectory(prefix="synthetic-go-queue-") as tmp:
         repo = Path(tmp)
         git(repo, "init", "--quiet")
-        for name in ["go.mod", "queue.go"]:
-            (repo / name).write_bytes((FIXTURE / name).read_bytes())
-        target = repo / "queue.go"
+        (repo / "go.mod").write_bytes((FIXTURE / "go.mod").read_bytes())
+        directory = "pkg/queue" if args.nested else ""
+        target_dir = repo / directory
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / "queue.go"
+        target.write_bytes((FIXTURE / "queue.go").read_bytes())
+        if args.nested:
+            helper = repo / "pkg/helper"
+            helper.mkdir(parents=True)
+            (helper / "limit.go").write_text("package helper\nfunc Limit(n int) int { return n }\n")
+            source = target.read_text()
+            source = source.replace(
+                'import "errors"', 'import ("errors"; "fixture.invalid/queue/pkg/helper")'
+            )
+            declaration = "type queue struct {\n\titems []int\n\tlimit int\n}\n"
+            assert declaration in source
+            source = source.replace(declaration, "")
+            source = source.replace(
+                "len(q.items) >= q.limit", "len(q.items) >= helper.Limit(q.limit)"
+            )
+            target.write_text(source)
+            (target_dir / "type.go").write_text("package queue\n" + declaration)
+            (target_dir / "existing_test.go").write_text(
+                'package queue\nimport "testing"\nfunc TestMain(*testing.M) { panic("untrusted target test") }\n'
+            )
         source = target.read_text()
         reviewed = json.dumps(
             dict(
@@ -83,18 +108,19 @@ def main():
         for outcome in ["passed", "failed"]:
             if outcome == "failed":
                 target.write_text(source.replace("return errFull", 'return errors.New("wrong")'))
-            git(repo, "add", "queue.go", "go.mod")
+            git(repo, "add", "go.mod", "pkg" if args.nested else "queue.go")
             git(repo, "commit", "--quiet", "-m", "Synthetic queue")
             rev = git(repo, "rev-parse", "HEAD")
+            names = git(repo, "ls-files").splitlines()
             manifest = "".join(
-                f"100644 {digest((repo / name).read_bytes())} {name}\n"
-                for name in ["go.mod", "queue.go"]
+                f"100644 {digest((repo / name).read_bytes())} {name}\n" for name in names
             )
             tree = digest(manifest.encode())
             target.write_text("intentionally uncommitted edit\n")
             inspected = json.loads(
                 subprocess.check_output(
-                    [str(args.cli.resolve()), "inspect-go", "--repo", str(repo), "--revision", rev],
+                    [str(args.cli.resolve()), "inspect-go", "--repo", str(repo), "--revision", rev]
+                    + (["--directory", directory] if args.nested else []),
                     timeout=30,
                 )
             )
@@ -116,7 +142,8 @@ def main():
                         args.image,
                         "--input-sha256",
                         digest(reviewed),
-                    ],
+                    ]
+                    + (["--directory", directory] if args.nested else []),
                     input=payload,
                     capture_output=True,
                     timeout=360,
@@ -131,6 +158,9 @@ def main():
             data = json.loads(result.stdout)
             assert data["revision"] == rev and data["snapshot"] == tree
             assert data["reviewed_input_sha256"] == digest(reviewed)
+            assert data["directory"] == directory
+            assert data["evidence"]["directory"] == directory
+            assert data["evidence"]["module_digest"] == digest((repo / "go.mod").read_bytes())
             receipt = data["receipt"]
             assert receipt["backend"] == "go/1" and receipt["outcome"] == outcome
             assert receipt["control_outcome"] == "failed" and receipt["witness_reached"] is True

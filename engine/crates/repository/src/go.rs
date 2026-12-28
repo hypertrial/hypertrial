@@ -56,6 +56,13 @@ impl Language for Go {
         if root.has_error() {
             return failed(path, Some(scope), "Go syntax is incomplete or invalid");
         }
+        if package_name(root, text).is_none() {
+            return failed(
+                path,
+                Some(scope),
+                "Go package or top-level declarations are invalid",
+            );
+        }
         if text.lines().any(|line| {
             let line = line.trim_start();
             line.starts_with("//go:build") || line.starts_with("// +build")
@@ -118,17 +125,46 @@ impl Language for Go {
 
     fn package_identity(&self, text: &str) -> Option<String> {
         let tree = parse(text)?;
-        let root = tree.root_node();
-        let mut cursor = root.walk();
-        let package = root
-            .named_children(&mut cursor)
-            .find(|n| n.kind() == "package_clause")?;
-        let mut cursor = package.walk();
-        let identity = package
-            .named_children(&mut cursor)
-            .find(|n| n.kind() == "package_identifier")?;
-        identity.utf8_text(text.as_bytes()).ok().map(str::to_owned)
+        package_name(tree.root_node(), text).map(str::to_owned)
     }
+}
+
+fn package_name<'a>(root: Node<'_>, text: &'a str) -> Option<&'a str> {
+    if root.has_error() {
+        return None;
+    }
+    let mut package = None;
+    let mut declarations = false;
+    let mut cursor = root.walk();
+    for node in root.named_children(&mut cursor) {
+        match node.kind() {
+            "comment" => {}
+            "package_clause" if package.is_none() && !declarations => {
+                let mut inner = node.walk();
+                let name = node
+                    .named_children(&mut inner)
+                    .find(|n| n.kind() == "package_identifier")?
+                    .utf8_text(text.as_bytes())
+                    .ok()?;
+                if name.is_empty() || name == "_" {
+                    return None;
+                }
+                package = Some(name);
+            }
+            "import_declaration" if package.is_some() && !declarations => {}
+            "function_declaration"
+            | "method_declaration"
+            | "type_declaration"
+            | "var_declaration"
+            | "const_declaration"
+                if package.is_some() =>
+            {
+                declarations = true;
+            }
+            _ => return None,
+        }
+    }
+    package
 }
 
 fn parse(text: &str) -> Option<Tree> {
@@ -290,7 +326,14 @@ fn record_function(
     } else {
         SymbolKind::Function
     };
-    record(scan, path, node, &qualified, kind, name == "init");
+    record(
+        scan,
+        path,
+        node,
+        &qualified,
+        kind,
+        !method && name == "init",
+    );
 }
 
 fn receiver_type<'a>(node: Node<'_>, text: &'a str) -> Option<&'a str> {
@@ -320,8 +363,15 @@ fn record_declarations(
     is_type: bool,
 ) {
     let mut cursor = node.walk();
-    for declaration in node.named_children(&mut cursor) {
-        if is_type && declaration.kind() == "type_spec" {
+    let mut pending: Vec<_> = node.named_children(&mut cursor).collect();
+    while let Some(declaration) = pending.pop() {
+        if matches!(
+            declaration.kind(),
+            "type_spec_list" | "var_spec_list" | "const_spec_list"
+        ) {
+            let mut cursor = declaration.walk();
+            pending.extend(declaration.named_children(&mut cursor));
+        } else if is_type && declaration.kind() == "type_spec" {
             if let Some(name) = name_of(declaration, text, "name") {
                 record(
                     scan,

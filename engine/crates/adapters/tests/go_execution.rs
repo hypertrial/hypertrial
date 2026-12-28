@@ -9,6 +9,148 @@ use std::{collections::BTreeMap, time::Duration};
 const IMAGE: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const BINARY: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
+struct InspectNestedRunner {
+    calls: std::sync::Mutex<usize>,
+}
+impl hypertrial_runner::Runner for InspectNestedRunner {
+    fn availability(&self) -> Result<(), hypertrial_runner::Unavailable> {
+        Ok(())
+    }
+    fn image_present(&self, _: &ImageRef) -> Result<bool, hypertrial_runner::RunError> {
+        Ok(true)
+    }
+    fn run(
+        &self,
+        request: &hypertrial_runner::RunRequest,
+    ) -> Result<RunResult, hypertrial_runner::RunError> {
+        assert_eq!(request.argv(), ["/bin/sh", "/inputs/run.sh", "pkg/queue"]);
+        let inputs = request.inputs().unwrap();
+        let overlay: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(inputs.join("overlay.json")).unwrap()).unwrap();
+        assert_eq!(
+            overlay["Replace"]["/snapshot/pkg/queue/trace_test.go"],
+            "/inputs/trace_test.go"
+        );
+        assert_eq!(
+            overlay["Replace"]["/snapshot/pkg/queue/existing_test.go"],
+            "/inputs/suppressed_test.go"
+        );
+        assert_eq!(
+            std::fs::read_to_string(inputs.join("suppressed_test.go")).unwrap(),
+            "package queue\n"
+        );
+        let script = std::fs::read_to_string(inputs.join("run.sh")).unwrap();
+        assert!(script.contains("go list -deps -mod=readonly"));
+        assert!(script.contains("EXTERNAL"));
+        let mut calls = self.calls.lock().unwrap();
+        let role = ["body", "witness", "control"][*calls];
+        *calls += 1;
+        Ok(output(
+            report(role).replace("queue/queue.go:9", "queue/pkg/queue/queue.go:9"),
+        ))
+    }
+}
+
+#[test]
+fn nested_package_is_the_overlay_target_and_existing_tests_are_suppressed() {
+    let dir = fixture();
+    std::fs::create_dir_all(dir.path().join("pkg/queue")).unwrap();
+    std::fs::copy(
+        dir.path().join("queue.go"),
+        dir.path().join("pkg/queue/queue.go"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("pkg/queue/existing_test.go"),
+        "package queue\nfunc TestMain() {}\n",
+    )
+    .unwrap();
+    let body = trace("body");
+    let witness = trace("witness");
+    let control = trace("control");
+    let allowed = allowlist();
+    let request = GoCheckRequest {
+        snapshot: dir.path(),
+        snapshot_digest: hypertrial_adapters::snapshot_digest(dir.path()).unwrap(),
+        directory: "pkg/queue",
+        allowlist: &allowed,
+        subject: "queue.put",
+        body: &body,
+        witness: &witness,
+        control: &control,
+        control_step: 2,
+        control_mismatch: "expected nil error",
+        image_id: IMAGE,
+        toolchain: "go1.27.4",
+        runner_digest: Digest::of_bytes(b"runner"),
+    };
+    let runner = InspectNestedRunner {
+        calls: std::sync::Mutex::new(0),
+    };
+    let result = run_go_check(&request, &runner).unwrap();
+    assert_eq!(result.directory, "pkg/queue");
+    assert_eq!(
+        result.module_digest,
+        Digest::of_bytes(include_bytes!("../go/fixture/go.mod"))
+    );
+    assert_eq!(*runner.calls.lock().unwrap(), 3);
+}
+
+#[test]
+fn nested_package_refuses_wrong_scope_conflicts_and_foreign_coverage() {
+    let dir = fixture();
+    std::fs::create_dir_all(dir.path().join("pkg/queue")).unwrap();
+    std::fs::copy(
+        dir.path().join("queue.go"),
+        dir.path().join("pkg/queue/queue.go"),
+    )
+    .unwrap();
+    let body = trace("body");
+    let witness = trace("witness");
+    let control = trace("control");
+    let allowed = allowlist();
+    let mut request = GoCheckRequest {
+        snapshot: dir.path(),
+        snapshot_digest: hypertrial_adapters::snapshot_digest(dir.path()).unwrap(),
+        directory: "../queue",
+        allowlist: &allowed,
+        subject: "queue.put",
+        body: &body,
+        witness: &witness,
+        control: &control,
+        control_step: 2,
+        control_mismatch: "expected nil error",
+        image_id: IMAGE,
+        toolchain: "go1.27.4",
+        runner_digest: Digest::of_bytes(b"runner"),
+    };
+    let runner = FakeRunner::new().with_image(ImageRef::parse(IMAGE).unwrap());
+    assert!(run_go_check(&request, &runner).is_err());
+    request.directory = "pkg/queue";
+    std::fs::write(dir.path().join("pkg/queue/go.mod"), "module other\n").unwrap();
+    request.snapshot_digest = hypertrial_adapters::snapshot_digest(dir.path()).unwrap();
+    assert!(run_go_check(&request, &runner).is_err());
+    std::fs::remove_file(dir.path().join("pkg/queue/go.mod")).unwrap();
+    std::fs::write(dir.path().join("go.work"), "go 1.27\n").unwrap();
+    request.snapshot_digest = hypertrial_adapters::snapshot_digest(dir.path()).unwrap();
+    assert!(run_go_check(&request, &runner).is_err());
+    std::fs::remove_file(dir.path().join("go.work")).unwrap();
+    std::fs::write(
+        dir.path().join("pkg/queue/trace_test.go"),
+        "package queue\n",
+    )
+    .unwrap();
+    request.snapshot_digest = hypertrial_adapters::snapshot_digest(dir.path()).unwrap();
+    assert!(run_go_check(&request, &runner).is_err());
+    assert!(runner.requests().is_empty());
+    std::fs::remove_file(dir.path().join("pkg/queue/trace_test.go")).unwrap();
+    request.snapshot_digest = hypertrial_adapters::snapshot_digest(dir.path()).unwrap();
+    runner.push_result(Ok(output(report("body"))));
+    let error = run_go_check(&request, &runner).unwrap_err();
+    assert_eq!(error.stage, "body");
+    assert_eq!(runner.requests().len(), 1);
+}
+
 fn trace(role: &str) -> GoTrace {
     let int = |n: i64| GoValue::Int {
         ty: "int".into(),
@@ -126,6 +268,7 @@ fn run_with(
     let req = GoCheckRequest {
         snapshot: dir.path(),
         snapshot_digest: hypertrial_adapters::snapshot_digest(dir.path()).unwrap(),
+        directory: "",
         allowlist: &allowed,
         subject: "queue.put",
         body: &body,
@@ -287,6 +430,7 @@ fn refuses_an_existing_overlay_path_before_dispatch() {
         let req = GoCheckRequest {
             snapshot: dir.path(),
             snapshot_digest: hypertrial_adapters::snapshot_digest(dir.path()).unwrap(),
+            directory: "",
             allowlist: &allowed,
             subject: "queue.put",
             body: &body,
@@ -315,6 +459,7 @@ fn refuses_stale_source_and_non_subject_control_before_execution() {
     let mut req = GoCheckRequest {
         snapshot: dir.path(),
         snapshot_digest: Digest::of_bytes(b"bad"),
+        directory: "",
         allowlist: &allowed,
         subject: "queue.put",
         body: &body,
@@ -345,6 +490,7 @@ fn isolated_go_queue_body_witness_and_control() {
     let req = GoCheckRequest {
         snapshot: dir.path(),
         snapshot_digest: hypertrial_adapters::snapshot_digest(dir.path()).unwrap(),
+        directory: "",
         allowlist: &allowed,
         subject: "queue.put",
         body: &body,
@@ -377,6 +523,7 @@ fn isolated_go_queue_body_witness_and_control() {
     .unwrap();
     let changed = GoCheckRequest {
         snapshot_digest: hypertrial_adapters::snapshot_digest(dir.path()).unwrap(),
+        directory: "",
         ..req
     };
     let bad = Job::Go(&changed)

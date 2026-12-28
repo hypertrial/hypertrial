@@ -18,6 +18,7 @@ mod observe_tests;
 mod output;
 mod ports;
 mod preparation;
+mod queue_mapping;
 mod queue_proof;
 mod recovery_status;
 mod review;
@@ -53,6 +54,9 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     }
     if args.first().is_some_and(|a| a == "sweep") {
         return sweep::run(&args);
+    }
+    if args.first().is_some_and(|a| a == "queue-mapping") {
+        return queue_mapping::run(&args);
     }
     if args.first().is_some_and(|a| a == "queue-proof") {
         return queue_proof::run(&args);
@@ -115,3 +119,7 @@ pub fn execute_with(args: &[OsString], env: &dyn Environment) -> Outcome {
         Ok(Command::Report(report)) => commands::report_command(&report),
     }
 }
+
+// Test processes can inherit a journal lock between fork and exec.
+#[cfg(test)]
+static JOURNAL_PROCESS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());

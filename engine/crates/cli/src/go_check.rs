@@ -31,6 +31,7 @@ struct Input<'a> {
     snapshot: Digest,
     image: &'a str,
     input: Digest,
+    directory: &'a str,
 }
 fn parse(args: &[OsString]) -> Result<Input<'_>> {
     let [
@@ -45,9 +46,10 @@ fn parse(args: &[OsString]) -> Result<Input<'_>> {
         image,
         hash_flag,
         hash,
+        suffix @ ..,
     ] = args
     else {
-        return Err("expected observe-go --repo PATH --revision COMMIT --snapshot-sha256 DIGEST --image IMAGE_ID --input-sha256 DIGEST".into());
+        return Err("expected observe-go --repo PATH --revision COMMIT --snapshot-sha256 DIGEST --image IMAGE_ID --input-sha256 DIGEST [--directory PATH]".into());
     };
     if repo_flag != "--repo"
         || rev_flag != "--revision"
@@ -63,12 +65,24 @@ fn parse(args: &[OsString]) -> Result<Input<'_>> {
     if !matches!(ImageRef::parse(image)?, ImageRef::Id(_)) {
         return Err("local image ID required".into());
     }
+    let directory = match suffix {
+        [] => "",
+        [flag, value] if flag == "--directory" => {
+            let directory = value.to_str().ok_or("invalid package directory")?;
+            if directory.is_empty() {
+                return Err("empty package directory".into());
+            }
+            directory
+        }
+        _ => return Err("expected --directory PATH".into()),
+    };
     Ok(Input {
         repo: Path::new(repo),
         revision,
         snapshot: Digest::from_hex(tree.to_str().ok_or("invalid snapshot digest")?)?,
         image,
         input: Digest::from_hex(hash.to_str().ok_or("invalid input digest")?)?,
+        directory,
     })
 }
 
@@ -148,15 +162,37 @@ impl<'de> serde::de::Visitor<'de> for UniqueJson {
     }
 }
 
-fn allowed(snapshot: &Snapshot, input: &TraceInput) -> Result<GoAllowlist> {
-    let index = SymbolIndex::build(snapshot, &[&Go])?;
-    if index
-        .faults()
-        .iter()
-        .any(|fault| !fault.path.as_str().contains('/'))
+fn allowed(snapshot: &Snapshot, input: &TraceInput, directory: &str) -> Result<GoAllowlist> {
+    let selected = if directory.is_empty() {
+        None
+    } else {
+        Some(hypertrial_repository::select_go_package(
+            snapshot,
+            snapshot.digest(),
+            directory,
+        )?)
+    };
+    let root;
+    let index = if let Some(ref selected) = selected {
+        &selected.index
+    } else {
+        root = SymbolIndex::build(snapshot, &[&Go])?;
+        &root
+    };
+    if directory.is_empty()
+        && index
+            .faults()
+            .iter()
+            .any(|fault| !fault.path.as_str().contains('/'))
     {
         return Err("root package index is incomplete".into());
     }
+    let scope = if directory.is_empty() {
+        "go".to_owned()
+    } else {
+        format!("go.{}", directory.replace('/', "."))
+    };
+    let belongs = |path: &str| path.rsplit_once('/').map_or("", |(parent, _)| parent) == directory;
     let mut allowed = GoAllowlist::default();
     for trace in [&input.body, &input.witness, &input.control] {
         for step in &trace.steps {
@@ -169,31 +205,31 @@ fn allowed(snapshot: &Snapshot, input: &TraceInput) -> Result<GoAllowlist> {
                         ..
                     } => (format!("{receiver_type}.{method}"), SymbolKind::Method),
                 };
-                let symbol = Symbol::new(&format!("go.{name}"))?;
+                let symbol = Symbol::new(&format!("{scope}.{name}"))?;
                 let Resolution::Defined(def) = index.resolve(&symbol) else {
                     return Err("unresolved or ambiguous operation".into());
                 };
                 if def.symbol != symbol
                     || def.kind != kind
-                    || def.path.as_str().contains('/')
+                    || !belongs(def.path.as_str())
                     || index.bindings_of(&symbol).len() != 1
                 {
-                    return Err("operation does not uniquely name a root package definition of the requested kind".into());
+                    return Err("operation does not uniquely name a selected package definition of the requested kind".into());
                 }
                 allowed.operations.insert(name);
                 for result in returns {
                     if let GoExpectation::ErrorIs { sentinel } = &result.expect {
-                        let symbol = Symbol::new(&format!("go.{sentinel}"))?;
+                        let symbol = Symbol::new(&format!("{scope}.{sentinel}"))?;
                         let bindings = index.bindings_of(&symbol);
                         if bindings.len() != 1
-                            || bindings[0].path.as_str().contains('/')
+                            || !belongs(bindings[0].path.as_str())
                             || !matches!(bindings[0].role, BindingRole::Assignment)
                             || !matches!(
                                 index.resolve(&symbol),
                                 Resolution::Unresolved(Unresolved::NotADefinition { .. })
                             )
                         {
-                            return Err("unresolved or ambiguous root package sentinel".into());
+                            return Err("unresolved or ambiguous selected package sentinel".into());
                         }
                         allowed.sentinels.insert(sentinel.clone());
                     }
@@ -214,10 +250,10 @@ fn execute(args: &[OsString], source: impl Read, runner: &dyn Runner) -> Result<
     if snapshot.digest() != input.snapshot {
         return Err("snapshot pin mismatch".into());
     }
-    let allowed = allowed(&snapshot, &trace)?;
+    let allowed = allowed(&snapshot, &trace, input.directory)?;
     let package = validate_go_package(
         snapshot.root(),
-        Path::new(""),
+        Path::new(input.directory),
         snapshot_digest(snapshot.root())?,
     )?;
     for role in [&trace.body, &trace.witness, &trace.control] {
@@ -226,6 +262,7 @@ fn execute(args: &[OsString], source: impl Read, runner: &dyn Runner) -> Result<
     let request = GoCheckRequest {
         snapshot: snapshot.root(),
         snapshot_digest: snapshot_digest(snapshot.root())?,
+        directory: input.directory,
         allowlist: &allowed,
         subject: &trace.subject,
         body: &trace.body,
@@ -240,12 +277,12 @@ fn execute(args: &[OsString], source: impl Read, runner: &dyn Runner) -> Result<
     let observation = (&request).execute(runner)?;
     Ok(
         json!({"format":FORMAT,"revision":revision,"snapshot":snapshot.digest(),"reviewed_input_sha256":input.input,
-        "receipt":observation.receipt(),"evidence":observation.evidence(),"status":"observed",
+        "directory":input.directory,"receipt":observation.receipt(),"evidence":observation.evidence(),"status":"observed",
         "corroborates_claim":false,"permitted_to_block":false,"permitted_to_publish":false}),
     )
 }
 fn inspect(args: &[OsString]) -> Result<Value> {
-    let [_, repo_flag, path, rev_flag, revision] = args else {
+    let [_, repo_flag, path, rev_flag, revision, suffix @ ..] = args else {
         return Err("expected inspect-go --repo PATH --revision COMMIT".into());
     };
     if repo_flag != "--repo" || rev_flag != "--revision" {
@@ -257,6 +294,50 @@ fn inspect(args: &[OsString]) -> Result<Value> {
     let revision = repo.pin(revision)?;
     let temp = tempfile::tempdir()?;
     let snapshot = repo.export(&revision, &temp.path().join("tree"))?;
+    if !suffix.is_empty() {
+        let [flag, dir, rest @ ..] = suffix else {
+            return Err("expected --directory PATH".into());
+        };
+        let directory = dir.to_str().ok_or("invalid package directory")?;
+        if flag != "--directory" || directory.is_empty() {
+            return Err("expected --directory PATH".into());
+        }
+        let expected = match rest {
+            [] => snapshot.digest(),
+            [k, v] if k == "--snapshot-sha256" => {
+                Digest::from_hex(v.to_str().ok_or("invalid snapshot pin")?)?
+            }
+            _ => return Err("expected --snapshot-sha256 DIGEST".into()),
+        };
+        let selected = hypertrial_repository::select_go_package(&snapshot, expected, directory)?;
+        let mut locations = Vec::new();
+        for def in selected.index.definitions() {
+            let kind = match def.kind {
+                SymbolKind::Function => "function",
+                SymbolKind::Method => "method",
+                SymbolKind::GoType => "type",
+                _ => continue,
+            };
+            if def.symbol.as_str().rsplit('.').next() == Some("_")
+                || (def.kind == SymbolKind::Function && def.symbol.as_str().ends_with(".init"))
+                || !matches!(selected.index.resolve(&def.symbol),Resolution::Defined(ref found) if found==def)
+            {
+                continue;
+            }
+            if locations.len() >= 4096 {
+                return Err("too many package definitions".into());
+            }
+            locations
+                .push(json!({"symbol":def.symbol,"kind":kind,"path":def.path,"lines":def.lines}));
+        }
+        return Ok(
+            json!({"format":"hypertrial-go-package/1","revision":revision,"snapshot":selected.snapshot,
+            "expected_snapshot_supplied":!rest.is_empty(),"module_path":selected.module_path,
+            "module_file_sha256":selected.module_digest,"directory":selected.directory,
+            "package":selected.package_name,"files":selected.files,"definitions":locations,
+            "runner_executed":false,"execution_authorized":false,"permitted_to_block":false}),
+        );
+    }
     if !snapshot.root().join("go.mod").is_file() {
         return Err("root Go module required".into());
     }
@@ -459,23 +540,23 @@ mod tests {
         let (_tmp, s) = snap(dir.path());
         let mut v = trace();
         let parsed: TraceInput = serde_json::from_value(v.clone()).unwrap();
-        let list = allowed(&s, &parsed).unwrap();
+        let list = allowed(&s, &parsed, "").unwrap();
         assert!(list.operations.contains("queue.put"));
         assert!(list.sentinels.contains("errFull"));
         v["body"]["steps"][1]["call"]["method"] = json!("missing");
-        assert!(allowed(&s, &serde_json::from_value(v).unwrap()).is_err());
+        assert!(allowed(&s, &serde_json::from_value(v).unwrap(), "").is_err());
         let mut v = trace();
         v["body"]["steps"][1]["call"] = json!({"kind":"function","name":"queue"});
-        assert!(allowed(&s, &serde_json::from_value(v).unwrap()).is_err());
+        assert!(allowed(&s, &serde_json::from_value(v).unwrap(), "").is_err());
         let mut v = trace();
         v["body"]["steps"][1]["call"] = json!({"kind":"function","name":"subpkg.put"});
-        assert!(allowed(&s, &serde_json::from_value(v).unwrap()).is_err());
+        assert!(allowed(&s, &serde_json::from_value(v).unwrap(), "").is_err());
         let mut v = trace();
         v["body"]["steps"][2]["returns"][0]["expect"]["sentinel"] = json!("missing");
-        assert!(allowed(&s, &serde_json::from_value(v).unwrap()).is_err());
+        assert!(allowed(&s, &serde_json::from_value(v).unwrap(), "").is_err());
         fs::write(dir.path().join("bad.go"), "package queue\nfunc (\n").unwrap();
         let (_tmp, s) = snap(dir.path());
-        assert!(allowed(&s, &parsed).is_err());
+        assert!(allowed(&s, &parsed, "").is_err());
         fs::remove_file(dir.path().join("bad.go")).unwrap();
         fs::write(
             dir.path().join("duplicate.go"),
@@ -483,7 +564,7 @@ mod tests {
         )
         .unwrap();
         let (_tmp, s) = snap(dir.path());
-        assert!(allowed(&s, &parsed).is_err());
+        assert!(allowed(&s, &parsed, "").is_err());
         fs::remove_file(dir.path().join("duplicate.go")).unwrap();
         fs::write(
             dir.path().join("duplicate.go"),
@@ -491,10 +572,172 @@ mod tests {
         )
         .unwrap();
         let (_tmp, s) = snap(dir.path());
-        assert!(allowed(&s, &parsed).is_err());
+        assert!(allowed(&s, &parsed, "").is_err());
     }
     #[test]
+    fn nested_inspection_is_pinned_to_one_package_and_does_not_grant_execution() {
+        let _serial = crate::JOURNAL_PROCESS_TEST.lock().unwrap();
+        let dir = fixture();
+        let repo = dir.path();
+        fs::create_dir_all(repo.join("pkg/container")).unwrap();
+        fs::write(
+            repo.join("pkg/container/type.go"),
+            "package container\ntype Queue struct{}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("pkg/container/op.go"),
+            "package container\nfunc init(){}\nfunc init(){}\nfunc(q *Queue) Put(){}\n",
+        )
+        .unwrap();
+        git(repo, &["init", "--quiet"]);
+        git(repo, &["add", "go.mod", "queue.go", "pkg"]);
+        git(repo, &["commit", "--quiet", "-m", "test"]);
+        let revision = git(repo, &["rev-parse", "HEAD"]);
+        let mut args: Vec<_> = [
+            "inspect-go",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--revision",
+            &revision,
+            "--directory",
+            "pkg/container",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        fs::write(repo.join("pkg/container/op.go"), "broken local edit").unwrap();
+        let view = inspect(&args).unwrap();
+        assert_eq!(
+            view["files"],
+            json!(["pkg/container/op.go", "pkg/container/type.go"])
+        );
+        assert_eq!(view["runner_executed"], false);
+        assert_eq!(view["execution_authorized"], false);
+        assert_eq!(view["expected_snapshot_supplied"], false);
+        assert_eq!(view["package"], "container");
+        let defs = view["definitions"].as_array().unwrap();
+        assert_eq!(defs.len(), 2);
+        assert!(
+            defs.iter()
+                .any(|d| d["symbol"] == "go.pkg.container.Queue.Put" && d["kind"] == "method")
+        );
+        args.extend([
+            "--snapshot-sha256".into(),
+            OsString::from(view["snapshot"].as_str().unwrap()),
+        ]);
+        assert_eq!(inspect(&args).unwrap()["expected_snapshot_supplied"], true);
+        *args.last_mut().unwrap() = "0".repeat(64).into();
+        assert!(inspect(&args).is_err());
+        args.truncate(7);
+        args[6] = "../pkg".into();
+        assert!(inspect(&args).is_err());
+    }
+
+    #[test]
+    fn nested_execution_binds_selected_package_and_rejects_wrong_pins() {
+        let _serial = crate::JOURNAL_PROCESS_TEST.lock().unwrap();
+        let dir = fixture();
+        let repo = dir.path();
+        fs::create_dir_all(repo.join("pkg/queue")).unwrap();
+        fs::create_dir_all(repo.join("pkg/helper")).unwrap();
+        fs::write(
+            repo.join("pkg/helper/value.go"),
+            "package helper\nfunc Value() int { return 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("pkg/queue/type.go"),
+            "package queue\ntype queue struct { limit int }\n",
+        )
+        .unwrap();
+        fs::write(repo.join("pkg/queue/op.go"), "package queue\nimport (\"errors\"; \"queue/pkg/helper\")\nvar errFull = errors.New(\"full\")\nfunc (q *queue) put(n int) error { _ = helper.Value(); return nil }\n").unwrap();
+        fs::write(
+            repo.join("pkg/queue/other_test.go"),
+            "package queue\ninvalid target test\n",
+        )
+        .unwrap();
+        git(repo, &["init", "--quiet"]);
+        git(repo, &["add", "go.mod", "queue.go", "pkg"]);
+        git(repo, &["commit", "--quiet", "-m", "nested fixture"]);
+        let revision = git(repo, &["rev-parse", "HEAD"]);
+        let inspect_args = [
+            "inspect-go",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--revision",
+            &revision,
+            "--directory",
+            "pkg/queue",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+        let inspection = inspect(&inspect_args).unwrap();
+        assert_eq!(inspection["package"], "queue");
+        assert_eq!(
+            inspection["files"],
+            json!(["pkg/queue/op.go", "pkg/queue/type.go"])
+        );
+        let bytes = serde_json::to_vec(&trace()).unwrap();
+        let hash = Digest::of_bytes(&bytes).to_string();
+        let tree = inspection["snapshot"].as_str().unwrap();
+        let args = [
+            "observe-go",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--revision",
+            &revision,
+            "--snapshot-sha256",
+            tree,
+            "--image",
+            IMAGE,
+            "--input-sha256",
+            &hash,
+            "--directory",
+            "pkg/queue",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+        let runner = Scripted::new();
+        for item in runner.results.lock().unwrap().iter_mut() {
+            let output = String::from_utf8(item.stdout.clone())
+                .unwrap()
+                .replace("queue/queue.go:4", "queue/pkg/queue/op.go:4");
+            item.stdout = output.into_bytes();
+            item.log_digest = log_digest(&item.stdout, false, &[], false);
+        }
+        let result = execute(&args, &bytes[..], &runner).unwrap();
+        assert_eq!(result["directory"], "pkg/queue");
+        assert_eq!(result["evidence"]["directory"], "pkg/queue");
+        assert_eq!(
+            result["evidence"]["module_digest"],
+            Digest::of_bytes(b"module queue\ngo 1.23\n").to_string()
+        );
+        assert_eq!(runner.count.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        let no_dispatch = Scripted::new();
+        let mut wrong = args.clone();
+        wrong[12] = "pkg/helper".into();
+        assert!(execute(&wrong, &bytes[..], &no_dispatch).is_err());
+        wrong[12] = "../queue".into();
+        assert!(execute(&wrong, &bytes[..], &no_dispatch).is_err());
+        wrong = args.clone();
+        wrong[6] = "0".repeat(64).into();
+        assert!(execute(&wrong, &bytes[..], &no_dispatch).is_err());
+        wrong = args.clone();
+        wrong[10] = "0".repeat(64).into();
+        assert!(execute(&wrong, &bytes[..], &no_dispatch).is_err());
+        assert_eq!(
+            no_dispatch.count.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[test]
     fn full_command_binds_revision_input_and_receipt_without_authority() {
+        let _serial = crate::JOURNAL_PROCESS_TEST.lock().unwrap();
         let dir = fixture();
         git(dir.path(), &["init", "--quiet"]);
         git(dir.path(), &["add", "go.mod", "queue.go"]);
