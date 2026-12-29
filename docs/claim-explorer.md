@@ -37,8 +37,8 @@ Keep **Observation from an unapproved draft** in view. Explain that the existing
 
 - The [recording](../engine/examples/python-queue/review.json) contains a claim, an obligation, a check and a result. The [test source](../engine/examples/python-queue/test_queue.py) explains why the exception test passed. A project receipt alone cannot explain what a test asserted.
 - The [engine](../engine/crates/cli/src/review/graph.rs) indexes each validated dependency from prerequisite to dependent. Impact follows every reachable path and includes the starting claim. Use it only for highlighting. Count unique neighbors and exclude the starting claim. Missing relationships have a different meaning from a verified empty set.
-- The [comparison](../engine/crates/cli/src/review/observations.rs) requires adjacent commits and matching inputs, including the check, draft, environment and tests. Only the single onboarding claim currently has this history. Earlier entries carry their own observations and pins. The full evidence and graph in the current packet belong to C.
-- The [current interface](../ui/app.ts) loads a fresh summary on each screen and makes two more requests on claim detail. Each live request verifies the store and exports source. Avoid repeating that work for each visible node.
+- The [comparison](../engine/crates/cli/src/review/observations.rs) requires adjacent commits and matching inputs, including the check, draft, environment and tests. The synthetic recording has one claim. Stored projects can have a separate history for each claim. Earlier entries carry their own observations and pins. The graph and full evidence belong to the current revision.
+- The [owner interface](../ui/app.ts) loads a fresh summary on each screen and makes two more requests on claim detail. The [read-only explorer](../ui/explorer.ts) loads one summary and only the selected claim’s detail. It reuses that detail until Refresh.
 
 ## Implementation and verification
 
@@ -77,6 +77,7 @@ Separate draft behaviors when they have distinct failure conditions. Group repre
 ## Reading the review
 
 - Open stored projects in Graph with all recorded claims discoverable. Keep totals and explicit lineage limits visible. Make card titles distinguishable, including when truncated, and keep execution distinct from draft status.
-- On a narrow screen, Esc closes the inspector first and then restores the previous graph focus without opening the drawer again. Retain keyboard focus when selected evidence arrives.
+- On a narrow screen, keep each evidence label next to its own arrow. Selecting a record opens the drawer at that record. Distinguish identical filenames by their full paths in accessible names and List.
+- Esc clears an active test filter before closing the inspector or restoring graph focus. Restoring focus leaves the drawer closed. Retain keyboard focus when selected evidence arrives.
 - Lead with readable check steps and the cited source excerpt. Keep the exact raw records available. Let readers filter large test lists locally without changing totals or the recorded outcome. Preserve revision boundaries and unavailable states.
 - Check the graph, history and inspector together at MacBook 125% zoom. Exercise the same review in list view, with keyboard input, and at narrow widths.

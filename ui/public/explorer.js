@@ -190,9 +190,12 @@ function testList(tests) {
     cases.append(...rows);
     filter.oninput = () => {
         const q = filter.value.trim().toLowerCase();
+        const outcome = q === "pass" ? "passed" : q === "fail" ? "failed" : q;
+        const byOutcome = ["passed", "failed", "incomplete"].includes(outcome);
         let found = 0;
-        for (const row of rows) {
-            row.hidden = !row.textContent.toLowerCase().includes(q);
+        for (const [i, row] of rows.entries()) {
+            const test = tests[i];
+            row.hidden = byOutcome ? test.outcome !== outcome : !test.id.toLowerCase().includes(q);
             if (!row.hidden)
                 found++;
         }
@@ -457,21 +460,24 @@ export function explore(host, view, history, read, refresh) {
         else
             workspace.append(inspector);
     }
-    let drawerClaim;
+    let drawerNode;
     let drawerOrigin = null;
     drawer.addEventListener("close", () => {
-        if (drawerClaim) {
-            const target = Array.from(canvas.querySelectorAll("[data-gx-focus]")).find(node => node.dataset.gxFocus === drawerClaim);
+        // A resize can replace the originating card while its dialog is open.
+        if (drawer.open)
+            return;
+        if (drawerNode) {
+            const target = Array.from(canvas.querySelectorAll("[data-gx-focus]")).find(node => node.dataset.gxFocus === drawerNode);
             target?.focus();
         }
         else if (drawerOrigin?.isConnected)
             drawerOrigin.focus();
-        drawerClaim = undefined;
+        drawerNode = undefined;
         drawerOrigin = null;
     });
-    function reveal(claim) {
+    function reveal(nodeId) {
         if (narrow.matches && !drawer.open) {
-            drawerClaim = claim;
+            drawerNode = nodeId;
             drawerOrigin = document.activeElement instanceof HTMLElement ? document.activeElement : null;
             drawer.showModal();
         }
@@ -542,7 +548,14 @@ export function explore(host, view, history, read, refresh) {
                 return { ...c, status, approval: example ? "Unapproved" : "Draft" };
             });
             graph.update({ claims: nodes, dependencies: links, selected, focus, mode, list,
-                selectedOutcome: entries().at(-1)?.observation.outcome, records: data?.records ?? null, select, inspect: id => { index = entries().length - 1; inspect(true, id); historyView(); reveal(); } });
+                selectedOutcome: entries().at(-1)?.observation.outcome, records: data?.records ?? null, select,
+                inspect: id => {
+                    index = entries().length - 1;
+                    historyView();
+                    // Open the drawer before trying to focus its selected record.
+                    reveal(id);
+                    inspect(true, id);
+                } });
         }
         function historyView() {
             const history = entries();

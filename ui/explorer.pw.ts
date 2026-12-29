@@ -745,3 +745,88 @@ test("evidence graph fits multiple recorded sources and lists their full paths",
     await expect(row.getByText(source.path+":3–9",{exact:true})).toBeVisible()
   }
 })
+
+test("test filters recognize recorded outcomes even when names suggest the opposite",async({page})=>{
+  await serveIndependentClaims(page,false,true,(summary)=>{
+    for (const row of summary.observation_histories["draft-1-claim"]) {
+      row.observation.tests[0]={id:"tests/test_should_fail.py::test_case",outcome:"passed"}
+      row.observation.tests[1]={id:"tests/test_should_pass.py::test_case",outcome:"failed"}
+    }
+  })
+  const inspector=page.getByRole("region",{name:"Inspector"})
+  await inspector.getByRole("button",{name:"Evidence",exact:true}).click()
+  await inspector.getByText("145 tests · 144 passed · 1 failed · 0 incomplete").click()
+  const filter=inspector.getByRole("searchbox",{name:"Filter tests"})
+  const passed=inspector.getByText("Pass · tests/test_should_fail.py::test_case")
+  const failed=inspector.getByText("Fail · tests/test_should_pass.py::test_case")
+  await filter.fill("passed")
+  await expect(passed).toBeVisible()
+  await expect(failed).not.toBeVisible()
+  await filter.fill("failed")
+  await expect(failed).toBeVisible()
+  await expect(passed).not.toBeVisible()
+})
+
+test("opening a result from the narrow graph focuses its evidence in the drawer",async({page})=>{
+  await page.setViewportSize({width:375,height:520})
+  await serve(page)
+  const canvas=page.getByRole("region",{name:/Claim graph/})
+  const resultNode=canvas.getByRole("button",{name:/Check result/})
+  await resultNode.press("Enter")
+  const drawer=page.getByRole("dialog",{name:"Claim inspector"})
+  const result=drawer.locator("summary").filter({hasText:"Execution result · draft-result"})
+  await expect(result).toBeVisible()
+  await expect(result).toBeFocused()
+  await expect(result).toBeInViewport()
+  await expect(result.locator("..")).toHaveAttribute("open","")
+  const original=await page.locator('[data-gx-focus="draft-result"]').elementHandle()
+  await page.setViewportSize({width:345,height:520})
+  await expect.poll(()=>original.evaluate(node=>node.isConnected)).toBe(false)
+  await page.keyboard.press("Escape")
+  await expect(drawer).not.toBeVisible()
+  await expect(resultNode).toBeFocused()
+})
+
+test("narrow evidence links have readable, separate relationship labels",async({page})=>{
+  await page.setViewportSize({width:390,height:750})
+  await serveIndependentClaims(page,false,false,(summary,details)=>{
+    const evidence=details["draft-1-claim"].data
+    for (const [index,path] of ["docs/a.md","src/b.py"].entries()) {
+      const id=`narrow-source-${index}`
+      const link=`narrow-citation-${index}`
+      evidence.records[id]={id,type:"source",revision:summary.onboarding.claims["draft-1-claim"].receipt.pins.revision,path,lines:{start:1,end:2}}
+      evidence.cited_text[id]="Recorded source"
+      evidence.records[link]={id:link,type:"cites",revision:summary.onboarding.claims["draft-1-claim"].receipt.pins.revision,from:"draft-1-claim",to:id}
+    }
+  })
+  await page.getByRole("button",{name:"Evidence",exact:true}).first().click()
+  const labels=page.locator(".gx-edges text").filter({hasText:/^(requires|cites)$/})
+  await expect(labels).toHaveCount(3)
+  const boxes=await labels.evaluateAll(nodes=>nodes.map(node=>{
+    const r=node.getBoundingClientRect()
+    return {left:r.left,right:r.right,top:r.top,bottom:r.bottom}
+  }))
+  for (let i=0;i<boxes.length;i++) for (let j=i+1;j<boxes.length;j++) {
+    const a=boxes[i]!, b=boxes[j]!
+    expect(a.right<=b.left || b.right<=a.left || a.bottom<=b.top || b.bottom<=a.top).toBe(true)
+  }
+})
+
+test("same-named sources are distinguishable by accessible name in graph and list",async({page})=>{
+  const paths=["src/first/shared.py","src/second/shared.py"]
+  await serveIndependentClaims(page,false,false,(summary,details)=>{
+    const evidence=details["draft-1-claim"].data
+    for (const [index,path] of paths.entries()) {
+      const id=`shared-source-${index}`
+      const link=`shared-citation-${index}`
+      evidence.records[id]={id,type:"source",role:"code",revision:summary.onboarding.claims["draft-1-claim"].receipt.pins.revision,path,lines:{start:3,end:9}}
+      evidence.cited_text[id]=`Recorded source ${index}`
+      evidence.records[link]={id:link,type:"cites",revision:summary.onboarding.claims["draft-1-claim"].receipt.pins.revision,from:"draft-1-claim",to:id}
+    }
+  })
+  await page.getByRole("button",{name:"Evidence",exact:true}).first().click()
+  const canvas=page.getByRole("region",{name:/Claim graph/})
+  for (const path of paths) await expect(canvas.getByRole("button",{name:new RegExp(path.replaceAll(".","\\."))})).toBeVisible()
+  await page.getByRole("button",{name:"List",exact:true}).click()
+  for (const path of paths) await expect(canvas.getByRole("button",{name:new RegExp(path.replaceAll(".","\\."))})).toBeVisible()
+})

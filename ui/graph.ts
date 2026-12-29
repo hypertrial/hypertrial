@@ -13,7 +13,7 @@ export interface GraphInput {
   inspect:(recordId:string)=>void
 }
 type Edge = {from:string,to:string,label:string}
-type GraphNode = {id:string,title:string,subject:string,status:string,approval:string,kind:string,tooltip?:string,listSubject?:string}
+type GraphNode = {id:string,title:string,subject:string,status:string,approval:string,kind:string,sourcePath?:string}
 type Layered = {nodes:GraphNode[], edges:Edge[], levels:Map<string,number>, leftHidden:number, rightHidden:number}
 
 const ns = "http://www.w3.org/2000/svg"
@@ -118,8 +118,8 @@ function evidenceGraph(input:GraphInput):Layered {
     }
     const kind = String(record.type)
     const path=typeof record.path === "string" ? record.path : ""
-    const sourceTitle:Record<string,string>={test:"Test source",doc:"Documentation",code:"Code source"}
-    const title = kind === "result" ? "Check result" : kind === "check" ? "Behavior check" : kind === "obligation" ? "Obligation" : kind === "source" ? sourceTitle[record.role] ?? "Source" : "Assumption"
+    const sourceTitle=record.role==="test"?"Test source":record.role==="doc"?"Documentation":record.role==="code"?"Code source":"Source"
+    const title = kind === "result" ? "Check result" : kind === "check" ? "Behavior check" : kind === "obligation" ? "Obligation" : kind === "source" ? sourceTitle : "Assumption"
     const status = kind === "result" && input.selectedOutcome === "incomplete" ? "Incomplete" :
       kind === "result" && typeof record.outcome === "string" ? record.outcome : ""
     const steps=Array.isArray(record.body?.steps) ? record.body.steps.length : undefined
@@ -128,7 +128,7 @@ function evidenceGraph(input:GraphInput):Layered {
       kind === "obligation" && typeof record.statement?.guarantee === "string" ? record.statement.guarantee :
       kind === "check" && steps !== undefined ? `${steps} trace steps` :
       kind === "result" && record.method === "trace" ? "Executed trace" : id
-    nodes.push({id,title,subject,status,approval:"",kind,tooltip:kind==="source" && path ? `${title} · ${path}${range}` : undefined,listSubject:kind==="source" && path ? `${path}${range}` : undefined})
+    nodes.push({id,title,subject,status,approval:"",kind,sourcePath:kind==="source" && path ? path+range : undefined})
   }
   return {nodes,levels,edges:links.filter(e=>levels.has(e.from)&&levels.has(e.to)),leftHidden:0,rightHidden:0}
 }
@@ -234,11 +234,13 @@ export function createGraph(host:HTMLElement):{update:(input:GraphInput)=>void, 
     if (!evidence && data.dependencies?.length===0) list.append(element("li","No recorded claim dependencies.","gx-relations"))
     for (const node of graph.nodes) {
       const li=element("li","","gx-list-item")
-      const choose=button(node.title,()=>node.kind==="claim"?data.select(node.id):data.inspect(node.id),`${node.kind === "claim" ? "Claim" : node.kind}: ${node.title}`)
+      const label=`${node.kind === "claim" ? "Claim" : node.kind}: ${node.title}`
+      const choose=button(node.title,()=>node.kind==="claim"?data.select(node.id):data.inspect(node.id),
+        node.sourcePath ? label+" · "+node.sourcePath : label)
       choose.dataset.gxFocus=node.id
       if (node.id===data.selected) choose.setAttribute("aria-current","true")
       const heading=element("div","","gx-list-heading")
-      heading.append(choose,element("span",node.listSubject ?? node.subject,"gx-symbol"),statusLabel(node.status,node.approval))
+      heading.append(choose,element("span",node.sourcePath ?? node.subject,"gx-symbol"),statusLabel(node.status,node.approval))
       if (data.mode==="Changes" && data.dependencies && node.status.toLowerCase()!=="not run") {
         const edges=data.dependencies.map(edge=>({from:edge.prerequisite,to:edge.dependent,label:"depends on"}))
         if (data.claims.some(claim=>claim.status.toLowerCase()==="changed" && claim.id!==node.id && distances(claim.id,edges,false).has(node.id))) {
@@ -336,7 +338,11 @@ export function createGraph(host:HTMLElement):{update:(input:GraphInput)=>void, 
       drawing.append(path)
       if (evidence && (vertical ? y2>y1 : x2>x1)) {
         const label=svg("text")
-        label.setAttribute("x",String(vertical ? x1+8 : (x1+x2)/2));label.setAttribute("y",String((y1+y2)/2-6));label.setAttribute("text-anchor",vertical ? "start" : "middle");label.setAttribute("class","gx-edge-label")
+        // Outgoing links share an origin. Label each vertical link at its destination.
+        label.setAttribute("x",String(vertical ? x2+8 : (x1+x2)/2))
+        label.setAttribute("y",String(vertical ? y2-10 : (y1+y2)/2-6))
+        label.setAttribute("text-anchor",vertical ? "start" : "middle")
+        label.setAttribute("class","gx-edge-label")
         label.textContent=edge.label;drawing.append(label)
       }
     }
@@ -359,11 +365,11 @@ export function createGraph(host:HTMLElement):{update:(input:GraphInput)=>void, 
       const parts=node.subject.split(".")
       const shortSubject=node.kind==="claim" && parts.length>2 ? parts.slice(-2).join(".") : node.subject
       const choose=button("",()=>node.kind==="claim"?data.select(node.id):data.inspect(node.id))
-      // Let the name come from the visible text so screen readers hear the
-      // same symbol, title and status that appear on the card.
-      choose.removeAttribute("aria-label")
+      // Identical basenames need the full path even when the card is compact.
+      choose.title=node.sourcePath ? node.title+" · "+node.sourcePath : node.title
+      if (node.sourcePath) choose.setAttribute("aria-label",choose.title)
+      else choose.removeAttribute("aria-label")
       choose.className="gx-node"
-      choose.title=node.tooltip ?? node.title
       if (compact || linkedOverview || compactEvidence) choose.classList.add("gx-compact")
       const state=node.status.toLowerCase()
       if (data.mode==="Changes" && ["changed","repaired","incomplete","incomparable"].includes(state)) choose.classList.add(`gx-${state}`)
@@ -372,7 +378,7 @@ export function createGraph(host:HTMLElement):{update:(input:GraphInput)=>void, 
       choose.style.left=`${pos.x}px`;choose.style.top=`${pos.y}px`;choose.style.width=`${width}px`;choose.style.height=`${pos.height}px`
       if (node.id===data.selected) {choose.classList.add("gx-selected");choose.setAttribute("aria-current","true")}
       const symbol=element("span",shortSubject,"gx-symbol")
-      symbol.title=node.subject
+      symbol.title=node.sourcePath ?? node.subject
       const title=element("strong",node.title,"gx-title")
       const status=statusLabel(node.status,node.approval)
       choose.append(title,document.createTextNode(" "),symbol,document.createTextNode(" "),status)
