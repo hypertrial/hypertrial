@@ -11,8 +11,11 @@ use std::{collections::BTreeSet, fmt, fs, path::Path, time::Duration};
 pub const HARNESS: &[u8] = include_bytes!("unittest_harness.py");
 /// Pytest harness, staged as data in the isolated runner.
 pub const PYTEST_HARNESS: &[u8] = include_bytes!("pytest_harness.py");
+/// Full pytest collection harness. The named-test harness remains unchanged.
+pub const PYTEST_SUITE_HARNESS: &[u8] = include_bytes!("pytest_suite_harness.py");
 const LIMIT: u64 = 1024 * 1024;
 const MAX_TESTS: usize = 128;
+const MAX_SUITE_TESTS: usize = 4096;
 const MAX_ID: usize = 256;
 
 /// Inputs to an existing-test observation.
@@ -119,8 +122,9 @@ pub fn run_existing_tests(
     run_selected(request, runner, false)
 }
 
-/// Run explicitly selected pytest functions with the pinned runner image.
-/// Parameterized IDs, skips, collection errors and incomplete executions are refused.
+/// Run explicitly selected pytest functions or `@all` against the pinned image.
+/// The full suite records every collected case, including parameterizations.
+/// Skips, collection errors and incomplete executions are refused.
 pub fn run_existing_pytests(
     request: &ExistingTestsRequest<'_>,
     runner: &dyn Runner,
@@ -160,25 +164,32 @@ fn valid_pytest_id(value: &str) -> bool {
         })
 }
 
-fn run_selected(
-    request: &ExistingTestsRequest<'_>,
-    runner: &dyn Runner,
-    pytest: bool,
-) -> Result<ExistingTestsEvidence, ExistingTestsError> {
-    if request.test_ids.is_empty()
-        || request.test_ids.len() > MAX_TESTS
-        || !request.test_ids.iter().all(|id| {
+/// Check the exact named test selection without starting a runner.
+pub fn valid_selection(test_ids: &[String], pytest: bool) -> bool {
+    if pytest && test_ids == ["@all"] {
+        return true;
+    }
+    !test_ids.is_empty()
+        && test_ids.len() <= MAX_TESTS
+        && test_ids.iter().all(|id| {
             if pytest {
                 valid_pytest_id(id)
             } else {
                 valid_id(id)
             }
         })
-        || request.test_ids.iter().collect::<BTreeSet<_>>().len() != request.test_ids.len()
-    {
+        && test_ids.iter().collect::<BTreeSet<_>>().len() == test_ids.len()
+}
+
+fn run_selected(
+    request: &ExistingTestsRequest<'_>,
+    runner: &dyn Runner,
+    pytest: bool,
+) -> Result<ExistingTestsEvidence, ExistingTestsError> {
+    if !valid_selection(request.test_ids, pytest) {
         return Err(err(
             "input",
-            "expected 1 to 128 unique explicit unittest IDs",
+            "expected unique explicit test IDs or the complete pytest suite",
         ));
     }
     let image = ImageRef::parse(request.image_id).map_err(|e| err("input", e))?;
@@ -197,7 +208,14 @@ fn run_selected(
     }
     let input = serde_json::to_vec(request.test_ids).map_err(|e| err("input", e))?;
     let staging = tempfile::tempdir().map_err(|e| err("staging", e))?;
-    let (filename, harness, report_format) = if pytest {
+    let full_suite = pytest && request.test_ids == ["@all"];
+    let (filename, harness, report_format) = if full_suite {
+        (
+            "pytest_suite_harness.py",
+            PYTEST_SUITE_HARNESS,
+            "hypertrial-pytest/1",
+        )
+    } else if pytest {
         ("pytest_harness.py", PYTEST_HARNESS, "hypertrial-pytest/1")
     } else {
         ("unittest_harness.py", HARNESS, "hypertrial-unittest/1")
@@ -217,8 +235,15 @@ fn run_selected(
     .map_err(|e| err("input", e))?
     .with_stdin(input.clone())
     .with_limits(
-        Limits::new(Duration::from_secs(120), 1024, 2, 128, 384, LIMIT)
-            .map_err(|e| err("input", e))?,
+        Limits::new(
+            Duration::from_secs(if full_suite { 900 } else { 120 }),
+            if full_suite { 2048 } else { 1024 },
+            2,
+            128,
+            384,
+            LIMIT,
+        )
+        .map_err(|e| err("input", e))?,
     );
     let output = runner.run(&run).map_err(|e| err("runner", e))?;
     if snapshot()? != request.snapshot_digest {
@@ -240,14 +265,40 @@ fn run_selected(
     }
     let report: HarnessReport =
         serde_json::from_slice(&output.stdout).map_err(|e| err("report", e))?;
-    if report.format != report_format
-        || report.tests.len() != request.test_ids.len()
-        || report
-            .tests
-            .iter()
-            .zip(request.test_ids)
-            .any(|(got, expected)| &got.id != expected)
-    {
+    let matches_selection = if full_suite {
+        let ids: BTreeSet<_> = report.tests.iter().map(|row| &row.id).collect();
+        !report.tests.is_empty()
+            && report.tests.len() <= MAX_SUITE_TESTS
+            && ids.len() == report.tests.len()
+            && report.tests.iter().all(|row| {
+                row.id.len() <= 1024
+                    && !row.id.chars().any(char::is_control)
+                    && row.id.split_once("::").is_some_and(|(path, case)| {
+                        path.ends_with(".py")
+                            && !path.starts_with('/')
+                            && path.split('/').all(|part| {
+                                !part.is_empty()
+                                    && part != "."
+                                    && part != ".."
+                                    && part.bytes().all(|b| {
+                                        b.is_ascii_alphanumeric()
+                                            || b == b'_'
+                                            || b == b'.'
+                                            || b == b'-'
+                                    })
+                            })
+                            && !case.is_empty()
+                    })
+            })
+    } else {
+        report.tests.len() == request.test_ids.len()
+            && report
+                .tests
+                .iter()
+                .zip(request.test_ids)
+                .all(|(got, expected)| &got.id == expected)
+    };
+    if report.format != report_format || !matches_selection {
         return Err(err(
             "report",
             "requested cases and observed cases do not match",

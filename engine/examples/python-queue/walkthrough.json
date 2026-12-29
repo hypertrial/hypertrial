@@ -1,0 +1,68 @@
+{
+  "format": "hypertrial-preview-demo/1",
+  "walkthrough": "Prerecorded synthetic example. No live execution.",
+  "label": "Observation from an unapproved draft",
+  "behavior": "Rejecting an enqueue on a full queue should leave its size unchanged.",
+  "history": [
+    {
+      "commit": "A",
+      "comparison": "baseline",
+      "revision": "19d57be212fcf12f94da51f1d2f212c7d08ff964",
+      "tests": [
+        {
+          "id": "test_queue.QueueTests.test_rejects_full_queue",
+          "outcome": "passed"
+        }
+      ],
+      "outcome": "passed",
+      "raised": "waiting_queue.QueueFull",
+      "expected": 1,
+      "observed": 1,
+      "witness_reached": true,
+      "control_outcome": "failed",
+      "log_sha256": "330ba888ccbba1daf9f601b53de0ae26a19799dc3161ed65c5637ab04888374a",
+      "report_sha256": "8c79fe048bfd15938255352047d3ec1e54bce5ef8f5fef4298aed6a8b6b0a2d1"
+    },
+    {
+      "commit": "B",
+      "comparison": "changed",
+      "revision": "ba1d610f20015f7db95095a5f37ac35f420ca162",
+      "tests": [
+        {
+          "id": "test_queue.QueueTests.test_rejects_full_queue",
+          "outcome": "passed"
+        }
+      ],
+      "outcome": "failed",
+      "raised": "waiting_queue.QueueFull",
+      "expected": 1,
+      "observed": 2,
+      "witness_reached": true,
+      "control_outcome": "failed",
+      "log_sha256": "1ddb4d5204382e96a0b67c42d15dd76b73581c86480fc36cf0ebe819e4f3c732",
+      "report_sha256": "1312635a6e06e281d8d5f1faccac3086cc1a3d24a66028b80a711122904bf6a2"
+    },
+    {
+      "commit": "C",
+      "comparison": "repaired",
+      "revision": "269f0b228157499225587601476252f47fb702e3",
+      "tests": [
+        {
+          "id": "test_queue.QueueTests.test_rejects_full_queue",
+          "outcome": "passed"
+        }
+      ],
+      "outcome": "passed",
+      "raised": "waiting_queue.QueueFull",
+      "expected": 1,
+      "observed": 1,
+      "witness_reached": true,
+      "control_outcome": "failed",
+      "log_sha256": "00e3ee33c9f50a821ab9f9dd92a6828295c6337ca26fb89ea6f83edbe3d36e40",
+      "report_sha256": "1e2b48bc69ad769f9c630a6855e3cce24ef9670541eb4afb3e5f6f915da412ac"
+    }
+  ],
+  "draft_sha256": "f933bff7f40bbc403756b4964ad3f4e0853d06942c24c08e29e214c864d19b16",
+  "image": "sha256:ca0acbce7a9875a9754242b734e8c8dfba114a9e7791669cf32eb2108ca7aff3",
+  "limits": "Intent and source support are unreviewed. No independent confirmation, notification, approval, publication or blocking authority."
+}

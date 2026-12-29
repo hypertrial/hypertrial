@@ -19,6 +19,8 @@ mod onboard;
 mod output;
 mod ports;
 mod preparation;
+mod preview;
+mod preview_tools;
 mod queue_mapping;
 mod queue_proof;
 mod recovery_status;
@@ -55,6 +57,11 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         .is_some_and(|a| a == "observe-tests" || a == "observe-pytest")
     {
         return observe_tests::run(&args);
+    }
+    match args.first().and_then(|a| a.to_str()) {
+        Some("init" | "review" | "open") => return preview::run(&args),
+        Some("doctor" | "demo") => return preview_tools::run(&args),
+        _ => {}
     }
     if args.first().is_some_and(|a| a == "onboard") {
         return onboard::run(&args);

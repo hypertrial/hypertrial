@@ -50,6 +50,15 @@ pub(super) fn arguments(args: &[OsString]) -> Result<(Option<Config>, &[OsString
     ))
 }
 
+pub(super) struct Observed<'a> {
+    pub prefix: &'a str,
+    pub draft: &'a Draft,
+    pub check: &'a hypertrial_contracts::Check,
+    pub run: &'a CheckRun,
+    pub sources: &'a [Record],
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn save(
     config: Config,
@@ -64,6 +73,32 @@ pub(super) fn save(
     input: Digest,
     image: &str,
 ) -> Result<Value> {
+    save_all(
+        config,
+        repo,
+        revision,
+        snapshot,
+        &[Observed {
+            prefix: "draft",
+            draft,
+            check,
+            run,
+            sources: &[],
+        }],
+        &json!({"draft_sha256":input,"existing_tests":tests,"receipt":receipt}),
+        image,
+    )
+}
+
+pub(super) fn save_all(
+    config: Config,
+    repo: &Repository,
+    revision: &Revision,
+    snapshot: &Snapshot,
+    observations: &[Observed<'_>],
+    onboarding: &Value,
+    image: &str,
+) -> Result<Value> {
     let state = std::fs::canonicalize(&config.state)?;
     // Reject overlapping store and checkout paths before Store::create writes anything.
     let checkout = std::fs::canonicalize(repo.root())?;
@@ -74,8 +109,10 @@ pub(super) fn save(
     {
         return Err("state store overlaps target repository".into());
     }
-    if run.snapshot_digest != snapshot_digest(snapshot.root())?
-        || tests["snapshot_digest"] != run.snapshot_digest.to_string()
+    let tree = snapshot_digest(snapshot.root())?;
+    if observations.is_empty()
+        || observations.iter().any(|o| o.run.snapshot_digest != tree)
+        || onboarding["existing_tests"]["snapshot_digest"] != tree.to_string()
     {
         return Err("observations do not match snapshot".into());
     }
@@ -99,65 +136,61 @@ pub(super) fn save(
         }
         None => {}
     }
-    let statement = Statement {
-        subject: Symbol::new(&draft.subject)?,
-        condition: Text::new(&draft.condition)?,
-        guarantee: Text::new(&draft.guarantee)?,
-    };
-    let common = |id: &str| -> Result<Common> {
-        Ok(Common {
-            id: RecordId::new(id)?,
-            revision: revision.clone(),
-            provenance: Provenance::AgentDraft,
-        })
-    };
-    let claim = Claim::new(
-        common("draft-claim")?,
-        statement.subject.clone(),
-        Basis::Inferred,
-        ClaimStatus::Proposed,
-        statement.clone(),
-    )?;
-    let obligation = Obligation::new(common("draft-obligation")?, statement);
-    let mut result = run.result.clone();
-    // Execution results are engine observations, independent of the draft's origin.
-    result.common.provenance = Provenance::Engine;
-    if Digest::of_bytes(&run.log) != result.log_digest || result.common.revision != *revision {
-        return Err("observation log does not match result".into());
-    }
-    let mut records = vec![
-        Record::Claim(claim),
-        Record::Obligation(obligation),
-        Record::Check(check.clone()),
-        Record::Result(result.clone()),
-    ];
-    for (kind, id, from, to) in [
-        (
-            "derives",
-            "draft-derives",
-            "draft-claim",
-            "draft-obligation",
-        ),
-        (
-            "discharges",
-            "draft-discharges",
-            "draft-check",
-            "draft-obligation",
-        ),
-        (
-            "evidences",
-            "draft-evidences",
-            "draft-result",
-            "draft-check",
-        ),
-    ] {
-        records.push(Record::from_value(
-            &json!({"type":kind,"id":id,"revision":revision,
-            "provenance":"engine","from":from,"to":to}),
-        )?);
+    let mut records = Vec::new();
+    for item in observations {
+        let Observed {
+            draft,
+            check,
+            run,
+            prefix,
+            sources,
+        } = *item;
+        let id = |suffix: &str| format!("{prefix}-{suffix}");
+        let statement = Statement {
+            subject: Symbol::new(&draft.subject)?,
+            condition: Text::new(&draft.condition)?,
+            guarantee: Text::new(&draft.guarantee)?,
+        };
+        let common = |id: &str| -> Result<Common> {
+            Ok(Common {
+                id: RecordId::new(&format!("{prefix}-{id}"))?,
+                revision: revision.clone(),
+                provenance: Provenance::AgentDraft,
+            })
+        };
+        let claim = Claim::new(
+            common("claim")?,
+            statement.subject.clone(),
+            Basis::Inferred,
+            ClaimStatus::Proposed,
+            statement.clone(),
+        )?;
+        let obligation = Obligation::new(common("obligation")?, statement);
+        let mut result = run.result.clone();
+        // Execution results are engine observations, independent of the draft's origin.
+        result.common.provenance = Provenance::Engine;
+        if Digest::of_bytes(&run.log) != result.log_digest || result.common.revision != *revision {
+            return Err("observation log does not match result".into());
+        }
+        records.extend([
+            Record::Claim(claim),
+            Record::Obligation(obligation),
+            Record::Check(check.clone()),
+            Record::Result(result.clone()),
+        ]);
+        records.extend_from_slice(sources);
+        for (kind, from, to) in [
+            ("derives", "claim", "obligation"),
+            ("discharges", "check", "obligation"),
+            ("evidences", "result", "check"),
+        ] {
+            records.push(Record::from_value(&json!({"type":kind,"id":id(kind),"revision":revision,"provenance":"engine","from":id(from),"to":id(to)}))?);
+        }
     }
     Network::new(records.clone())?;
-    store.put_log(&run.log)?;
+    for item in observations {
+        store.put_log(&item.run.log)?;
+    }
     let mut refs = Vec::new();
     for r in records {
         refs.push(RecordRef {
@@ -180,9 +213,9 @@ pub(super) fn save(
         "identity":null,"search":null,"missing_claims":null,"sources_disagree":null,"gaps":[],"new_checks":null,
         "error":{"stage":"agent_draft_review","spent":"0.000000","reason":"Draft intent and source support have not been reviewed"},
         "limits":["Unapproved agent draft", "A test observation does not establish intended behavior", "Cooperative target only"],
-        "onboarding":{"draft_sha256":input,"existing_tests":tests,"receipt":receipt}});
+        "onboarding":onboarding});
     let report = store.put_report(&serde_json_canonicalizer::to_vec(&report)?)?;
-    if snapshot_digest(snapshot.root())? != run.snapshot_digest {
+    if snapshot_digest(snapshot.root())? != tree {
         return Err("snapshot changed during onboarding".into());
     }
     store.set_head_reported(revision, &network, &report)?;
@@ -190,7 +223,7 @@ pub(super) fn save(
         return Err("stored onboarding did not verify".into());
     }
     Ok(
-        json!({"target":config.target,"network":network,"report":report,"claim":"draft-claim","hold":"incomplete_update"}),
+        json!({"target":config.target,"network":network,"report":report,"claim":(observations.len()==1).then_some("draft-claim"),"hold":"incomplete_update"}),
     )
 }
 

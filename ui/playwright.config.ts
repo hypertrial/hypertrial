@@ -1,2 +1,2 @@
 import {defineConfig} from "@playwright/test"
-export default defineConfig({testMatch: /browser\.pw\.ts/,workers:1,timeout:12000})
+export default defineConfig({testMatch: /(?:browser|explorer)\.pw\.ts/,workers:1,timeout:12000})

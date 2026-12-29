@@ -290,6 +290,20 @@ impl Review {
         None
     }
 
+    pub(super) fn dependencies(&self) -> Vec<Value> {
+        self.dependents
+            .iter()
+            .flat_map(|(prerequisite, dependents)| {
+                dependents.iter().map(move |dependent| {
+                    json!({
+                        "prerequisite": prerequisite,
+                        "dependent": dependent
+                    })
+                })
+            })
+            .collect()
+    }
+
     pub(super) fn impact(&self, id: &str) -> BTreeSet<String> {
         closure(&self.dependents, id)
     }
@@ -311,6 +325,41 @@ impl Review {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dependency_projection_uses_only_direct_validated_claim_edges() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let snapshot = Snapshot::copy_directory(&source, &temp.path().join("copy")).unwrap();
+        let rows: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../contracts/tests/fixtures/waiting_queue.json"
+        ))
+        .unwrap();
+        let read = |records: &[Value]| {
+            let network = Network::new(
+                records
+                    .iter()
+                    .map(|v| Record::from_value(v).unwrap())
+                    .collect(),
+            )
+            .unwrap();
+            Review::read(&network, &snapshot, json!({"environment":{}}), |_| None).unwrap()
+        };
+        let review = read(&rows);
+        assert_eq!(
+            review.dependencies(),
+            vec![json!({
+                "prerequisite":"claim-size-bounded",
+                "dependent":"claim-full-rejects"
+            })]
+        );
+        let without_edge: Vec<_> = rows
+            .into_iter()
+            .filter(|r| r["type"] != "depends_on")
+            .collect();
+        assert!(read(&without_edge).dependencies().is_empty());
+    }
+
     #[test]
     fn delegation_requires_the_whole_direct_documentation_quote() {
         let mut view = Review::default();

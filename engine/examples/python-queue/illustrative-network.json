@@ -1,0 +1,183 @@
+{
+  "titles": {
+    "base": "Capacity exists",
+    "capacity": "At capacity means full",
+    "reject": "Full queues reject new items",
+    "focus": "Rejection preserves size",
+    "bounded": "Size stays within capacity",
+    "remaining": "Free space stays at zero",
+    "report": "Capacity report stays consistent"
+  },
+  "focus": "focus",
+  "records": [
+    {
+      "type": "claim",
+      "id": "base",
+      "revision": "0000000000000000000000000000000000000001",
+      "provenance": "agent_draft",
+      "subject": "waiting_queue.WaitingQueue",
+      "basis": "inferred",
+      "status": "proposed",
+      "statement": {
+        "subject": "waiting_queue.WaitingQueue",
+        "condition": "a queue is constructed",
+        "guarantee": "capacity is a positive limit"
+      },
+      "sentence": "waiting_queue.WaitingQueue: when a queue is constructed, capacity is a positive limit."
+    },
+    {
+      "type": "claim",
+      "id": "capacity",
+      "revision": "0000000000000000000000000000000000000001",
+      "provenance": "agent_draft",
+      "subject": "waiting_queue.WaitingQueue.is_full",
+      "basis": "inferred",
+      "status": "proposed",
+      "statement": {
+        "subject": "waiting_queue.WaitingQueue.is_full",
+        "condition": "the size equals capacity",
+        "guarantee": "the queue reports full"
+      },
+      "sentence": "waiting_queue.WaitingQueue.is_full: when the size equals capacity, the queue reports full."
+    },
+    {
+      "type": "claim",
+      "id": "reject",
+      "revision": "0000000000000000000000000000000000000001",
+      "provenance": "agent_draft",
+      "subject": "waiting_queue.WaitingQueue.enqueue",
+      "basis": "inferred",
+      "status": "proposed",
+      "statement": {
+        "subject": "waiting_queue.WaitingQueue.enqueue",
+        "condition": "the queue is full",
+        "guarantee": "enqueue raises QueueFull"
+      },
+      "sentence": "waiting_queue.WaitingQueue.enqueue: when the queue is full, enqueue raises QueueFull."
+    },
+    {
+      "type": "claim",
+      "id": "focus",
+      "revision": "0000000000000000000000000000000000000001",
+      "provenance": "agent_draft",
+      "subject": "waiting_queue.WaitingQueue.enqueue",
+      "basis": "inferred",
+      "status": "proposed",
+      "statement": {
+        "subject": "waiting_queue.WaitingQueue.enqueue",
+        "condition": "the queue is full",
+        "guarantee": "rejection leaves the size unchanged"
+      },
+      "sentence": "waiting_queue.WaitingQueue.enqueue: when the queue is full, rejection leaves the size unchanged."
+    },
+    {
+      "type": "claim",
+      "id": "bounded",
+      "revision": "0000000000000000000000000000000000000001",
+      "provenance": "agent_draft",
+      "subject": "waiting_queue.WaitingQueue.size",
+      "basis": "inferred",
+      "status": "proposed",
+      "statement": {
+        "subject": "waiting_queue.WaitingQueue.size",
+        "condition": "enqueue is attempted",
+        "guarantee": "size does not exceed capacity"
+      },
+      "sentence": "waiting_queue.WaitingQueue.size: when enqueue is attempted, size does not exceed capacity."
+    },
+    {
+      "type": "claim",
+      "id": "remaining",
+      "revision": "0000000000000000000000000000000000000001",
+      "provenance": "agent_draft",
+      "subject": "waiting_queue.WaitingQueue.remaining",
+      "basis": "inferred",
+      "status": "proposed",
+      "statement": {
+        "subject": "waiting_queue.WaitingQueue.remaining",
+        "condition": "the queue is full",
+        "guarantee": "remaining capacity is zero"
+      },
+      "sentence": "waiting_queue.WaitingQueue.remaining: when the queue is full, remaining capacity is zero."
+    },
+    {
+      "type": "claim",
+      "id": "report",
+      "revision": "0000000000000000000000000000000000000001",
+      "provenance": "agent_draft",
+      "subject": "waiting_queue.WaitingQueue.report",
+      "basis": "inferred",
+      "status": "proposed",
+      "statement": {
+        "subject": "waiting_queue.WaitingQueue.report",
+        "condition": "the queue is full",
+        "guarantee": "the report reflects capacity"
+      },
+      "sentence": "waiting_queue.WaitingQueue.report: when the queue is full, the report reflects capacity."
+    },
+    {
+      "type": "depends_on",
+      "id": "edge-0",
+      "revision": "0000000000000000000000000000000000000001",
+      "provenance": "engine",
+      "from": "capacity",
+      "to": "base"
+    },
+    {
+      "type": "depends_on",
+      "id": "edge-1",
+      "revision": "0000000000000000000000000000000000000001",
+      "provenance": "engine",
+      "from": "reject",
+      "to": "base"
+    },
+    {
+      "type": "depends_on",
+      "id": "edge-2",
+      "revision": "0000000000000000000000000000000000000001",
+      "provenance": "engine",
+      "from": "focus",
+      "to": "capacity"
+    },
+    {
+      "type": "depends_on",
+      "id": "edge-3",
+      "revision": "0000000000000000000000000000000000000001",
+      "provenance": "engine",
+      "from": "focus",
+      "to": "reject"
+    },
+    {
+      "type": "depends_on",
+      "id": "edge-4",
+      "revision": "0000000000000000000000000000000000000001",
+      "provenance": "engine",
+      "from": "bounded",
+      "to": "focus"
+    },
+    {
+      "type": "depends_on",
+      "id": "edge-5",
+      "revision": "0000000000000000000000000000000000000001",
+      "provenance": "engine",
+      "from": "remaining",
+      "to": "focus"
+    },
+    {
+      "type": "depends_on",
+      "id": "edge-6",
+      "revision": "0000000000000000000000000000000000000001",
+      "provenance": "engine",
+      "from": "report",
+      "to": "remaining"
+    },
+    {
+      "type": "depends_on",
+      "id": "edge-7",
+      "revision": "0000000000000000000000000000000000000001",
+      "provenance": "engine",
+      "from": "report",
+      "to": "bounded"
+    }
+  ]
+}

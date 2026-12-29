@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "hypertrial-adapters"
-version = "2.0.0-alpha.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "hypertrial-contracts",
  "hypertrial-runner",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "hypertrial-cli"
-version = "2.0.0-alpha.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "httparse",
  "hypertrial-adapters",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "hypertrial-contracts"
-version = "2.0.0-alpha.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "proptest",
  "serde",
@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "hypertrial-decision"
-version = "2.0.0-alpha.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "hypertrial-contracts",
  "hypertrial-evidence",
@@ -458,7 +458,7 @@ dependencies = [
 
 [[package]]
 name = "hypertrial-evidence"
-version = "2.0.0-alpha.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "hypertrial-contracts",
  "proptest",
@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "hypertrial-model"
-version = "2.0.0-alpha.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "glob",
  "hypertrial-contracts",
@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "hypertrial-one-shot"
-version = "2.0.0-alpha.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "hypertrial-contracts",
  "hypertrial-model",
@@ -493,7 +493,7 @@ dependencies = [
 
 [[package]]
 name = "hypertrial-orchestration"
-version = "2.0.0-alpha.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "hypertrial-adapters",
  "hypertrial-contracts",
@@ -512,7 +512,7 @@ dependencies = [
 
 [[package]]
 name = "hypertrial-publication"
-version = "2.0.0-alpha.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "hypertrial-contracts",
  "hypertrial-decision",
@@ -524,7 +524,7 @@ dependencies = [
 
 [[package]]
 name = "hypertrial-repository"
-version = "2.0.0-alpha.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "hypertrial-contracts",
  "rustpython-ast",
@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "hypertrial-runner"
-version = "2.0.0-alpha.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "hypertrial-contracts",
  "hypertrial-runner",

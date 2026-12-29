@@ -7,6 +7,7 @@ const alertBox = document.querySelector('[role="alert"]');
 let selected;
 let screen = "Change review";
 let generation = 0;
+let previewMode;
 function node(tag, text = "", cls = "") {
     const el = document.createElement(tag);
     el.textContent = text;
@@ -94,15 +95,21 @@ function scopeSection(title, kind, value, claims) {
 async function api(operation, fields = {}) {
     if (!/^[a-f0-9]{64}$/.test(secret))
         throw Error();
+    if (previewMode && !["get_guarantees", "get_evidence", "change_impact", "replay_history"].includes(operation))
+        throw Error();
     const r = await fetch("/review", { method: "POST", credentials: "omit", redirect: "error",
         headers: { "Content-Type": "application/json", "X-Session": secret },
         body: JSON.stringify({ format, operation, ...fields }) });
     if (!r.ok)
         throw Error();
     const value = await r.json();
-    if (value.format !== format || value.operation !== operation || !value.owner_session ||
+    const preview = value.preview === true && value.owner_session === false;
+    if (value.format !== format || value.operation !== operation || (!preview && (!value.owner_session || value.preview === true)) ||
         value.permitted_to_block !== false || !value.network || !value.revision || !value.log)
         throw Error();
+    if (previewMode !== undefined && previewMode !== preview)
+        throw Error();
+    previewMode = preview;
     return value;
 }
 function showClaim(c) {
@@ -195,7 +202,8 @@ async function detail(panel, view, c) {
         }
         panel.append(fold("Observed results", path.observations), fold("Dependencies", path.dependencies));
     }
-    panel.append(decisions(view, c));
+    if (!view.preview)
+        panel.append(decisions(view, c));
 }
 function warn(message) {
     alertBox.hidden = false;
@@ -434,12 +442,79 @@ async function showHistory(panel, view) {
         panel.append(node("p", "Revision history is unavailable or changed. Refresh to try again.", "note warning"));
     }
 }
-async function render(next) {
-    screen = next;
-    const ticket = ++generation;
-    alertBox.hidden = true;
-    content.replaceChildren(node("p", "Loading review…"));
-    nav.replaceChildren(...screens.map((name, i) => {
+// Refuse a partial, malformed or stale sequence rather than presenting it as
+// a clear review. Rendering uses textContent, including for target output.
+function previewHistory(view, rows = view.data.observation_history) {
+    if (view.data.observation_history_held !== undefined || !Array.isArray(rows) || !rows.length || rows.length > 256)
+        return null;
+    const text = (value) => typeof value === "string" && value.length > 0 && value.length <= 4096;
+    const digest = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+    const valid = rows.every(value => {
+        const entry = recordObject(value);
+        const item = recordObject(entry.observation);
+        const difference = item.difference === null ? null : recordObject(item.difference);
+        return text(entry.revision) && text(entry.network) && item.label === "Observation from an unapproved draft" &&
+            text(item.subject) && text(item.condition) && text(item.guarantee) &&
+            Array.isArray(item.tests) && item.tests.length > 0 && item.tests.length <= 4096 && item.tests.every((t) => {
+            const test = recordObject(t);
+            return text(test.id) && test.id.length <= 1024 && ["passed", "failed", "incomplete"].includes(recordText(test.outcome));
+        }) && ["passed", "failed", "incomplete"].includes(recordText(item.outcome)) &&
+            ["baseline", "changed", "repaired", "unchanged", "incomparable"].includes(recordText(item.comparison)) &&
+            (difference === null || (text(difference.expected) && text(difference.observed) &&
+                difference.expected.length <= 256 && difference.observed.length <= 256)) &&
+            text(item.control_outcome) && typeof item.witness_reached === "boolean" &&
+            (item.outcome === "incomplete" || (item.control_outcome === "failed" && item.witness_reached === true)) &&
+            (item.comparison !== "repaired" || item.outcome === "passed") &&
+            (item.comparison !== "changed" || item.outcome === "failed") &&
+            (difference === null || item.outcome === "failed") &&
+            digest(item.draft_sha256) && digest(item.log_sha256) && digest(item.snapshot_sha256) &&
+            item.owner_approved === false && item.independently_confirmed === false &&
+            item.permitted_to_block === false && item.permitted_to_publish === false;
+    });
+    if (!valid)
+        return null;
+    const last = rows[rows.length - 1];
+    if (last.revision !== view.revision || last.network !== view.network)
+        return null;
+    return rows;
+}
+function observationCard(entry, current, claims) {
+    const o = entry.observation;
+    const card = node("article", "", "observation-card");
+    const title = current ? "Current revision" : "Earlier revision";
+    card.append(node("p", o.label, "eyebrow"), node("h2", o.subject), node("p", o.condition + " · " + o.guarantee, "lead"), row(title, entry.revision), row("Draft check", o.outcome), row("Comparison", o.comparison));
+    for (const test of o.tests)
+        card.append(row("Existing test · " + test.id, test.outcome));
+    if (o.difference)
+        card.append(row("Expected", o.difference.expected), row("Observed", o.difference.observed));
+    else if (o.outcome === "failed")
+        card.append(node("p", "The verified difference is unavailable in this view.", "note warning"));
+    card.append(row("Negative control", o.control_outcome), row("Witness", o.witness_reached ? "Reached" : "Not reached"), node("p", "The draft's intent and source support are unreviewed. This observation does not approve the behavior.", "muted"), fold("Evidence pins", { network: entry.network, snapshot_sha256: o.snapshot_sha256, draft_sha256: o.draft_sha256, log_sha256: o.log_sha256 }));
+    const claim = current ? Object.values(claims).find(c => c.subject === o.subject) : undefined;
+    if (claim)
+        card.append(button("View claim " + claim.id, () => showClaim(claim), "link"));
+    return card;
+}
+function previewReview(panel, view, next) {
+    const entries = previewHistory(view);
+    if (!entries) {
+        panel.append(node("p", "Observation history is unavailable, incomplete or changed. Reopen the review to check the evidence.", "note warning"));
+        return;
+    }
+    if (next === "Change review") {
+        panel.append(observationCard(entries[entries.length - 1], true, view.data.claims));
+        if (entries.length > 1)
+            panel.append(button("View earlier observations", () => void render("Ledger"), "link"));
+    }
+    else {
+        panel.append(node("h2", "Observation history"), node("p", "Recorded checks for these revisions. Earlier observations remain available after a repair.", "muted"));
+        for (const [index, entry] of entries.entries())
+            panel.append(observationCard(entry, index === entries.length - 1, view.data.claims));
+    }
+}
+function navigation(next, preview) {
+    const visible = preview ? ["Change review", "Claim detail", "Ledger"] : screens;
+    nav.replaceChildren(...visible.map((name, i) => {
         const b = button("", () => void render(name));
         const number = node("span", "0" + (i + 1));
         number.setAttribute("aria-hidden", "true");
@@ -448,10 +523,33 @@ async function render(next) {
             b.setAttribute("aria-current", "page");
         return b;
     }));
+}
+let closeExplorer;
+async function render(next) {
+    closeExplorer?.();
+    closeExplorer = undefined;
+    screen = next;
+    const ticket = ++generation;
+    alertBox.hidden = true;
+    content.replaceChildren(node("p", "Loading review…"));
+    if (previewMode === undefined)
+        nav.replaceChildren();
+    else
+        navigation(next, previewMode);
     try {
         const view = await api("get_guarantees", { allow_held_feedback: true });
         if (ticket !== generation)
             return;
+        if (view.preview && "explorer" in view.data) {
+            const { explore } = await import("./explorer.js");
+            if (ticket !== generation)
+                return;
+            const histories = recordObject(view.data.observation_histories);
+            const byClaim = Object.fromEntries(Object.entries(histories).map(([id, rows]) => [id, previewHistory(view, rows)]));
+            closeExplorer = explore(content, view, Object.keys(histories).length ? byClaim : previewHistory(view), id => api("get_evidence", { claim: id }), () => void render("Change review"));
+            return;
+        }
+        navigation(next, view.preview === true);
         document.querySelector("#target").textContent = view.target;
         document.querySelector("#revision").textContent = view.revision.slice(0, 12);
         const d = view.data;
@@ -459,7 +557,9 @@ async function render(next) {
         const panel = node("section");
         const title = node("h1", next);
         title.tabIndex = -1;
-        panel.append(node("div", "Advisory review", "eyebrow"), title);
+        panel.append(node("div", view.preview ? "Local preview · Read only" : "Advisory review", "eyebrow"), title);
+        if (view.preview)
+            panel.append(node("p", "Only committed files are reviewed. Uncommitted changes are excluded.", "note warning"));
         if (view.holds.length)
             panel.append(node("p", "On hold · " + view.holds.map(s => s.replaceAll("_", " ")).join(", "), "note warning"));
         if (d.feedback_held === true) {
@@ -467,6 +567,14 @@ async function render(next) {
         }
         if (d.timing_held === true) {
             panel.append(node("p", "Timing is unavailable. This review receives no timing credit.", "note warning"));
+        }
+        if (view.preview && (next === "Change review" || next === "Ledger")) {
+            previewReview(panel, view, next);
+            if (ticket !== generation)
+                return;
+            content.replaceChildren(panel);
+            title.focus();
+            return;
         }
         switch (next) {
             case "Change review": {
