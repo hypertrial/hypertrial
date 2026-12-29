@@ -1,0 +1,21 @@
+{
+  "format": "hypertrial-agent-draft/1",
+  "package": "waiting_queue",
+  "subject": "waiting_queue.WaitingQueue.enqueue",
+  "condition": "An item is added to a full queue of capacity one",
+  "guarantee": "The queue raises QueueFull and its size stays at one",
+  "body": {"steps": [
+    {"call":{"operation":"WaitingQueue.__init__","args":[1]},"expect":{"returns":null},"observations":[]},
+    {"call":{"operation":"WaitingQueue.enqueue","args":["first"]},"expect":{"returns":null},"observations":[{"name":"WaitingQueue.size","value":1}]},
+    {"call":{"operation":"WaitingQueue.enqueue","args":["second"]},"expect":{"raises":"waiting_queue.QueueFull"},"observations":[{"name":"WaitingQueue.size","value":1}]}
+  ]},
+  "failing_control": {"steps": [
+    {"call":{"operation":"WaitingQueue.__init__","args":[1]},"expect":{"returns":null},"observations":[]},
+    {"call":{"operation":"WaitingQueue.enqueue","args":["first"]},"expect":{"returns":null},"observations":[]},
+    {"call":{"operation":"WaitingQueue.enqueue","args":["second"]},"expect":{"returns":null},"observations":[]}
+  ]},
+  "witness": {"steps": [
+    {"call":{"operation":"WaitingQueue.__init__","args":[1]},"expect":{"returns":null},"observations":[]},
+    {"call":{"operation":"WaitingQueue.enqueue","args":["first"]},"expect":{"returns":null},"observations":[{"name":"WaitingQueue.size","value":1}]}
+  ]}
+}

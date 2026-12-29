@@ -25,6 +25,7 @@ export interface ResponseBody<T> {
   format: string
   operation: string
   owner_session: boolean
+  preview?: boolean
   permitted_to_block: false
   revision: string
   network: string
@@ -113,6 +114,9 @@ export function validFeedback(value:unknown): value is Feedback {
   })
 }
 export interface Summary {
+  observation_histories?:unknown
+  observation_history?:unknown
+  observation_history_held?:unknown
   feedback_held?:unknown
   local_findings?:unknown
   local_findings_held?:unknown

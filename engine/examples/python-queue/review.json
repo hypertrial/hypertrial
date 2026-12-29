@@ -1,0 +1,798 @@
+{
+  "get_guarantees": {
+    "data": {
+      "claims": {
+        "draft-claim": {
+          "approval_origin": null,
+          "approval_ready": false,
+          "basis": "inferred",
+          "continuity_break": {
+            "current_revision": "269f0b228157499225587601476252f47fb702e3",
+            "previous_revision": "ba1d610f20015f7db95095a5f37ac35f420ca162",
+            "reasons": [
+              {
+                "reason": "successor_unverified"
+              }
+            ]
+          },
+          "delegated_approval": false,
+          "delegation_active": false,
+          "evidence_count": 1,
+          "id": "draft-claim",
+          "intent_ruling": false,
+          "personal_approval": false,
+          "provenance": "agent_draft",
+          "quote_available": false,
+          "recorded_approval": false,
+          "revision": "269f0b228157499225587601476252f47fb702e3",
+          "sentence": "waiting_queue.WaitingQueue.enqueue: when An item is added to a full queue of capacity one, The queue raises QueueFull and its size stays at one.",
+          "statement": {
+            "condition": "An item is added to a full queue of capacity one",
+            "guarantee": "The queue raises QueueFull and its size stays at one",
+            "subject": "waiting_queue.WaitingQueue.enqueue"
+          },
+          "status": "proposed",
+          "subject": "waiting_queue.WaitingQueue.enqueue",
+          "type": "claim",
+          "unqualified_records": [
+            "draft-claim"
+          ]
+        }
+      },
+      "environment": {
+        "harness_sha256": "79f883d73713f049cc3fc902a561c53171858c67d8474d554689887e84f23597",
+        "image_id": "sha256:ca0acbce7a9875a9754242b734e8c8dfba114a9e7791669cf32eb2108ca7aff3"
+      },
+      "findings": [],
+      "gaps": [],
+      "limits": [
+        "Unapproved agent draft",
+        "A test observation does not establish intended behavior",
+        "Cooperative target only"
+      ],
+      "missing_sources": [],
+      "new_checks": null,
+      "observation_history": [
+        {
+          "network": "3dfa6c42617f379859910a7303afd685e9dc411d28267e2da82ed765c252f713",
+          "observation": {
+            "comparison": "baseline",
+            "condition": "An item is added to a full queue of capacity one",
+            "control_outcome": "failed",
+            "difference": null,
+            "draft_sha256": "f933bff7f40bbc403756b4964ad3f4e0853d06942c24c08e29e214c864d19b16",
+            "guarantee": "The queue raises QueueFull and its size stays at one",
+            "independently_confirmed": false,
+            "label": "Observation from an unapproved draft",
+            "limits": "Existing test outcomes are stored receipts. Draft intent and source support remain unreviewed. Execution assumes a cooperative target.",
+            "log_sha256": "330ba888ccbba1daf9f601b53de0ae26a19799dc3161ed65c5637ab04888374a",
+            "outcome": "passed",
+            "owner_approved": false,
+            "permitted_to_block": false,
+            "permitted_to_publish": false,
+            "snapshot_sha256": "bdd764cdae16e6021c34688ec6c2d7ba5130acb6b289011753f8ef8868cef28f",
+            "subject": "waiting_queue.WaitingQueue.enqueue",
+            "tests": [
+              {
+                "id": "test_queue.QueueTests.test_rejects_full_queue",
+                "outcome": "passed"
+              }
+            ],
+            "witness_reached": true
+          },
+          "revision": "19d57be212fcf12f94da51f1d2f212c7d08ff964"
+        },
+        {
+          "network": "d5a2eb760d1a54bf4f78c48ba2af23264a1336cdc86538d2ee1ccc4ce16c5cc6",
+          "observation": {
+            "comparison": "changed",
+            "condition": "An item is added to a full queue of capacity one",
+            "control_outcome": "failed",
+            "difference": {
+              "expected": "1",
+              "observed": "2"
+            },
+            "draft_sha256": "f933bff7f40bbc403756b4964ad3f4e0853d06942c24c08e29e214c864d19b16",
+            "guarantee": "The queue raises QueueFull and its size stays at one",
+            "independently_confirmed": false,
+            "label": "Observation from an unapproved draft",
+            "limits": "Existing test outcomes are stored receipts. Draft intent and source support remain unreviewed. Execution assumes a cooperative target.",
+            "log_sha256": "1ddb4d5204382e96a0b67c42d15dd76b73581c86480fc36cf0ebe819e4f3c732",
+            "outcome": "failed",
+            "owner_approved": false,
+            "permitted_to_block": false,
+            "permitted_to_publish": false,
+            "snapshot_sha256": "44bb05993f7a2c9398dab87a72d6aeadf3749e9e46143dea615d9eee68352fee",
+            "subject": "waiting_queue.WaitingQueue.enqueue",
+            "tests": [
+              {
+                "id": "test_queue.QueueTests.test_rejects_full_queue",
+                "outcome": "passed"
+              }
+            ],
+            "witness_reached": true
+          },
+          "revision": "ba1d610f20015f7db95095a5f37ac35f420ca162"
+        },
+        {
+          "network": "8b1d6a4644e320d9dbe5caf894e623d69a2d221863c8494a51ab52fd01a213b6",
+          "observation": {
+            "comparison": "repaired",
+            "condition": "An item is added to a full queue of capacity one",
+            "control_outcome": "failed",
+            "difference": null,
+            "draft_sha256": "f933bff7f40bbc403756b4964ad3f4e0853d06942c24c08e29e214c864d19b16",
+            "guarantee": "The queue raises QueueFull and its size stays at one",
+            "independently_confirmed": false,
+            "label": "Observation from an unapproved draft",
+            "limits": "Existing test outcomes are stored receipts. Draft intent and source support remain unreviewed. Execution assumes a cooperative target.",
+            "log_sha256": "00e3ee33c9f50a821ab9f9dd92a6828295c6337ca26fb89ea6f83edbe3d36e40",
+            "outcome": "passed",
+            "owner_approved": false,
+            "permitted_to_block": false,
+            "permitted_to_publish": false,
+            "snapshot_sha256": "bdd764cdae16e6021c34688ec6c2d7ba5130acb6b289011753f8ef8868cef28f",
+            "subject": "waiting_queue.WaitingQueue.enqueue",
+            "tests": [
+              {
+                "id": "test_queue.QueueTests.test_rejects_full_queue",
+                "outcome": "passed"
+              }
+            ],
+            "witness_reached": true
+          },
+          "revision": "269f0b228157499225587601476252f47fb702e3"
+        }
+      ],
+      "onboarding": {
+        "draft_sha256": "f933bff7f40bbc403756b4964ad3f4e0853d06942c24c08e29e214c864d19b16",
+        "existing_tests": {
+          "format": "hypertrial-existing-tests/1",
+          "harness_digest": "cbd0ac2355deb8dc3ac0285d11a772ad19866254fe1573990a60041c0225fdc3",
+          "image_id": "sha256:ca0acbce7a9875a9754242b734e8c8dfba114a9e7791669cf32eb2108ca7aff3",
+          "input_digest": "0d7ac746a664fc31b49b53e7eb92bca3c2d317b10362c5ac942c5194f23deba9",
+          "log_digest": "c41cf0eae5cd45515a4f445d1db9d0adfc7afe4bf040bb4fb18b70da3fae28ee",
+          "runner_digest": "df67853d6b3b77bbaedd2483f44cadef28dda9ed2e5ca67a0564926188d5ad24",
+          "snapshot_digest": "efb5cbb7d70893615a46daf8b7c1055c816a7da046a7d6e7e658be93f79d4d43",
+          "tests": [
+            {
+              "id": "test_queue.QueueTests.test_rejects_full_queue",
+              "outcome": "passed"
+            }
+          ]
+        },
+        "receipt": {
+          "artifact": "source",
+          "backend": "python/1",
+          "control_outcome": "failed",
+          "correspondence": "tested",
+          "coverage": "sampled",
+          "evidence_sha256": "00e3ee33c9f50a821ab9f9dd92a6828295c6337ca26fb89ea6f83edbe3d36e40",
+          "format": "hypertrial-observation/1",
+          "freshness": "unassessed",
+          "method": "trace",
+          "outcome": "passed",
+          "outputs": {},
+          "pins": {
+            "adapter_interface": "fac67dda043881845ef2899f28f658d2fab50d4258f0f548426bb123e0518d12",
+            "check": "6e97578292faf8661b1b7e4cbe76584b8f711b81e6cbafe766616bab3f2ab3c3",
+            "checker": "79f883d73713f049cc3fc902a561c53171858c67d8474d554689887e84f23597",
+            "dependency_lock": "4166020f3622107303cf963566a2827ce66eeaa4da350922b47d9f7ec80b040a",
+            "harness.rs": "20a141034b2e93382bc95b1bf6fa5cbf981ae5449e01efe494ec60edfd9b3213",
+            "image": "sha256:ca0acbce7a9875a9754242b734e8c8dfba114a9e7791669cf32eb2108ca7aff3",
+            "package": "waiting_queue",
+            "purpose": "base",
+            "report.rs": "d646fd437d4ae172756c712ac4d12edaeea8d397a6ad5f85f5d825249f69c8a0",
+            "revision": "269f0b228157499225587601476252f47fb702e3",
+            "run.rs": "eea88955926cc13e8da5cc512e523e6122ead85ded648e4aaabbaa1de1b697b9",
+            "runner_configuration": "df67853d6b3b77bbaedd2483f44cadef28dda9ed2e5ca67a0564926188d5ad24",
+            "source": "efb5cbb7d70893615a46daf8b7c1055c816a7da046a7d6e7e658be93f79d4d43",
+            "trace_file.rs": "e51b2b9e0325f8fd84947d0bc23cf247d50f96a208b2d3ec57b4e7497c2ed71c",
+            "tree.rs": "091dbf986f1731a773031f43551cab5a65e0ea26fd1e980ac2833020d1a83340"
+          },
+          "witness_reached": true
+        }
+      },
+      "previous": {
+        "network": "d5a2eb760d1a54bf4f78c48ba2af23264a1336cdc86538d2ee1ccc4ce16c5cc6",
+        "revision": "ba1d610f20015f7db95095a5f37ac35f420ca162"
+      },
+      "sources_cut_off": [],
+      "spent_usd": "0.000000",
+      "suspected": [],
+      "trust": {
+        "format": "hypertrial-trust/1",
+        "paths": {
+          "draft-claim": {
+            "dependencies": [
+              "record/draft-check",
+              "record/draft-obligation",
+              "harness_sha256/79f883d73713f049cc3fc902a561c53171858c67d8474d554689887e84f23597",
+              "image_id/sha256:ca0acbce7a9875a9754242b734e8c8dfba114a9e7791669cf32eb2108ca7aff3",
+              "trace/adapter_interface/fac67dda043881845ef2899f28f658d2fab50d4258f0f548426bb123e0518d12",
+              "trace/dependency_lock/4166020f3622107303cf963566a2827ce66eeaa4da350922b47d9f7ec80b040a",
+              "trace/runner_configuration/df67853d6b3b77bbaedd2483f44cadef28dda9ed2e5ca67a0564926188d5ad24",
+              "trace/source/efb5cbb7d70893615a46daf8b7c1055c816a7da046a7d6e7e658be93f79d4d43"
+            ],
+            "first_unestablished": "intent_to_claim",
+            "holds": [
+              "incomplete_update"
+            ],
+            "links": [
+              {
+                "approval_revision": null,
+                "from": "intent",
+                "missing_evidence": "A current personal approval of this claim is required.",
+                "status": "unconfirmed",
+                "to": "claim"
+              },
+              {
+                "evidence": [],
+                "from": "claim",
+                "missing_evidence": "The owner must accept the model and the interpretation of this claim.",
+                "status": "unverified",
+                "to": "model"
+              },
+              {
+                "evidence": [],
+                "from": "model",
+                "missing_evidence": "The mapping must connect model transitions to this exact source and harness.",
+                "status": "unverified",
+                "to": "source"
+              },
+              {
+                "evidence": [],
+                "from": "source",
+                "missing_evidence": "Build provenance must connect this source and toolchain to the executable digest.",
+                "status": "unverified",
+                "to": "executable"
+              },
+              {
+                "evidence": [],
+                "from": "executable",
+                "missing_evidence": "Deployment evidence must identify the installed executable and environment.",
+                "status": "unverified",
+                "to": "deployment"
+              }
+            ],
+            "observations": [
+              {
+                "artifact": "source",
+                "control": "failed",
+                "correspondence": "tested",
+                "coverage": {
+                  "degree": "sampled",
+                  "gaps": [],
+                  "reached": [
+                    "waiting_queue.WaitingQueue.__init__",
+                    "waiting_queue.WaitingQueue.enqueue",
+                    "waiting_queue.WaitingQueue.size"
+                  ]
+                },
+                "freshness": "unassessed",
+                "id": "draft-result",
+                "log_digest": "00e3ee33c9f50a821ab9f9dd92a6828295c6337ca26fb89ea6f83edbe3d36e40",
+                "method": "trace",
+                "outcome": "passed",
+                "revision": "269f0b228157499225587601476252f47fb702e3",
+                "witness": true
+              }
+            ],
+            "unqualified_records": [
+              "draft-claim"
+            ]
+          }
+        },
+        "scope": "reviewed_revision",
+        "trusted_base": {
+          "harness_sha256/79f883d73713f049cc3fc902a561c53171858c67d8474d554689887e84f23597": {
+            "claims": [
+              "draft-claim"
+            ],
+            "kind": "harness_sha256",
+            "personally_approved": [],
+            "record": "79f883d73713f049cc3fc902a561c53171858c67d8474d554689887e84f23597",
+            "suspended_approvals": []
+          },
+          "image_id/sha256:ca0acbce7a9875a9754242b734e8c8dfba114a9e7791669cf32eb2108ca7aff3": {
+            "claims": [
+              "draft-claim"
+            ],
+            "kind": "image_id",
+            "personally_approved": [],
+            "record": "sha256:ca0acbce7a9875a9754242b734e8c8dfba114a9e7791669cf32eb2108ca7aff3",
+            "suspended_approvals": []
+          },
+          "record/draft-check": {
+            "claims": [
+              "draft-claim"
+            ],
+            "kind": "check",
+            "personally_approved": [],
+            "record": {
+              "body": {
+                "steps": [
+                  {
+                    "call": {
+                      "args": [
+                        1
+                      ],
+                      "operation": "WaitingQueue.__init__"
+                    },
+                    "expect": {
+                      "returns": null
+                    },
+                    "observations": []
+                  },
+                  {
+                    "call": {
+                      "args": [
+                        "first"
+                      ],
+                      "operation": "WaitingQueue.enqueue"
+                    },
+                    "expect": {
+                      "returns": null
+                    },
+                    "observations": [
+                      {
+                        "name": "WaitingQueue.size",
+                        "value": 1
+                      }
+                    ]
+                  },
+                  {
+                    "call": {
+                      "args": [
+                        "second"
+                      ],
+                      "operation": "WaitingQueue.enqueue"
+                    },
+                    "expect": {
+                      "raises": "waiting_queue.QueueFull"
+                    },
+                    "observations": [
+                      {
+                        "name": "WaitingQueue.size",
+                        "value": 1
+                      }
+                    ]
+                  }
+                ]
+              },
+              "failing_control": {
+                "steps": [
+                  {
+                    "call": {
+                      "args": [
+                        1
+                      ],
+                      "operation": "WaitingQueue.__init__"
+                    },
+                    "expect": {
+                      "returns": null
+                    },
+                    "observations": []
+                  },
+                  {
+                    "call": {
+                      "args": [
+                        "first"
+                      ],
+                      "operation": "WaitingQueue.enqueue"
+                    },
+                    "expect": {
+                      "returns": null
+                    },
+                    "observations": []
+                  },
+                  {
+                    "call": {
+                      "args": [
+                        "second"
+                      ],
+                      "operation": "WaitingQueue.enqueue"
+                    },
+                    "expect": {
+                      "returns": null
+                    },
+                    "observations": []
+                  }
+                ]
+              },
+              "id": "draft-check",
+              "method": "trace",
+              "provenance": "agent_draft",
+              "revision": "269f0b228157499225587601476252f47fb702e3",
+              "type": "check",
+              "witness": {
+                "steps": [
+                  {
+                    "call": {
+                      "args": [
+                        1
+                      ],
+                      "operation": "WaitingQueue.__init__"
+                    },
+                    "expect": {
+                      "returns": null
+                    },
+                    "observations": []
+                  },
+                  {
+                    "call": {
+                      "args": [
+                        "first"
+                      ],
+                      "operation": "WaitingQueue.enqueue"
+                    },
+                    "expect": {
+                      "returns": null
+                    },
+                    "observations": [
+                      {
+                        "name": "WaitingQueue.size",
+                        "value": 1
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            "suspended_approvals": []
+          },
+          "record/draft-obligation": {
+            "claims": [
+              "draft-claim"
+            ],
+            "kind": "obligation",
+            "personally_approved": [],
+            "record": {
+              "id": "draft-obligation",
+              "provenance": "agent_draft",
+              "revision": "269f0b228157499225587601476252f47fb702e3",
+              "sentence": "Obligation for waiting_queue.WaitingQueue.enqueue: when An item is added to a full queue of capacity one, The queue raises QueueFull and its size stays at one.",
+              "statement": {
+                "condition": "An item is added to a full queue of capacity one",
+                "guarantee": "The queue raises QueueFull and its size stays at one",
+                "subject": "waiting_queue.WaitingQueue.enqueue"
+              },
+              "type": "obligation"
+            },
+            "suspended_approvals": []
+          },
+          "trace/adapter_interface/fac67dda043881845ef2899f28f658d2fab50d4258f0f548426bb123e0518d12": {
+            "claims": [
+              "draft-claim"
+            ],
+            "kind": "adapter_interface",
+            "personally_approved": [],
+            "record": "fac67dda043881845ef2899f28f658d2fab50d4258f0f548426bb123e0518d12",
+            "suspended_approvals": []
+          },
+          "trace/dependency_lock/4166020f3622107303cf963566a2827ce66eeaa4da350922b47d9f7ec80b040a": {
+            "claims": [
+              "draft-claim"
+            ],
+            "kind": "dependency_lock",
+            "personally_approved": [],
+            "record": "4166020f3622107303cf963566a2827ce66eeaa4da350922b47d9f7ec80b040a",
+            "suspended_approvals": []
+          },
+          "trace/runner_configuration/df67853d6b3b77bbaedd2483f44cadef28dda9ed2e5ca67a0564926188d5ad24": {
+            "claims": [
+              "draft-claim"
+            ],
+            "kind": "runner_configuration",
+            "personally_approved": [],
+            "record": "df67853d6b3b77bbaedd2483f44cadef28dda9ed2e5ca67a0564926188d5ad24",
+            "suspended_approvals": []
+          },
+          "trace/source/efb5cbb7d70893615a46daf8b7c1055c816a7da046a7d6e7e658be93f79d4d43": {
+            "claims": [
+              "draft-claim"
+            ],
+            "kind": "source",
+            "personally_approved": [],
+            "record": "efb5cbb7d70893615a46daf8b7c1055c816a7da046a7d6e7e658be93f79d4d43",
+            "suspended_approvals": []
+          }
+        }
+      },
+      "unchecked": []
+    },
+    "format": "hypertrial-review/1",
+    "holds": [
+      "incomplete_update"
+    ],
+    "ledger": [],
+    "log": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    "network": "8b1d6a4644e320d9dbe5caf894e623d69a2d221863c8494a51ab52fd01a213b6",
+    "operation": "get_guarantees",
+    "owner_session": false,
+    "permitted_to_block": false,
+    "preview": true,
+    "revision": "269f0b228157499225587601476252f47fb702e3",
+    "target": "Prerecorded synthetic queue"
+  },
+  "get_evidence": {
+    "data": {
+      "cited_text": {},
+      "claim": {
+        "approval_origin": null,
+        "approval_ready": false,
+        "basis": "inferred",
+        "continuity_break": {
+          "current_revision": "269f0b228157499225587601476252f47fb702e3",
+          "previous_revision": "ba1d610f20015f7db95095a5f37ac35f420ca162",
+          "reasons": [
+            {
+              "reason": "successor_unverified"
+            }
+          ]
+        },
+        "delegated_approval": false,
+        "delegation_active": false,
+        "evidence_count": 1,
+        "id": "draft-claim",
+        "intent_ruling": false,
+        "personal_approval": false,
+        "provenance": "agent_draft",
+        "quote_available": false,
+        "recorded_approval": false,
+        "revision": "269f0b228157499225587601476252f47fb702e3",
+        "sentence": "waiting_queue.WaitingQueue.enqueue: when An item is added to a full queue of capacity one, The queue raises QueueFull and its size stays at one.",
+        "statement": {
+          "condition": "An item is added to a full queue of capacity one",
+          "guarantee": "The queue raises QueueFull and its size stays at one",
+          "subject": "waiting_queue.WaitingQueue.enqueue"
+        },
+        "status": "proposed",
+        "subject": "waiting_queue.WaitingQueue.enqueue",
+        "type": "claim",
+        "unqualified_records": [
+          "draft-claim"
+        ]
+      },
+      "records": {
+        "draft-check": {
+          "body": {
+            "steps": [
+              {
+                "call": {
+                  "args": [
+                    1
+                  ],
+                  "operation": "WaitingQueue.__init__"
+                },
+                "expect": {
+                  "returns": null
+                },
+                "observations": []
+              },
+              {
+                "call": {
+                  "args": [
+                    "first"
+                  ],
+                  "operation": "WaitingQueue.enqueue"
+                },
+                "expect": {
+                  "returns": null
+                },
+                "observations": [
+                  {
+                    "name": "WaitingQueue.size",
+                    "value": 1
+                  }
+                ]
+              },
+              {
+                "call": {
+                  "args": [
+                    "second"
+                  ],
+                  "operation": "WaitingQueue.enqueue"
+                },
+                "expect": {
+                  "raises": "waiting_queue.QueueFull"
+                },
+                "observations": [
+                  {
+                    "name": "WaitingQueue.size",
+                    "value": 1
+                  }
+                ]
+              }
+            ]
+          },
+          "failing_control": {
+            "steps": [
+              {
+                "call": {
+                  "args": [
+                    1
+                  ],
+                  "operation": "WaitingQueue.__init__"
+                },
+                "expect": {
+                  "returns": null
+                },
+                "observations": []
+              },
+              {
+                "call": {
+                  "args": [
+                    "first"
+                  ],
+                  "operation": "WaitingQueue.enqueue"
+                },
+                "expect": {
+                  "returns": null
+                },
+                "observations": []
+              },
+              {
+                "call": {
+                  "args": [
+                    "second"
+                  ],
+                  "operation": "WaitingQueue.enqueue"
+                },
+                "expect": {
+                  "returns": null
+                },
+                "observations": []
+              }
+            ]
+          },
+          "id": "draft-check",
+          "method": "trace",
+          "provenance": "agent_draft",
+          "revision": "269f0b228157499225587601476252f47fb702e3",
+          "type": "check",
+          "witness": {
+            "steps": [
+              {
+                "call": {
+                  "args": [
+                    1
+                  ],
+                  "operation": "WaitingQueue.__init__"
+                },
+                "expect": {
+                  "returns": null
+                },
+                "observations": []
+              },
+              {
+                "call": {
+                  "args": [
+                    "first"
+                  ],
+                  "operation": "WaitingQueue.enqueue"
+                },
+                "expect": {
+                  "returns": null
+                },
+                "observations": [
+                  {
+                    "name": "WaitingQueue.size",
+                    "value": 1
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "draft-claim": {
+          "basis": "inferred",
+          "id": "draft-claim",
+          "provenance": "agent_draft",
+          "revision": "269f0b228157499225587601476252f47fb702e3",
+          "sentence": "waiting_queue.WaitingQueue.enqueue: when An item is added to a full queue of capacity one, The queue raises QueueFull and its size stays at one.",
+          "statement": {
+            "condition": "An item is added to a full queue of capacity one",
+            "guarantee": "The queue raises QueueFull and its size stays at one",
+            "subject": "waiting_queue.WaitingQueue.enqueue"
+          },
+          "status": "proposed",
+          "subject": "waiting_queue.WaitingQueue.enqueue",
+          "type": "claim"
+        },
+        "draft-derives": {
+          "from": "draft-claim",
+          "id": "draft-derives",
+          "provenance": "engine",
+          "revision": "269f0b228157499225587601476252f47fb702e3",
+          "to": "draft-obligation",
+          "type": "derives"
+        },
+        "draft-discharges": {
+          "from": "draft-check",
+          "id": "draft-discharges",
+          "provenance": "engine",
+          "revision": "269f0b228157499225587601476252f47fb702e3",
+          "to": "draft-obligation",
+          "type": "discharges"
+        },
+        "draft-evidences": {
+          "from": "draft-result",
+          "id": "draft-evidences",
+          "provenance": "engine",
+          "revision": "269f0b228157499225587601476252f47fb702e3",
+          "to": "draft-check",
+          "type": "evidences"
+        },
+        "draft-obligation": {
+          "id": "draft-obligation",
+          "provenance": "agent_draft",
+          "revision": "269f0b228157499225587601476252f47fb702e3",
+          "sentence": "Obligation for waiting_queue.WaitingQueue.enqueue: when An item is added to a full queue of capacity one, The queue raises QueueFull and its size stays at one.",
+          "statement": {
+            "condition": "An item is added to a full queue of capacity one",
+            "guarantee": "The queue raises QueueFull and its size stays at one",
+            "subject": "waiting_queue.WaitingQueue.enqueue"
+          },
+          "type": "obligation"
+        },
+        "draft-result": {
+          "artifact": "source",
+          "control_outcome": "failed",
+          "correspondence": "tested",
+          "coverage": {
+            "degree": "sampled",
+            "gaps": [],
+            "reached": [
+              "waiting_queue.WaitingQueue.__init__",
+              "waiting_queue.WaitingQueue.enqueue",
+              "waiting_queue.WaitingQueue.size"
+            ]
+          },
+          "id": "draft-result",
+          "log_digest": "00e3ee33c9f50a821ab9f9dd92a6828295c6337ca26fb89ea6f83edbe3d36e40",
+          "method": "trace",
+          "outcome": "passed",
+          "provenance": "engine",
+          "revision": "269f0b228157499225587601476252f47fb702e3",
+          "type": "result",
+          "witness_reached": true
+        }
+      }
+    },
+    "format": "hypertrial-review/1",
+    "holds": [
+      "incomplete_update"
+    ],
+    "ledger": [],
+    "log": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    "network": "8b1d6a4644e320d9dbe5caf894e623d69a2d221863c8494a51ab52fd01a213b6",
+    "operation": "get_evidence",
+    "owner_session": false,
+    "permitted_to_block": false,
+    "preview": true,
+    "revision": "269f0b228157499225587601476252f47fb702e3",
+    "target": "Prerecorded synthetic queue"
+  },
+  "change_impact": {
+    "data": {
+      "affected": [
+        "draft-claim"
+      ],
+      "identity": null
+    },
+    "format": "hypertrial-review/1",
+    "holds": [
+      "incomplete_update"
+    ],
+    "ledger": [],
+    "log": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    "network": "8b1d6a4644e320d9dbe5caf894e623d69a2d221863c8494a51ab52fd01a213b6",
+    "operation": "change_impact",
+    "owner_session": false,
+    "permitted_to_block": false,
+    "preview": true,
+    "revision": "269f0b228157499225587601476252f47fb702e3",
+    "target": "Prerecorded synthetic queue"
+  }
+}

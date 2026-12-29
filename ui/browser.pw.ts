@@ -405,3 +405,96 @@ test("local finding details render bounded text and give a fallback for malforme
   await page.getByRole("button",{name:"Refresh"}).click()
   await expect(page.getByText("The verified difference is unavailable in this view.")).toBeVisible()
 })
+
+test("preview shows the repaired history without owner actions",async({page})=>{
+  const revisions=["a".repeat(40),"b".repeat(40),"c".repeat(40)]
+  const networks=["a".repeat(64),"b".repeat(64),"c".repeat(64)]
+  const history=revisions.map((revision,index)=>({revision,network:networks[index],observation:{
+    label:"Observation from an unapproved draft",subject:"Queue.add",condition:"the queue is full",
+    guarantee:"rejection preserves its contents",tests:[{id:"test_queue.QueueTests.test_rejects_full_queue",outcome:"passed"}],
+    outcome:index===1 ? "failed" : "passed",comparison:["baseline","changed","repaired"][index],
+    difference:index===1 ? {expected:"1",observed:"2"} : null,control_outcome:"failed",witness_reached:true,
+    draft_sha256:key,log_sha256:key,snapshot_sha256:key,owner_approved:false,independently_confirmed:false,
+    permitted_to_block:false,permitted_to_publish:false}}))
+  let requested:string[]=[]
+  await page.route("**/review",async route=>{
+    const req=route.request().postDataJSON()
+    requested.push(req.operation)
+    expect(["get_guarantees","get_evidence","change_impact"]).toContain(req.operation)
+    const data=req.operation==="get_guarantees" ? {claims:{c:claim},findings:[],gaps:[],observation_history:history} :
+      req.operation==="get_evidence" ? {claim,records:{},cited_text:{}} : {affected:[]}
+    await route.fulfill({json:{operation:req.operation,data,format:req.format,target:"queue",network:networks[2],revision:revisions[2],log:"before",
+      preview:true,owner_session:false,permitted_to_block:false,holds:["incomplete_update"],ledger:[]}})
+  })
+  await page.goto(origin+"/#"+key)
+  await expect(page.getByText("Observation from an unapproved draft")).toBeVisible()
+  await expect(page.getByText("On hold · incomplete update")).toBeVisible()
+  await expect(page.getByText("repaired",{exact:true})).toBeVisible()
+  await expect(page.getByText("test_queue.QueueTests.test_rejects_full_queue")).toBeVisible()
+  await expect(page.getByRole("button",{name:"Decision inbox"})).toHaveCount(0)
+  await expect(page.getByRole("button",{name:"Settings"})).toHaveCount(0)
+  await expect(page.getByRole("button",{name:"Record decision"})).toHaveCount(0)
+  await page.getByRole("button",{name:"View earlier observations"}).click()
+  await expect(page.getByRole("heading",{name:"Observation history"})).toBeVisible()
+  await expect(page.getByText("changed",{exact:true})).toBeVisible()
+  await expect(page.getByText("1",{exact:true})).toBeVisible()
+  await expect(page.getByText("2",{exact:true})).toBeVisible()
+  await page.getByRole("button",{name:"View claim c"}).click()
+  await expect(page.getByRole("heading",{name:"Claim detail"})).toBeVisible()
+  await expect(page.getByRole("button",{name:"Record decision"})).toHaveCount(0)
+  expect(requested).toContain("get_evidence")
+})
+
+test("preview holds unavailable, malformed and stale observations",async({page})=>{
+  const revision="c".repeat(40), network="c".repeat(64)
+  const observation={label:"Observation from an unapproved draft",subject:"Queue.add",condition:"full",guarantee:"preserve contents",
+    tests:[{id:"test",outcome:"passed"}],outcome:"failed",comparison:"changed",difference:{expected:"1",observed:"2"},
+    control_outcome:"failed",witness_reached:true,draft_sha256:key,log_sha256:key,snapshot_sha256:key,
+    owner_approved:false,independently_confirmed:false,permitted_to_block:false,permitted_to_publish:false}
+  const data:{claims:Record<string,typeof claim>, findings:unknown[], gaps:unknown[],
+    observation_history:{revision:string,network:string,observation:typeof observation}[],observation_history_held?:boolean} =
+    {claims:{c:claim},findings:[],gaps:[],observation_history:[{revision,network,observation}]}
+  await page.route("**/review",async route=>{
+    const req=route.request().postDataJSON()
+    await route.fulfill({json:{operation:req.operation,data,format:req.format,target:"queue",network,revision,log:"before",
+      preview:true,owner_session:false,permitted_to_block:false,holds:["incomplete_update"],ledger:[]}})
+  })
+  await page.goto(origin+"/#"+key)
+  await expect(page.getByText("Observation from an unapproved draft")).toBeVisible()
+  observation.difference.expected="x".repeat(257)
+  await page.getByRole("button",{name:"Refresh"}).click()
+  await expect(page.getByText(/Observation history is unavailable/)).toBeVisible()
+  observation.difference.expected="1"
+  data.observation_history[0]!.revision="stale"
+  await page.getByRole("button",{name:"Refresh"}).click()
+  await expect(page.getByText(/Observation history is unavailable/)).toBeVisible()
+  data.observation_history[0]!.revision=revision
+  data.observation_history_held=true
+  await page.getByRole("button",{name:"Refresh"}).click()
+  await expect(page.getByText(/Observation history is unavailable/)).toBeVisible()
+})
+
+test("preview shows a current mismatch with the passing test and no approval",async({page})=>{
+  const revision="b".repeat(40), network="b".repeat(64)
+  const observation={label:"Observation from an unapproved draft",subject:"Queue.add",condition:"the queue is full",
+    guarantee:"rejection preserves its contents",tests:[{id:"test_queue.QueueTests.test_rejects_full_queue",outcome:"passed"}],
+    outcome:"failed",comparison:"changed",difference:{expected:"1",observed:"2"},control_outcome:"failed",witness_reached:true,
+    draft_sha256:key,log_sha256:key,snapshot_sha256:key,owner_approved:false,independently_confirmed:false,
+    permitted_to_block:false,permitted_to_publish:false}
+  await page.route("**/review",async route=>{
+    const req=route.request().postDataJSON()
+    await route.fulfill({json:{operation:req.operation,data:{claims:{c:claim},findings:[],gaps:[],
+      observation_history:[{revision,network,observation}]},format:req.format,target:"queue",network,revision,log:"before",
+      preview:true,owner_session:false,permitted_to_block:false,holds:["incomplete_update"],ledger:[]}})
+  })
+  await page.setViewportSize({width:375,height:750})
+  await page.goto(origin+"/#"+key)
+  await expect(page.getByText("Observation from an unapproved draft")).toBeVisible()
+  await expect(page.getByText("test_queue.QueueTests.test_rejects_full_queue")).toBeVisible()
+  await expect(page.getByText("passed",{exact:true})).toBeVisible()
+  await expect(page.getByText("1",{exact:true})).toBeVisible()
+  await expect(page.getByText("2",{exact:true})).toBeVisible()
+  await expect(page.getByText(/intent and source support are unreviewed/)).toBeVisible()
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(375)
+  expect((await new AxeBuilder({page}).analyze()).violations.map(v=>v.id)).toEqual([])
+})

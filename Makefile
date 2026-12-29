@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help setup install dev stop require-cargo build format format-check lint typecheck test check verify ci clean
+.PHONY: help setup install dev stop preview require-cargo build format format-check lint typecheck test check verify ci clean
 
 # The cargo that runs engine/. Override with CARGO=<path> when it is not on PATH.
 CARGO ?= cargo
@@ -10,7 +10,7 @@ require-cargo:
 
 help:
 	@echo 'Hypertrial make targets. Run from the repository root; each target wraps a native command.'
-	@echo 'Needs Python 3.12, uv, Node.js 24 and pnpm, and Rust (cargo from rustup; engine/rust-toolchain.toml pins the toolchain and rustup installs it on first use). Run setup once; the Python, Duke and engine targets install what they need.'
+	@echo 'Full contributor setup needs Python 3.12, uv, Node.js 24 and pnpm, and Rust (cargo from rustup; engine/rust-toolchain.toml pins the toolchain and rustup installs it on first use). Run setup once; the Python, Duke and engine targets install what they need.'
 	@echo 'build, format, format-check, lint, typecheck, test, check and ci need cargo and fail at once without it. clean and help do not.'
 	@echo 'Side effects: setup, install and the Python targets write .venv/. build writes dist/, duke/packages/*/dist and engine/target/. lint, typecheck, test, check and ci write engine/target/. verify writes duke/test-results and duke/playwright-report.'
 	@echo 'engine/ is the v2 Rust workspace. Its targets run cargo from engine/ (CARGO=<path> selects another cargo). v1 is the Python engine in src/hypertrial with Duke.'
@@ -26,6 +26,9 @@ help:
 	@echo '  check         format-check, lint, typecheck and test, each covering Python, Duke and engine/. The development gate.'
 	@echo '  verify        Duke Playwright suite on mocked /api/v1: the review workspace acceptance cases. Needs setup and port 5173 free.'
 	@echo '  ci            build, check, verify, then the hosted CI checks: Python syntax of tracked *.py files and git diff --check HEAD^1 HEAD.'
+	@echo '  preview       Open the prerecorded v2 queue in the browser on 127.0.0.1 (automatic port, private link, one hour). Ctrl-C stops it.'
+	@echo '                Apple Silicon macOS, Command Line Tools and rustup. First build may download Rust and locked crates.'
+	@echo '                Writes engine/target/. No setup, VM, credentials, paid calls or target execution.'
 	@echo '  dev           Start Duke (if it is not running) and open it in your browser, signed in. Installs Hypertrial and Duke dependencies first.'
 	@echo '                DUKE_ROOT=<dir> uses another private data folder (default duke/.dev); PORT=<n> sets a new folder'"'"'s port (default 4310).'
 	@echo '  stop          Stop that Duke.'
@@ -42,6 +45,9 @@ install:
 
 # Sets $root to DUKE_ROOT made absolute against the repository root. $(abspath) would split a path with a space into words.
 resolve_duke_root = root="$(DUKE_ROOT)"; case "$$root" in ''|/*) ;; *) root="$(CURDIR)/$$root" ;; esac;
+
+preview:
+	@CARGO="$(CARGO)" exec sh scripts/preview
 
 dev: install
 	$(resolve_duke_root) $(MAKE) -C duke open DUKE_ROOT="$$root" PORT='$(PORT)'

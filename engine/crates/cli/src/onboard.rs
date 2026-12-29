@@ -19,6 +19,7 @@ use std::{
     process::ExitCode,
 };
 
+mod bundle;
 mod persistent;
 
 const FORMAT: &str = "hypertrial-onboarding/1";
@@ -70,6 +71,11 @@ fn read_draft(
         return Err("invalid check".into());
     };
     Ok((draft, check))
+}
+
+pub(super) fn validate_draft(bytes: &[u8], revision: &Revision) -> Result<()> {
+    bundle::plans(bytes, Digest::of_bytes(bytes), revision)?;
+    Ok(())
 }
 
 // Reject duplicate names, including nested trace values, before typed parsing.
@@ -125,7 +131,7 @@ impl<'de> serde::de::Visitor<'de> for UniqueJson {
     }
 }
 
-fn execute(args: &[OsString], source: impl Read, runner: &dyn Runner) -> Result<Value> {
+pub(super) fn execute(args: &[OsString], source: impl Read, runner: &dyn Runner) -> Result<Value> {
     let [
         _,
         repo_flag,
@@ -161,11 +167,15 @@ fn execute(args: &[OsString], source: impl Read, runner: &dyn Runner) -> Result<
     }
     let revision = Revision::new(rev.to_str().ok_or("invalid revision")?)?;
     let input = Digest::from_hex(hash.to_str().ok_or("invalid draft digest")?)?;
-    let (draft, check) = read_draft(source, input, &revision)?;
+    let plans = bundle::plans(source, input, &revision)?;
     let repo = Repository::open(Path::new(repo))?;
     let revision = repo.pin(revision.as_str())?;
     let temp = tempfile::tempdir()?;
     let snapshot = repo.export(&revision, &temp.path().join("tree"))?;
+    let citations = plans
+        .iter()
+        .map(|plan| plan.citations(&snapshot, &revision))
+        .collect::<Result<Vec<_>>>()?;
     let ids = ids
         .iter()
         .map(|s| s.to_str().map(str::to_owned).ok_or("invalid test ID"))
@@ -182,52 +192,92 @@ fn execute(args: &[OsString], source: impl Read, runner: &dyn Runner) -> Result<
     } else {
         run_existing_tests(&tests, runner)?
     };
-    let subject = Symbol::new(&draft.subject)?;
-    let nonce = OsNonce::new()?.next_nonce();
-    let id = RecordId::new("draft-result")?;
-    let subjects = [subject];
-    let work = temp.path().join("run");
-    std::fs::create_dir(&work)?;
-    let observation = PythonTrace {
-        image,
-        snapshot: snapshot.root(),
-        work: &work,
-        check: &check,
-        inputs: RunInputs {
-            purpose: Purpose::Base,
-            result_id: &id,
-            revision: &revision,
-            package: &draft.package,
-            nonce: &nonce,
-            subjects: &subjects,
-        },
+    let mut results = Vec::new();
+    let mut details = Vec::new();
+    for (plan, sources) in plans.iter().zip(citations) {
+        let draft = &plan.draft;
+        let check = &plan.check;
+        let subject = Symbol::new(&draft.subject)?;
+        let nonce = OsNonce::new()?.next_nonce();
+        let id = RecordId::new(&format!("{}-result", plan.prefix))?;
+        let subjects = [subject];
+        let work = temp.path().join(&plan.prefix);
+        std::fs::create_dir(&work)?;
+        let observation = PythonTrace {
+            image,
+            snapshot: snapshot.root(),
+            work: &work,
+            check,
+            inputs: RunInputs {
+                purpose: Purpose::Base,
+                result_id: &id,
+                revision: &revision,
+                package: &draft.package,
+                nonce: &nonce,
+                subjects: &subjects,
+            },
+        }
+        .execute(runner)?;
+
+        let mut metadata = plan.metadata.clone();
+        metadata["receipt"] = serde_json::to_value(observation.receipt())?;
+        details.push(metadata);
+        results.push((sources, observation.into_evidence()));
     }
-    .execute(runner)?;
-    let native = observation.evidence();
+    let tests = serde_json::to_value(tests)?;
+    let mut onboarding = json!({"draft_sha256":input,"existing_tests":tests});
+    if framework == "--pytest" && ids == ["@all"] {
+        onboarding["collection"] = json!(
+            "Default pytest discovery on the snapshot with Hypothesis. Project pytest configuration and automatic plugins are disabled. Check case IDs against the expected suite."
+        );
+    }
+    if plans.len() == 1 {
+        onboarding["receipt"] = details[0]["receipt"].clone();
+    } else {
+        let mut claims = serde_json::Map::new();
+        for (plan, item) in plans.iter().zip(details) {
+            claims.insert(format!("{}-claim", plan.prefix), item);
+        }
+        onboarding["claims"] = Value::Object(claims);
+    }
+    let mut observations = Vec::new();
+    for (plan, (sources, run)) in plans.iter().zip(&results) {
+        observations.push(persistent::Observed {
+            prefix: &plan.prefix,
+            draft: &plan.draft,
+            check: &plan.check,
+            run,
+            sources,
+        });
+    }
     let saved = storage
         .map(|config| {
-            persistent::save(
+            persistent::save_all(
                 config,
                 &repo,
                 &revision,
                 &snapshot,
-                &draft,
-                &check,
-                native,
-                &serde_json::to_value(&tests)?,
-                &serde_json::to_value(observation.receipt())?,
-                input,
+                &observations,
+                &onboarding,
                 image,
             )
         })
         .transpose()?;
-    Ok(
-        json!({"format":FORMAT,"status":"observed","revision":revision,"snapshot":snapshot.digest(),"draft_sha256":input,
-        "stored":saved,"draft":{"subject":draft.subject,"condition":draft.condition,"guarantee":draft.guarantee,"authority":"unreviewed_agent_draft"},
-        "existing_tests":tests,"receipt":observation.receipt(),"result":native.result,"log":serde_json::from_slice::<Value>(&native.log)?,
+    let mut out = json!({"format":FORMAT,"status":"observed","revision":revision,"snapshot":snapshot.digest(),"draft_sha256":input,
+        "stored":saved,"existing_tests":tests,
         "corroborates_claim":false,"personal_approval":false,"permitted_to_block":false,"permitted_to_publish":false,
-        "limits":"One unapproved draft and selected tests on a cooperative target. Persistent drafts stay on hold pending source and intent review."}),
-    )
+        "limits":"Unapproved drafts and selected tests on a cooperative target. Persistent drafts stay on hold pending source and intent review."});
+    if plans.len() == 1 {
+        let draft = &plans[0].draft;
+        let native = &results[0].1;
+        out["draft"] = json!({"subject":draft.subject,"condition":draft.condition,"guarantee":draft.guarantee,"authority":"unreviewed_agent_draft"});
+        out["receipt"] = onboarding["receipt"].clone();
+        out["result"] = serde_json::to_value(&native.result)?;
+        out["log"] = serde_json::from_slice(&native.log)?;
+    } else {
+        out["claims"] = onboarding["claims"].clone();
+    }
+    Ok(out)
 }
 
 pub(super) fn run(args: &[OsString]) -> ExitCode {

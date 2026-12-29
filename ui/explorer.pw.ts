@@ -1,0 +1,481 @@
+import {test, expect, type Page} from "@playwright/test"
+import AxeBuilder from "@axe-core/playwright"
+import {readFileSync} from "node:fs"
+import {resolve} from "node:path"
+
+const origin = "http://127.0.0.1:9901"
+const secret = "a".repeat(64)
+const recorded = JSON.parse(readFileSync(resolve("../engine/examples/python-queue/review.json"), "utf8"))
+const subjects = [
+  {id:"full",title:"At capacity means full",subject:"Queue.full",condition:"at capacity",guarantee:"the queue is full"},
+  {id:"reject",title:"Full queues reject new items",subject:"Queue.reject",condition:"the queue is full",guarantee:"new items are rejected"},
+  {id:"preserve",title:"Rejection preserves size",subject:"Queue.enqueue",condition:"an enqueue is rejected",guarantee:"the size is unchanged"},
+  {id:"size",title:"Size stays within capacity",subject:"Queue.size",condition:"after enqueue",guarantee:"size stays within capacity"},
+  {id:"free",title:"Free space stays at zero",subject:"Queue.remaining",condition:"after rejection",guarantee:"free space stays at zero"},
+  {id:"safe",title:"Capacity invariant",subject:"Queue.invariant",condition:"after mutation",guarantee:"capacity is respected"},
+]
+const dependencies = [
+  {prerequisite:"full",dependent:"preserve"}, {prerequisite:"reject",dependent:"preserve"},
+  {prerequisite:"preserve",dependent:"size"}, {prerequisite:"preserve",dependent:"free"},
+  {prerequisite:"size",dependent:"safe"}, {prerequisite:"free",dependent:"safe"},
+]
+const graph = {source:"recording",name:"Prerecorded synthetic queue",dependencies:[],observation_claim:"draft-claim",sizes:[1,2,1],
+  example:{focus:"preserve",claims:subjects,dependencies}}
+type Recording = typeof recorded
+async function serve(page:Page, mutate:(responses:Recording)=>void = ()=>{}, delayEvidence?:()=>Promise<void>) {
+  const responses:Recording = structuredClone(recorded)
+  responses.get_guarantees.data.explorer = structuredClone(graph)
+  mutate(responses)
+  const operations:string[] = []
+  const outside:string[] = []
+  await page.route("**/*", async route=>{
+    const url = new URL(route.request().url())
+    if (url.origin !== origin) { outside.push(url.origin); return route.abort() }
+    if (url.pathname !== "/review") {
+      const asset = url.pathname === "/" ? "index.html" : url.pathname.slice(1)
+      return route.fulfill({path:resolve("public",asset)})
+    }
+    expect(route.request().headers()["x-session"]).toBe(secret)
+    const req=route.request().postDataJSON()
+    operations.push(req.operation)
+    if (req.operation === "get_evidence" && delayEvidence) await delayEvidence()
+    const response=responses[req.operation]
+    if (!response) return route.fulfill({status:409})
+    return route.fulfill({json:response})
+  })
+  await page.goto(origin+"/#"+secret)
+  return {responses,operations,outside}
+}
+
+// The queue recording has one claim. Evidence nodes cannot be presented as
+// dependencies, and the comparison belongs to its own verified revision.
+test("recorded queue opens on the repair and retains the earlier mismatch",async({page})=>{
+  await page.setViewportSize({width:1229,height:800}) // 1536px MacBook viewport at 125%
+  const {operations,outside}=await serve(page)
+  await expect(page.getByText(/Prerecorded synthetic queue/).first()).toBeVisible()
+  await expect(page.getByText("Observation from an unapproved draft").first()).toBeVisible()
+  await expect(page.getByText(/repaired/i).first()).toBeVisible()
+  await expect(page.getByText(/expected 1/i).first()).toBeVisible()
+  await expect(page.getByText(/observed 2|saw 2/i).first()).toBeVisible()
+  await expect(page.getByText(/unapproved/i).first()).toBeVisible()
+  await expect(page.getByRole("button",{name:/Rejection preserves size/})).toHaveCount(1)
+  await expect(page.getByRole("button",{name:/Show more (prerequisites|dependents)/})).toHaveCount(0)
+  await page.getByRole("button",{name:/Change.*ba1d610/i}).click()
+  await expect(page.getByText(/ba1d610/).first()).toBeVisible()
+  await expect(page.getByText(/269f0b2/).first()).toBeVisible()
+  await expect(page.getByText(/expected 1/i).first()).toBeVisible()
+  await expect(page.getByText(/observed 2|saw 2/i).first()).toBeVisible()
+  await expect(page.getByText(/evidence.*(unavailable|current revision)|current.*evidence/i).first()).toBeVisible()
+  await expect(page.locator("form")).toHaveCount(0)
+  expect(operations.every(o=>["get_guarantees","get_evidence","change_impact","replay_history"].includes(o))).toBe(true)
+  expect(outside).toEqual([])
+  expect(page.url()).toBe(origin+"/")
+  expect((await new AxeBuilder({page}).analyze()).violations.map(v=>({id:v.id,nodes:v.nodes.map(n=>({html:n.html, failure:n.failureSummary}))}))).toEqual([])
+})
+
+test("the illustrative graph preserves direct relationships and contains no execution results",async({page})=>{
+  const {operations}=await serve(page)
+  await page.getByLabel("Example").selectOption({label:"Illustrative network"})
+  await expect(page.getByText(/illustrat/i).first()).toBeVisible()
+  await expect(page.getByRole("button",{name:/Rejection preserves size/})).toBeVisible()
+  await expect(page.getByText(/not run/i).first()).toBeVisible()
+  await expect(page.getByText(/unapproved/i).first()).toBeVisible()
+  await expect(page.getByText(/expected 1/i)).toHaveCount(0)
+  await page.getByRole("button",{name:"List",exact:true}).click()
+  await expect(page.getByText("At capacity means full").first()).toBeVisible()
+  await expect(page.getByText("Size stays within capacity").first()).toBeVisible()
+  await expect(page.getByText("Free space stays at zero").first()).toBeVisible()
+  const selectedRow = page.getByRole("listitem").filter({has:page.getByRole("button",{name:/Rejection preserves size/})})
+  await expect(selectedRow).toContainText("Prerequisites: At capacity means full, Full queues reject new items")
+  await expect(selectedRow).toContainText("Size stays within capacity")
+  await expect(selectedRow).toContainText("Free space stays at zero")
+  await expect(selectedRow).not.toContainText("Capacity invariant")
+  await page.getByRole("button",{name:"Graph",exact:true}).click()
+  await page.getByRole("button",{name:"Show more dependents (1 hidden)"}).click()
+  await expect(page.getByRole("button",{name:/Capacity invariant/})).toHaveCount(1)
+  await page.getByRole("button",{name:/Size stays within capacity/}).press("Enter")
+  await expect(page.getByText("Size stays within capacity").first()).toBeVisible()
+  await page.getByRole("button",{name:"Focus on selected claim"}).click()
+  await page.keyboard.press("Escape")
+  await expect(page.getByRole("button",{name:/Rejection preserves size/})).toBeVisible()
+  expect(operations.filter(o=>o==="get_guarantees")).toHaveLength(1)
+})
+
+test("missing relationship information and held history remain unavailable",async({page})=>{
+  await serve(page, responses=>{
+    responses.get_guarantees.data.explorer.dependencies = null
+    responses.get_guarantees.data.observation_history_held = true
+    delete responses.get_guarantees.data.observation_history
+  })
+  await expect(page.getByText(/(lineage|relationships|dependencies).*(unavailable|unknown)/i).first()).toBeVisible()
+  await expect(page.getByText(/(history|observation).*(unavailable|incomplete)/i).first()).toBeVisible()
+  await expect(page.getByText(/repaired/i)).toHaveCount(0)
+  await expect(page.getByText(/zero (dependencies|dependents)/i)).toHaveCount(0)
+})
+
+test("preview is keyboard accessible on a narrow window without external requests",async({page})=>{
+  await page.setViewportSize({width:375,height:700})
+  await page.emulateMedia({reducedMotion:"reduce"})
+  const {outside}=await serve(page)
+  await page.getByRole("button",{name:"Find a claim"}).press("Enter")
+  const search=page.getByRole("textbox",{name:/search|find/i})
+  await expect(search).toBeFocused()
+  await search.fill("WaitingQueue.enqueue")
+  await expect(page.getByText(/WaitingQueue.enqueue/).first()).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(page.getByRole("button",{name:"Find a claim"})).toBeFocused()
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(375)
+  expect(outside).toEqual([])
+  expect((await new AxeBuilder({page}).analyze()).violations.map(v=>({id:v.id,nodes:v.nodes.map(n=>({html:n.html, failure:n.failureSummary}))}))).toEqual([])
+  await expect(page.locator("form")).toHaveCount(0)
+})
+
+test("evidence with a different revision or network is not shown as the selected claim",async({page})=>{
+  await serve(page, responses=>{
+    responses.get_evidence.network="f".repeat(64)
+    responses.get_evidence.data.claim.sentence="STALE DETAIL MUST NOT APPEAR"
+  })
+  await page.getByRole("button",{name:"Evidence",exact:true}).last().click()
+  await expect(page.getByText(/(evidence|detail).*(unavailable|changed|stale)/i).first()).toBeVisible()
+  await expect(page.getByText("STALE DETAIL MUST NOT APPEAR")).toHaveCount(0)
+})
+
+test("stored projects never offer the illustrative example switcher",async({page})=>{
+  await serve(page, responses=>{
+    responses.get_guarantees.data.explorer.source="stored"
+    responses.get_guarantees.data.explorer.name="local-project"
+    delete responses.get_guarantees.data.explorer.example
+    delete responses.get_guarantees.data.explorer.sizes
+  })
+  await expect(page.getByText(/stored project/i).first()).toBeVisible()
+  await expect(page.getByLabel("Example")).toHaveCount(0)
+  await expect(page.getByText(/local-project/i).first()).toBeVisible()
+})
+
+// An in-flight response from the recorded review cannot overwrite a new example.
+test("switching examples discards a late evidence response",async({page})=>{
+  let release!:()=>void
+  const delayed=new Promise<void>(resolve=>{release=resolve})
+  const evidenceStarted=page.waitForRequest(r=>r.url().endsWith("/review") && r.postDataJSON()?.operation==="get_evidence")
+  await serve(page, responses=>{responses.get_evidence.data.claim.sentence="OLD EVIDENCE MUST NOT APPEAR"},()=>delayed)
+  await evidenceStarted
+  await page.getByLabel("Example").selectOption({label:"Illustrative network"})
+  release()
+  await expect(page.getByText(/no execution/i).first()).toBeVisible()
+  await page.getByRole("button",{name:"Evidence",exact:true}).last().click()
+  await expect(page.getByText(/no execution evidence/i)).toBeVisible()
+  await expect(page.getByText("OLD EVIDENCE MUST NOT APPEAR")).toHaveCount(0)
+})
+
+test("a longer comparable history summarizes the last change and can inspect earlier observations",async({page})=>{
+  await serve(page, responses=>{
+    const data=responses.get_guarantees.data
+    const [a,b,c]=data.observation_history
+    const repeated=(source:any,revision:string,network:string,comparison:string)=>{
+      const row=structuredClone(source)
+      row.revision=revision
+      row.network=network
+      row.observation.comparison=comparison
+      return row
+    }
+    data.observation_history=[
+      repeated(a,"1".repeat(40),"1".repeat(64),"baseline"),
+      repeated(b,"2".repeat(40),"2".repeat(64),"changed"),
+      repeated(c,"3".repeat(40),"3".repeat(64),"repaired"),
+      repeated(c,"4".repeat(40),"4".repeat(64),"unchanged"),
+      repeated(c,responses.get_guarantees.revision,responses.get_guarantees.network,"unchanged"),
+    ]
+    data.explorer.sizes=[1,2,1,1,1]
+  })
+  const inspector=page.getByRole("region",{name:"Inspector"})
+  await expect(inspector.getByText(/repaired/i).first()).toBeVisible()
+  await expect(inspector.getByText(/expected 1/i).first()).toBeVisible()
+  await expect(inspector.getByText(/observed 2|saw 2/i).first()).toBeVisible()
+  await page.getByLabel("All observations").selectOption("2")
+  await expect(inspector.getByText(/3333333/).first()).toBeVisible()
+  await expect(page.getByText(/269f0b2/).first()).toBeVisible()
+  await expect(page.getByText(/evidence.*unavailable.*earlier revision/i).first()).toBeVisible()
+})
+
+// A current pass must not turn into a repair when the failed predecessor is absent.
+test("a missing failed predecessor cannot be shown as a repair",async({page})=>{
+  await serve(page, responses=>{
+    const data=responses.get_guarantees.data
+    data.observation_history.splice(1,1)
+    data.explorer.sizes=[1,1]
+  })
+  await expect(page.getByText(/(history|observation).*(unavailable|incomplete)/i).first()).toBeVisible()
+  await expect(page.getByText(/repaired/i)).toHaveCount(0)
+  await expect(page.getByText(/expected 1/i)).toHaveCount(0)
+})
+
+for (const corruption of ["witness", "control"] as const) {
+  test(`a broken ${corruption} cannot support the recorded repair`,async({page})=>{
+    await serve(page, responses=>{
+      const failure=responses.get_guarantees.data.observation_history[1].observation
+      if (corruption==="witness") failure.witness_reached=false
+      else failure.control_outcome="passed"
+    })
+    await expect(page.getByText(/(history|observation).*(unavailable|incomplete)/i).first()).toBeVisible()
+    await expect(page.getByText(/repaired/i)).toHaveCount(0)
+  })
+}
+
+test("view changes reuse the pinned review and selected claim evidence",async({page})=>{
+  const {operations}=await serve(page)
+  await expect(page.getByRole("button",{name:/Rejection preserves size/})).toBeVisible()
+  await page.getByRole("button",{name:"Changes",exact:true}).click()
+  await page.getByRole("button",{name:"List",exact:true}).click()
+  await page.getByRole("button",{name:"Graph",exact:true}).click()
+  await page.getByRole("button",{name:"Evidence",exact:true}).first().click()
+  await page.getByRole("button",{name:/Rejection preserves size/}).click()
+  await expect(page.getByText(/repaired/i).first()).toBeVisible()
+  expect(operations.filter(o=>o==="get_guarantees")).toHaveLength(1)
+  expect(operations.filter(o=>o==="get_evidence")).toHaveLength(1)
+})
+
+test("a claim selected from List remains visible and selected when returning to Graph",async({page})=>{
+  await serve(page)
+  await page.getByLabel("Example").selectOption({label:"Illustrative network"})
+  await page.getByRole("button",{name:"List",exact:true}).click()
+  await page.getByRole("button",{name:/Capacity invariant/}).click()
+  await page.getByRole("button",{name:"Graph",exact:true}).click()
+  const selected=page.getByRole("button",{name:/Capacity invariant/})
+  await expect(selected).toBeVisible()
+  await expect(selected).toHaveAttribute("aria-current","true")
+})
+
+test("an earlier observation shows its own subject when a changed draft makes the latest revision incomparable",async({page})=>{
+  await serve(page,responses=>{
+    const data=responses.get_guarantees.data
+    data.explorer.source="stored"
+    delete data.explorer.example
+    delete data.explorer.sizes
+    for (const row of data.observation_history.slice(0,2)) {
+      row.observation.subject="legacy.Queue.push"
+      row.observation.condition="legacy queue is full"
+      row.observation.guarantee="legacy enqueue has no side effect"
+      row.observation.draft_sha256="d".repeat(64)
+    }
+    data.observation_history[2].observation.comparison="incomparable"
+  })
+  await page.getByRole("button",{name:/Earlier.*ba1d610/i}).click()
+  const inspector=page.getByRole("region",{name:"Inspector"})
+  await expect(inspector.getByText("legacy.Queue.push")).toBeVisible()
+  await expect(inspector.getByText(/legacy queue is full/)).toBeVisible()
+  await expect(inspector.getByText(/legacy enqueue has no side effect/).first()).toBeVisible()
+  await expect(inspector.getByText("waiting_queue.WaitingQueue.enqueue")).toHaveCount(0)
+  await expect(page.getByText(/Graph 269f0b2/)).toBeVisible()
+})
+
+test("an incomplete current observation keeps raw control and witness flags unverified",async({page})=>{
+  await serve(page,responses=>{
+    const observation=responses.get_guarantees.data.observation_history[2].observation
+    observation.outcome="incomplete"
+    observation.comparison="incomparable"
+    // The underlying receipt still contains these raw flags.
+    observation.control_outcome="failed"
+    observation.witness_reached=true
+  })
+  await expect(page.getByRole("button",{name:/Rejection preserves size/})).toContainText(/incomplete/i)
+  await page.getByRole("button",{name:"Evidence",exact:true}).last().click()
+  await expect(page.getByText("Control and witness are unverified.")).toBeVisible()
+  await expect(page.getByText("Negative control failed as expected.")).toHaveCount(0)
+  await expect(page.getByText("Witness reached the target.")).toHaveCount(0)
+})
+
+test("the laptop header and comparison fit together at compact desktop widths",async({page})=>{
+  await serve(page)
+  await expect(page.locator(".gx-node")).toHaveCount(4)
+  for (const width of [1210,1152,1080]) {
+    await page.setViewportSize({width,height:650})
+    const layout=await page.evaluate(()=>{
+      const height=(s:string)=>document.querySelector(s)!.getBoundingClientRect().height
+      return {
+        brand:document.querySelector(".ex .brand")!.scrollHeight,
+        refresh:height(".ex-refresh"),
+        comparison:document.querySelector(".ex-history table")!.getBoundingClientRect().bottom,
+        width:document.documentElement.scrollWidth
+      }
+    })
+    expect(layout.brand).toBeLessThan(36)
+    expect(layout.refresh).toBeLessThan(40)
+    expect(layout.comparison).toBeLessThanOrEqual(650)
+    expect(layout.width).toBeLessThanOrEqual(width)
+  }
+})
+
+// Multiple independent drafts share the revision and test run, but retain
+// their own observation history and evidence. No dependency edges are added.
+async function serveIndependentClaims(page:Page, corrupt = false, manyTests = false, edit?:(summary:any,details:any)=>void) {
+  const responses:Recording = structuredClone(recorded)
+  const summary = responses.get_guarantees.data
+  const originalClaim = summary.claims["draft-claim"]
+  const originalHistory = summary.observation_history
+  const originalOnboarding = summary.onboarding
+  const originalEvidence = responses.get_evidence
+  const details:Record<string,any> = {}
+  const claims:Record<string,any> = {}
+  const histories:Record<string,any> = {}
+  const onboarding:Record<string,any> = {}
+  for (const n of [1,2]) {
+    const id=`draft-${n}-claim`
+    const subject=`example.Queue.behavior${n}`
+    const condition=`condition ${n}`
+    const guarantee=`Guarantee ${n}`
+    const rename=(value:any)=>JSON.parse(JSON.stringify(value).replaceAll('draft-',`draft-${n}-`))
+    const claim=rename(originalClaim)
+    Object.assign(claim,{id,subject,statement:{subject,condition,guarantee}})
+    const rows=structuredClone(originalHistory)
+    for (const row of rows) Object.assign(row.observation,{subject,condition,guarantee,draft_sha256:String(n).repeat(64)})
+    if (n===2) for (const [i,row] of rows.entries()) {
+      row.observation.outcome="passed"
+      row.observation.difference=null
+      row.observation.comparison=i===0?"baseline":"unchanged"
+      row.observation.log_sha256=String(n+2).repeat(64)
+    }
+    if (manyTests) for (const row of rows) row.observation.tests=Array.from({length:145},(_,i)=>({id:`tests/test_case.py::test_value[${i}]`,outcome:"passed"}))
+    const receipt=structuredClone(originalOnboarding.receipt)
+    receipt.evidence_sha256=rows.at(-1).observation.log_sha256
+    const evidence=rename(originalEvidence)
+    evidence.data.claim=claim
+    evidence.data.records[id]=claim
+    evidence.data.records[`source-${n}`]={type:"source",id:`source-${n}`,revision:responses.get_guarantees.revision,path:`tests/test_${n}.py`,lines:{start:3,end:9}}
+    evidence.data.cited_text[`source-${n}`]="Test source"
+    evidence.data.records[`draft-${n}-result`].log_digest=corrupt && n===2 ? "f".repeat(64) : receipt.evidence_sha256
+    claims[id]=claim
+    histories[id]=rows
+    onboarding[id]={draft_sha256:String(n).repeat(64),receipt,title:`Guarantee ${n}`,limits:`Sampled condition ${n}`}
+    details[id]=evidence
+  }
+  summary.claims=claims
+  summary.explorer={source:"stored",name:"local-project",dependencies:[],observation_claim:null}
+  summary.observation_histories=histories
+  delete summary.observation_history
+  summary.onboarding={claims:onboarding,existing_tests:originalOnboarding.existing_tests,collection:"Default test discovery may exclude configured paths."}
+  edit?.(summary,details)
+  const operations:string[]=[]
+  await page.route("**/*",async route=>{
+    const url=new URL(route.request().url())
+    if(url.origin!==origin) return route.abort()
+    if(url.pathname!=="/review") return route.fulfill({path:resolve("public",url.pathname==="/"?"index.html":url.pathname.slice(1))})
+    const req=route.request().postDataJSON()
+    operations.push(req.operation+(req.claim?":"+req.claim:""))
+    const response=req.operation==="get_evidence"?details[req.claim]:responses[req.operation]
+    if(!response) return route.fulfill({status:409})
+    return route.fulfill({json:response})
+  })
+  await page.goto(origin+"/#"+secret)
+  return {summary,operations}
+}
+
+test("independent stored claims are discoverable with their own histories and evidence",async({page})=>{
+  await page.setViewportSize({width:1210,height:650})
+  const {operations}=await serveIndependentClaims(page)
+  await expect(page.getByRole("button",{name:"List",exact:true})).toHaveAttribute("aria-pressed","true")
+  await expect(page.getByRole("button",{name:"Claim: Guarantee 1"})).toBeVisible()
+  await page.getByRole("button",{name:"Claim: Guarantee 2"}).click()
+  const inspector=page.getByRole("region",{name:"Inspector"})
+  await expect(inspector.getByRole("heading",{name:"Guarantee 2"})).toBeVisible()
+  await expect(inspector.getByText("example.Queue.behavior2")).toBeVisible()
+  await expect(inspector.getByText("condition 2. Guarantee 2.")).toBeVisible()
+  await expect(page.getByText("No recorded claim dependencies.")).toBeVisible()
+  await expect(inspector.getByText(/unchanged/i)).toBeVisible()
+  await expect(inspector.getByText(/expected 1/i)).toHaveCount(0)
+  await inspector.getByRole("button",{name:"Evidence",exact:true}).click()
+  await expect(inspector.getByText(/Check steps/)).toBeVisible()
+  await expect(inspector.getByText("Source · tests/test_2.py:3–9")).toBeVisible()
+  await expect(inspector.getByText(/Evidence identifiers/)).toBeVisible()
+  expect(operations.filter(o=>o==="get_evidence:draft-2-claim")).toHaveLength(1)
+  await page.getByRole("button",{name:"Claim: Guarantee 1"}).click()
+  await expect(inspector.getByText(/expected 1/i)).toBeVisible()
+  await expect(page.getByLabel("Example")).toHaveCount(0)
+  expect((await new AxeBuilder({page}).analyze()).violations).toEqual([])
+})
+
+test("a different claim's evidence cannot be accepted as the selected result",async({page})=>{
+  await serveIndependentClaims(page,true)
+  await page.getByRole("button",{name:"Claim: Guarantee 2"}).click()
+  const inspector=page.getByRole("region",{name:"Inspector"})
+  await inspector.getByRole("button",{name:"Evidence",exact:true}).click()
+  await expect(inspector.getByText(/Evidence unavailable/)).toBeVisible()
+  await expect(inspector.getByText(/Check steps/)).toHaveCount(0)
+})
+
+
+test("a large native suite is summarized and its cases remain inspectable",async({page})=>{
+  await serveIndependentClaims(page,false,true)
+  const inspector=page.getByRole("region",{name:"Inspector"})
+  await expect(inspector.getByText("Sampled condition 1")).toBeVisible()
+  await inspector.getByRole("button",{name:"Evidence",exact:true}).click()
+  await expect(inspector.getByText("Default test discovery may exclude configured paths.")).toBeVisible()
+  await inspector.getByText("145 tests · 145 passed · 0 failed · 0 incomplete").click()
+  await expect(inspector.getByText("Pass · tests/test_case.py::test_value[144]")).toBeVisible()
+})
+
+test("the independent claim list remains usable with a keyboard in the narrow drawer",async({page})=>{
+  await page.setViewportSize({width:375,height:700})
+  await page.emulateMedia({reducedMotion:"reduce"})
+  await serveIndependentClaims(page)
+  await page.getByRole("button",{name:"Claim: Guarantee 2"}).press("Enter")
+  const drawer=page.getByRole("dialog",{name:"Claim inspector"})
+  await expect(drawer.getByRole("heading",{name:"Guarantee 2"})).toBeVisible()
+  await drawer.getByRole("button",{name:"Close"}).press("Enter")
+  await expect(drawer).not.toBeVisible()
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(375)
+})
+
+
+test("resizing the independent claim list keeps content within the narrow viewport",async({page})=>{
+  await page.setViewportSize({width:1210,height:650})
+  await serveIndependentClaims(page)
+  await page.setViewportSize({width:390,height:700})
+  await expect.poll(()=>page.locator(".gx-viewport").evaluate(e=>e.scrollWidth-e.clientWidth)).toBeLessThanOrEqual(1)
+  const buttons=await page.locator(".ex-find,.ex-refresh").evaluateAll(nodes=>nodes.map(n=>n.getBoundingClientRect().top))
+  expect(buttons[0]).toEqual(buttons[1])
+})
+
+
+test("a current mismatch takes initial focus over an unchanged first claim",async({page})=>{
+  await serveIndependentClaims(page,false,false,(summary,details)=>{
+    const first=summary.observation_histories["draft-1-claim"]
+    const second=summary.observation_histories["draft-2-claim"]
+    for (const [i,row] of first.entries()) { row.observation.comparison=i===0?"baseline":"unchanged"; row.observation.outcome="passed"; row.observation.difference=null }
+    const last=second.at(-1).observation
+    last.outcome="failed";last.comparison="changed";last.difference={expected:"1",observed:"2"}
+    details["draft-2-claim"].data.records["draft-2-result"].outcome="failed"
+  })
+  await expect(page.getByRole("region",{name:"Inspector"}).getByRole("heading",{name:"Guarantee 2"})).toBeVisible()
+  await expect(page.getByRole("region",{name:"Inspector"}).getByText("Expected 1")).toBeVisible()
+})
+
+test("long valid draft text remains visible",async({page})=>{
+  const long="x".repeat(5000)
+  await serveIndependentClaims(page,false,false,(summary,details)=>{
+    const id="draft-1-claim"
+    summary.claims[id].statement.condition=long
+    for(const row of summary.observation_histories[id]) row.observation.condition=long
+    details[id].data.claim.statement.condition=long
+    details[id].data.records[id].statement.condition=long
+  })
+  const inspector=page.getByRole("region",{name:"Inspector"})
+  await expect(inspector.getByText(long,{exact:false})).toBeVisible()
+  await expect(inspector.getByText(/history is unavailable/i)).toHaveCount(0)
+})
+
+
+test("narrow drawer restores focus to the selected claim after evidence loads",async({page})=>{
+  await page.setViewportSize({width:390,height:700})
+  const {operations}=await serveIndependentClaims(page)
+  const claim=page.getByRole("button",{name:"Claim: Guarantee 2"})
+  await claim.focus()
+  await claim.press("Enter")
+  await expect.poll(()=>operations.includes("get_evidence:draft-2-claim")).toBe(true)
+  await page.getByRole("dialog",{name:"Claim inspector"}).getByRole("button",{name:"Evidence",exact:true}).click()
+  await expect(page.getByRole("dialog",{name:"Claim inspector"}).getByText(/Check steps/)).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(claim).toBeFocused()
+  await page.keyboard.press("Tab")
+  await expect(claim).not.toBeFocused()
+  expect(await page.evaluate(()=>document.activeElement?.tagName)).not.toBe("BODY")
+})

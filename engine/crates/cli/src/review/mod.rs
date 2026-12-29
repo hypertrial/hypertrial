@@ -2,6 +2,7 @@
 mod case_dirs;
 mod confirmation;
 mod dossier;
+mod explorer;
 mod graph;
 mod inbox;
 mod journal;
@@ -194,10 +195,39 @@ enum Operation {
 }
 
 fn handle(scope: &Scope, input: &[u8], owner: Option<&str>) -> Result<Value> {
+    dispatch(scope, input, owner, false)
+}
+
+pub(crate) fn preview_open(args: &[OsString]) -> Result<()> {
+    server::preview(Scope::parse(args)?)
+}
+
+pub(crate) fn recorded_open() -> Result<()> {
+    server::recorded()
+}
+
+pub(crate) fn preview_summary(args: &[OsString]) -> Result<Value> {
+    preview_read(&Scope::parse(args)?, br#"{"format":"hypertrial-review/1","operation":"get_guarantees","allow_held_feedback":true}"#)
+}
+
+fn preview_read(scope: &Scope, input: &[u8]) -> Result<Value> {
+    dispatch(scope, input, None, true)
+}
+
+fn dispatch(scope: &Scope, input: &[u8], owner: Option<&str>, preview: bool) -> Result<Value> {
     if input.len() > MAX_REQUEST as usize {
         return Err("request too large".into());
     }
     let req: Request = serde_json::from_slice(input)?;
+    // Restrict even operations that accept unauthenticated agent submissions.
+    if preview
+        && !matches!(
+            req.operation,
+            GetGuarantees | GetEvidence | ChangeImpact | ReplayHistory
+        )
+    {
+        return Err("the Python preview is read only".into());
+    }
     if req.proof_policy.is_some() != (req.operation == Operation::PlanProofs) {
         return Err("proof policy must accompany only plan_proofs".into());
     }
@@ -216,7 +246,7 @@ fn handle(scope: &Scope, input: &[u8], owner: Option<&str>) -> Result<Value> {
     // Hold the shared store lock until the response and any journal change are complete.
     let pin = scope.pinned()?;
     let (review, local) = scope.load_with(&pin, |review, network, snapshot| {
-        (req.operation == GetGuarantees).then(|| {
+        (!preview && req.operation == GetGuarantees).then(|| {
             local_findings::summary(scope, &pin, review, || {
                 inbox::PacketContext::from_verified(network, snapshot)
             })
@@ -295,11 +325,34 @@ fn handle(scope: &Scope, input: &[u8], owner: Option<&str>) -> Result<Value> {
             json!({"recorded":req.operation})
         }
     };
-    if req.operation == GetGuarantees {
-        if let Some(observation) = review.report.get("onboarding") {
-            // Historical observations of existing tests are separate from claim evidence.
-            data["onboarding"] = observation.clone();
+    if preview && req.operation == GetGuarantees {
+        data["explorer"] = explorer::stored(scope, &review);
+    }
+    if req.operation == GetGuarantees
+        && let Some(observation) = review.report.get("onboarding")
+    {
+        // Historical observations of existing tests are separate from claim evidence.
+        data["onboarding"] = observation.clone();
+        if preview {
+            let multi = observation.get("claims").is_some();
+            let history = if multi {
+                replay::observation_histories(scope, &pin)
+            } else {
+                replay::observation_history(scope, &pin)
+            };
+            match history {
+                Ok(items) if review.holds.iter().all(|hold| hold == "incomplete_update") => {
+                    data[if multi {
+                        "observation_histories"
+                    } else {
+                        "observation_history"
+                    }] = items
+                }
+                _ => data["observation_history_held"] = json!(true),
+            }
         }
+    }
+    if req.operation == GetGuarantees && !preview {
         // Unavailable local evidence must not obscure the rest of the review.
         match local.ok_or("missing local review")? {
             Ok((items, incomplete)) => {
@@ -367,9 +420,11 @@ fn handle(scope: &Scope, input: &[u8], owner: Option<&str>) -> Result<Value> {
     if let Some(c) = data.get_mut("claim") {
         annotate(c);
     }
-    Ok(
-        json!({"format":FORMAT,"target":scope.target,"revision":scope.revision,"network":scope.network,"operation":req.operation,"data":data,"holds":review.holds,"permitted_to_block":false,"ledger":log.entries,"log":log.digest,"owner_session":owner.is_some()}),
-    )
+    let mut response = json!({"format":FORMAT,"target":scope.target,"revision":scope.revision,"network":scope.network,"operation":req.operation,"data":data,"holds":review.holds,"permitted_to_block":false,"ledger":log.entries,"log":log.digest,"owner_session":owner.is_some()});
+    if preview {
+        response["preview"] = json!(true);
+    }
+    Ok(response)
 }
 
 // Do not contradict the timing hold with a current delivery credit from
@@ -469,6 +524,34 @@ fn annotate_approval(claim: &mut Value, recorded: bool, hold: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_refuses_submission_and_personal_actions_before_store_access() {
+        let scope = Scope::parse(&[
+            "api".into(),
+            "unavailable".into(),
+            "preview".into(),
+            "a".repeat(40).into(),
+            "a".repeat(64).into(),
+            "--repo".into(),
+            "unavailable".into(),
+        ])
+        .unwrap();
+        for operation in [
+            "propose_amendment",
+            "request_ruling",
+            "approve",
+            "fix",
+            "update_settings",
+        ] {
+            let input =
+                serde_json::to_vec(&json!({"format":FORMAT,"operation":operation})).unwrap();
+            assert_eq!(
+                preview_read(&scope, &input).unwrap_err().to_string(),
+                "the Python preview is read only"
+            );
+        }
+    }
 
     #[test]
     fn holds_suspend_approval_without_erasing_the_act() {

@@ -1,10 +1,12 @@
 # Hypertrial
 
+Try the [v2 Python developer preview](docs/python-preview.md) on Apple Silicon macOS. Run `make preview` in this checkout to inspect the prerecorded example without a VM or credentials. See the missed behavior, the repair and the evidence in one read-only view. The alpha covers cooperative Python projects. The [stable v2 requirements](docs/v2-acceptance.md) remain in force.
+
+## Frozen v1
+
 Hypertrial audits existing software. Agents draft a specification of what the code should do, a human approves it in Duke, and the agents then check the pinned code against it and report supported bugs and gaps. The design is in [`docs/design.md`](docs/design.md).
 
-This describes v1, which is frozen. v2, a Rust engine that keeps a living, checked specification, is being built under `engine/` to [`docs/v2-plan.md`](docs/v2-plan.md). It is not usable yet.
-
-Run `make dev` to open the local [Hypertrial app](duke/README.md) on macOS. Add a Git repository, choose a commit and scope, and check the spending, time and round limits before starting. Starting an audit or approving its specification can run tools and use model credit.
+Run `make dev` to open the v1 [Hypertrial app](duke/README.md) on macOS. Add a Git repository, choose a commit and scope, and check the spending, time and round limits before starting. Starting an audit or approving its specification can run tools and use model credit.
 
 The [review workspace](docs/review-workspace.md) lets you inspect claims, pinned source and recorded evidence, publish a report and compare published audits. Inspection does not run checks or call a model. Choose Classic in Settings to switch presentations.
 
@@ -19,6 +21,7 @@ Run `make help` for this project's commands and prerequisites. The `build`, `for
 | --- | --- |
 | `make setup` | `make install`, then Duke's `pnpm install --frozen-lockfile` and Playwright Chromium (network) |
 | `make install` | `uv sync --locked`: creates or updates `.venv` |
+| `make preview` | Opens the read-only v2 example on a private `127.0.0.1` port for up to one hour. Requires Apple Silicon macOS, Command Line Tools and rustup. Builds the CLI in `engine/target/` and may download Rust and locked crates. No VM, setup or credentials. Stop with Ctrl-C. |
 | `make dev` / `make stop` | Starts or stops Duke for a private data folder (`DUKE_ROOT`, default `duke/.dev`) |
 | `make build` | `uv build --no-sources` (sdist and wheel in `dist/`), then Duke's web bundle, then `cargo build --locked` in `engine/` (`engine/target/`) |
 | `make format` / `make format-check` | `ruff format .` (edits source) / `ruff format --check .`; in `engine/`, `cargo fmt` (edits source) / `cargo fmt --check` |

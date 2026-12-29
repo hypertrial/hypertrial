@@ -1,0 +1,25 @@
+#!/bin/sh
+# Run from the repository root. Keep the listener in Make's foreground job.
+set -eu
+cd engine
+cargo=${CARGO:-cargo}
+set -- run --locked -p hypertrial-cli --bin hypertrial -- demo --open
+
+# Homebrew can expose rustup without its cargo proxy. Reuse an installed
+# stable toolchain only when it matches the version pinned by this checkout.
+if [ "$cargo" = cargo ] && ! command -v cargo >/dev/null 2>&1 && command -v rustup >/dev/null 2>&1; then
+    version=$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)
+    if [ -n "$version" ] && [ "$(rustup run stable rustc --version 2>/dev/null | cut -d ' ' -f 2)" = "$version" ]; then
+        bin=$(rustup which --toolchain stable cargo)
+    else
+        rustup run --install "$version" rustc --version >/dev/null
+        bin=$(rustup which --toolchain "$version" cargo)
+    fi
+    # Cargo itself resolves rustc via PATH when rustup proxies are absent.
+    export PATH="${bin%/*}:$PATH"
+fi
+command -v "$cargo" >/dev/null 2>&1 || {
+    echo 'cargo not found. Install Rust via rustup or set CARGO to a cargo executable.' >&2
+    exit 1
+}
+exec "$cargo" "$@"
