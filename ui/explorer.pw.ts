@@ -307,7 +307,7 @@ test("the laptop header and comparison fit together at compact desktop widths",a
 
 // Multiple independent drafts share the revision and test run, but retain
 // their own observation history and evidence. No dependency edges are added.
-async function serveIndependentClaims(page:Page, corrupt = false, manyTests = false) {
+async function serveIndependentClaims(page:Page, corrupt = false, manyTests = false, edit?:(summary:any,details:any)=>void) {
   const responses:Recording = structuredClone(recorded)
   const summary = responses.get_guarantees.data
   const originalClaim = summary.claims["draft-claim"]
@@ -353,6 +353,7 @@ async function serveIndependentClaims(page:Page, corrupt = false, manyTests = fa
   summary.observation_histories=histories
   delete summary.observation_history
   summary.onboarding={claims:onboarding,existing_tests:originalOnboarding.existing_tests,collection:"Default test discovery may exclude configured paths."}
+  edit?.(summary,details)
   const operations:string[]=[]
   await page.route("**/*",async route=>{
     const url=new URL(route.request().url())
@@ -432,4 +433,49 @@ test("resizing the independent claim list keeps content within the narrow viewpo
   await expect.poll(()=>page.locator(".gx-viewport").evaluate(e=>e.scrollWidth-e.clientWidth)).toBeLessThanOrEqual(1)
   const buttons=await page.locator(".ex-find,.ex-refresh").evaluateAll(nodes=>nodes.map(n=>n.getBoundingClientRect().top))
   expect(buttons[0]).toEqual(buttons[1])
+})
+
+
+test("a current mismatch takes initial focus over an unchanged first claim",async({page})=>{
+  await serveIndependentClaims(page,false,false,(summary,details)=>{
+    const first=summary.observation_histories["draft-1-claim"]
+    const second=summary.observation_histories["draft-2-claim"]
+    for (const [i,row] of first.entries()) { row.observation.comparison=i===0?"baseline":"unchanged"; row.observation.outcome="passed"; row.observation.difference=null }
+    const last=second.at(-1).observation
+    last.outcome="failed";last.comparison="changed";last.difference={expected:"1",observed:"2"}
+    details["draft-2-claim"].data.records["draft-2-result"].outcome="failed"
+  })
+  await expect(page.getByRole("region",{name:"Inspector"}).getByRole("heading",{name:"Guarantee 2"})).toBeVisible()
+  await expect(page.getByRole("region",{name:"Inspector"}).getByText("Expected 1")).toBeVisible()
+})
+
+test("long valid draft text remains visible",async({page})=>{
+  const long="x".repeat(5000)
+  await serveIndependentClaims(page,false,false,(summary,details)=>{
+    const id="draft-1-claim"
+    summary.claims[id].statement.condition=long
+    for(const row of summary.observation_histories[id]) row.observation.condition=long
+    details[id].data.claim.statement.condition=long
+    details[id].data.records[id].statement.condition=long
+  })
+  const inspector=page.getByRole("region",{name:"Inspector"})
+  await expect(inspector.getByText(long,{exact:false})).toBeVisible()
+  await expect(inspector.getByText(/history is unavailable/i)).toHaveCount(0)
+})
+
+
+test("narrow drawer restores focus to the selected claim after evidence loads",async({page})=>{
+  await page.setViewportSize({width:390,height:700})
+  const {operations}=await serveIndependentClaims(page)
+  const claim=page.getByRole("button",{name:"Claim: Guarantee 2"})
+  await claim.focus()
+  await claim.press("Enter")
+  await expect.poll(()=>operations.includes("get_evidence:draft-2-claim")).toBe(true)
+  await page.getByRole("dialog",{name:"Claim inspector"}).getByRole("button",{name:"Evidence",exact:true}).click()
+  await expect(page.getByRole("dialog",{name:"Claim inspector"}).getByText(/Check steps/)).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(claim).toBeFocused()
+  await page.keyboard.press("Tab")
+  await expect(claim).not.toBeFocused()
+  expect(await page.evaluate(()=>document.activeElement?.tagName)).not.toBe("BODY")
 })

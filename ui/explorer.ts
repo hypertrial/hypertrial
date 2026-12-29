@@ -321,8 +321,22 @@ export function explore(host:HTMLElement, view:View, history:ObservationEntry[]|
     if (narrow.matches) drawer.append(inspector)
     else workspace.append(inspector)
   }
-  function reveal() {
-    if (narrow.matches && !drawer.open) drawer.showModal()
+  let drawerClaim:string|undefined
+  let drawerOrigin:HTMLElement|null=null
+  drawer.addEventListener("close",()=>{
+    if (drawerClaim) {
+      const target=Array.from(canvas.querySelectorAll<HTMLElement>("[data-gx-focus]")).find(node=>node.dataset.gxFocus===drawerClaim)
+      target?.focus()
+    } else if (drawerOrigin?.isConnected) drawerOrigin.focus()
+    drawerClaim=undefined
+    drawerOrigin=null
+  })
+  function reveal(claim?:string) {
+    if (narrow.matches && !drawer.open) {
+      drawerClaim=claim
+      drawerOrigin=document.activeElement instanceof HTMLElement ? document.activeElement : null
+      drawer.showModal()
+    }
   }
 
   function start(illustration:boolean) {
@@ -330,7 +344,10 @@ export function explore(host:HTMLElement, view:View, history:ObservationEntry[]|
     const example = illustration && recording ? p.example : undefined
     const claims = example?.claims??real
     const links = dependencies(claims,example?example.dependencies:p.dependencies)
-    const focus = example?.focus??p.observation_claim??claims[0]!.id
+    const mismatch = claims.find(c=>histories.get(c.id)?.at(-1)?.observation.outcome==="failed")
+    const changed = claims.map(c=>({id:c.id,at:latestChange(histories.get(c.id)??[],(histories.get(c.id)?.length??0)-1)}))
+      .filter(c=>c.at>=0).sort((a,b)=>b.at-a.at)[0]
+    const focus = example?.focus??p.observation_claim??mismatch?.id??changed?.id??claims[0]!.id
     let selected = focus
     let mode:GraphInput["mode"] = !example && claims.length===1?"Evidence":"Claims"
     let list = !example && claims.length>1
@@ -346,7 +363,7 @@ export function explore(host:HTMLElement, view:View, history:ObservationEntry[]|
     const formatButtons = ["Graph","List"].map((m,i)=>button(m,()=>{list=i===1;draw()}))
     const group = el("div","","ex-segments")
     group.append(...formatButtons)
-    actions.replaceChildren(el("h1","Claim lineage"),...modeButtons,group,button("Inspect",reveal,"ex-show"))
+    actions.replaceChildren(el("h1","Claim lineage"),...modeButtons,group,button("Inspect",()=>reveal(),"ex-show"))
     const claimTab = button("Claim",()=>inspect(false))
     const evidenceTab = button("Evidence",()=>inspect(true))
     tabs.replaceChildren(claimTab,evidenceTab,button("Close",()=>drawer.close(),"ex-show"))
@@ -397,7 +414,7 @@ export function explore(host:HTMLElement, view:View, history:ObservationEntry[]|
       if (entry) info.append(el("p","Observation · "+short(entry.revision),"ex-rev"))
       if (!evidence) {
         const condition = behavior.condition.replace(/[.]$/,"")
-        const statement = condition+". "+behavior.guarantee
+        const statement = example ? "When "+condition+", "+behavior.guarantee : condition+". "+behavior.guarantee
         info.append(el("p",statement+(/[.?!]$/.test(statement)?"":"."),"ex-statement"))
         if (example) info.append(el("span","Unapproved · Not run","ex-badge"))
         else info.append(el("span","Observation from an unapproved draft","ex-badge"))
@@ -428,7 +445,7 @@ export function explore(host:HTMLElement, view:View, history:ObservationEntry[]|
       draw()
       historyView()
       inspect(false)
-      if (!initial) reveal()
+      if (!initial) reveal(id)
       if (example || !entries().length) return
       detail(id).then(d=>{
         if (ticket!==sequence) return

@@ -448,13 +448,14 @@ function previewHistory(view, rows = view.data.observation_history) {
     if (view.data.observation_history_held !== undefined || !Array.isArray(rows) || !rows.length || rows.length > 256)
         return null;
     const text = (value) => typeof value === "string" && value.length > 0 && value.length <= 4096;
+    const draftText = (value) => typeof value === "string" && value.length > 0 && new TextEncoder().encode(value).length <= 256 * 1024;
     const digest = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
     const valid = rows.every(value => {
         const entry = recordObject(value);
         const item = recordObject(entry.observation);
         const difference = item.difference === null ? null : recordObject(item.difference);
         return text(entry.revision) && text(entry.network) && item.label === "Observation from an unapproved draft" &&
-            text(item.subject) && text(item.condition) && text(item.guarantee) &&
+            text(item.subject) && draftText(item.condition) && draftText(item.guarantee) &&
             Array.isArray(item.tests) && item.tests.length > 0 && item.tests.length <= 4096 && item.tests.every((t) => {
             const test = recordObject(t);
             return text(test.id) && test.id.length <= 1024 && ["passed", "failed", "incomplete"].includes(recordText(test.outcome));
