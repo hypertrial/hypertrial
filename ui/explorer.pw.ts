@@ -290,10 +290,18 @@ test("an incomplete current observation keeps raw control and witness flags unve
 })
 
 test("the laptop header and comparison fit together at compact desktop widths",async({page})=>{
+  await page.setViewportSize({width:1512,height:812})
   await serve(page)
   await expect(page.locator(".gx-node")).toHaveCount(4)
   for (const width of [1210,1152,1080]) {
     await page.setViewportSize({width,height:650})
+    await expect.poll(()=>page.locator(".gx-host").evaluate(host=>{
+      const box=host.getBoundingClientRect()
+      return [...host.querySelectorAll(".gx-node")].every(node=>{
+        const card=node.getBoundingClientRect()
+        return card.left>=box.left-1 && card.right<=box.right+1
+      })
+    })).toBe(true)
     const layout=await page.evaluate(()=>{
       const height=(s:string)=>document.querySelector(s)!.getBoundingClientRect().height
       return {
@@ -442,6 +450,7 @@ test("resizing the independent claim list keeps content within the narrow viewpo
   await expect.poll(()=>page.locator(".gx-viewport").evaluate(e=>e.scrollWidth-e.clientWidth)).toBeLessThanOrEqual(1)
   const buttons=await page.locator(".ex-find,.ex-refresh").evaluateAll(nodes=>nodes.map(n=>n.getBoundingClientRect().top))
   expect(buttons[0]).toEqual(buttons[1])
+  await expect.poll(()=>page.locator(".ex-name").evaluate(n=>n.scrollWidth<=n.clientWidth)).toBe(true)
 })
 
 
