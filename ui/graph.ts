@@ -1,5 +1,5 @@
 /** Local, read-only claim graph. Edges come from the validated review. */
-export type GraphClaim = {id:string, title:string, subject:string, status:string, approval:string}
+export type GraphClaim = {id:string, title:string, subject:string, status:string, approval:string, comparison?:string}
 export interface GraphInput {
   claims:GraphClaim[]
   dependencies:{prerequisite:string,dependent:string}[] | null
@@ -13,7 +13,7 @@ export interface GraphInput {
   inspect:(recordId:string)=>void
 }
 type Edge = {from:string,to:string,label:string}
-type GraphNode = {id:string,title:string,subject:string,status:string,approval:string,kind:string,sourcePath?:string}
+type GraphNode = GraphClaim & {kind:string,sourcePath?:string}
 type Layered = {nodes:GraphNode[], edges:Edge[], levels:Map<string,number>, leftHidden:number, rightHidden:number}
 
 const ns = "http://www.w3.org/2000/svg"
@@ -41,11 +41,15 @@ function statusClass(status:string):string {
     ["failed","changed"].includes(value) ? "gx-fail" :
     ["incomplete","incomparable"].includes(value) ? "gx-held" : ""
 }
-function statusLabel(status:string,approval:string):HTMLElement {
+function statusLabel({status,approval,comparison}:GraphNode):HTMLElement {
   const label=element("span","",`gx-status ${statusClass(status)}`)
   if (status) label.append(element("span",status,"gx-outcome"))
   if (status && approval) label.append(document.createTextNode(" · "))
   if (approval) label.append(element("span",approval,"gx-approval"))
+  if (comparison) {
+    const text=comparison.charAt(0).toUpperCase()+comparison.slice(1)
+    label.append(" ",element("span",text,"gx-comparison "+statusClass(comparison)))
+  }
   return label
 }
 
@@ -133,7 +137,7 @@ function evidenceGraph(input:GraphInput):Layered {
   return {nodes,levels,edges:links.filter(e=>levels.has(e.from)&&levels.has(e.to)),leftHidden:0,rightHidden:0}
 }
 
-export function createGraph(host:HTMLElement):{update:(input:GraphInput)=>void, destroy:()=>void, back:()=>boolean} {
+export function createGraph(host:HTMLElement):{update:(input:GraphInput,reveal?:boolean)=>void, destroy:()=>void, back:()=>boolean} {
   let input:GraphInput | undefined
   let focus = "", leftDepth = 1, rightDepth = 1, zoom = 1, overview = true
   let stageWidth = 0, stageHeight = 0
@@ -240,10 +244,10 @@ export function createGraph(host:HTMLElement):{update:(input:GraphInput)=>void, 
       choose.dataset.gxFocus=node.id
       if (node.id===data.selected) choose.setAttribute("aria-current","true")
       const heading=element("div","","gx-list-heading")
-      heading.append(choose,element("span",node.sourcePath ?? node.subject,"gx-symbol"),statusLabel(node.status,node.approval))
+      heading.append(choose,element("span",node.sourcePath ?? node.subject,"gx-symbol"),statusLabel(node))
       if (data.mode==="Changes" && data.dependencies && node.status.toLowerCase()!=="not run") {
         const edges=data.dependencies.map(edge=>({from:edge.prerequisite,to:edge.dependent,label:"depends on"}))
-        if (data.claims.some(claim=>claim.status.toLowerCase()==="changed" && claim.id!==node.id && distances(claim.id,edges,false).has(node.id))) {
+        if (data.claims.some(claim=>claim.comparison==="changed" && claim.id!==node.id && distances(claim.id,edges,false).has(node.id))) {
           heading.append(element("span","May need recheck","gx-recheck-label"))
         }
       }
@@ -278,6 +282,7 @@ export function createGraph(host:HTMLElement):{update:(input:GraphInput)=>void, 
     notice.classList.toggle("gx-notice-unavailable",data.dependencies===null)
     const graph=evidence ? evidenceGraph(data) : data.list || overview ? overviewGraph(data) : claimsGraph(data,focus,leftDepth,rightDepth)
     const active=document.activeElement instanceof HTMLElement ? document.activeElement.getAttribute("data-gx-focus") : null
+    const expanding=stage.querySelector<HTMLElement>(".gx-expand:focus")?.dataset.side
     viewport.classList.toggle("gx-list-view",data.list)
     if (data.list) {
       renderList(graph,evidence)
@@ -299,7 +304,10 @@ export function createGraph(host:HTMLElement):{update:(input:GraphInput)=>void, 
     const columns=independent ? Math.max(1,Math.min(graph.nodes.length,Math.ceil(Math.sqrt(graph.nodes.length*1.5)),Math.floor((viewport.clientWidth-independentInset*2+independentGap)/(independentWidth+independentGap)))) : 0
     const rows=independent ? Math.ceil(graph.nodes.length/columns) : Math.max(1,...[...groups.values()].map(nodes=>nodes.length))
     // The recording has four sequential evidence cards. Keep them readable at laptop widths.
-    const width=evidence ? 156 : independent ? independentWidth : linkedOverview ? 170 : cardWidth, gap=evidence ? 64 : linkedOverview ? 30 : columnGap, inset=evidence ? 16 : linkedOverview ? 10 : margin
+    const shortcuts=evidence ? [] : graph.edges.filter(e=>graph.levels.get(e.to)! - graph.levels.get(e.from)! !== 1)
+    const width=evidence ? 156 : independent ? independentWidth : linkedOverview ? 170 : cardWidth
+    const gap=evidence ? 64 : Math.max(linkedOverview ? 30 : columnGap,Math.min(80,20+shortcuts.length*8))
+    const inset=evidence ? 16 : linkedOverview ? 10 : margin
     const compactEvidence=evidence && rows>=4 && viewport.clientWidth>=580
     const denseEvidence=compactEvidence && rows>=5 && [...groups.values()].every(nodes=>nodes.length===1 || nodes.every(node=>node.kind==="source" || node.kind==="obligation"))
     const height=compactEvidence ? denseEvidence ? 52 : 76 : compact ? 90 : cardHeight
@@ -307,7 +315,6 @@ export function createGraph(host:HTMLElement):{update:(input:GraphInput)=>void, 
     const vertical=evidence && viewport.clientWidth<580
     stageWidth=independent ? columns*(width+independentGap)-independentGap+independentInset*2 : vertical ? rows*(width+gap)-gap+inset*2 : (maxLevel-minLevel+1)*(width+gap)-gap+inset*2
     stageHeight=independent ? rows*(height+independentGap)-independentGap+independentInset*2 : vertical ? (maxLevel-minLevel+1)*(height+48)-48+inset*2 : linkedOverview || compactEvidence ? rows*(height+verticalGap)-verticalGap+20 : Math.max(245,rows*(height+rowGap)-rowGap+margin*2+52)
-    stage.style.width=`${stageWidth}px`; stage.style.height=`${stageHeight}px`
     const locations = new Map<string,{x:number,y:number,height:number}>()
     for (const [level,nodes] of groups) nodes.forEach((node,index)=>{
       const nodeHeight=denseEvidence && nodes.length===1 ? 88 : height
@@ -316,6 +323,16 @@ export function createGraph(host:HTMLElement):{update:(input:GraphInput)=>void, 
       const y=independent ? independentInset+Math.floor(index/columns)*(height+independentGap) : vertical ? inset+(level-minLevel)*(height+48) : linkedOverview || compactEvidence ? 10+(stageHeight-20-space)/2+index*(nodeHeight+verticalGap) : 44+(stageHeight-60-space)/2+index*(height+verticalGap)
       locations.set(node.id,{x,y,height:nodeHeight})
     })
+    // A direct link can coexist with a longer path between the same claims.
+    // Route nonadjacent links below the cards, with space for each arrow.
+    const lanes=new Map<Edge,{bottom:number,leg:number,port:number}>()
+    for (const [index,edge] of shortcuts.entries()) {
+      const fraction=shortcuts.length===1 ? .5 : index/(shortcuts.length-1)
+      // Separate the vertical legs in each gutter and fan out shared endpoints.
+      lanes.set(edge,{bottom:stageHeight+6,leg:12+fraction*(gap/2-14),port:38-24*fraction})
+      stageHeight+=14
+    }
+    stage.style.width=`${stageWidth}px`; stage.style.height=`${stageHeight}px`
     const drawing=svg("svg")
     drawing.setAttribute("class","gx-edges")
     drawing.setAttribute("width",String(stageWidth));drawing.setAttribute("height",String(stageHeight))
@@ -329,9 +346,10 @@ export function createGraph(host:HTMLElement):{update:(input:GraphInput)=>void, 
       if (!a || !b) continue
       const x1=vertical ? a.x+width/2 : a.x+width, x2=vertical ? b.x+width/2 : b.x
       const y1=vertical ? a.y+a.height : a.y+a.height/2, y2=vertical ? b.y : b.y+b.height/2
-      // Same-layer and back edges use an orthogonal connector rather than implying an extra node.
+      const lane=lanes.get(edge)
       const path=svg("path")
-      const line=vertical ? `M ${x1} ${y1} C ${x1} ${(y1+y2)/2}, ${x2} ${(y1+y2)/2}, ${x2} ${y2}` :
+      const line=lane ? `M ${x1} ${y1+lane.port} h ${lane.leg} V ${lane.bottom} H ${x2-lane.leg} V ${y2+lane.port} H ${x2}` :
+        vertical ? `M ${x1} ${y1} C ${x1} ${(y1+y2)/2}, ${x2} ${(y1+y2)/2}, ${x2} ${y2}` :
         x2>x1 ? `M ${x1} ${y1} C ${(x1+x2)/2} ${y1}, ${(x1+x2)/2} ${y2}, ${x2} ${y2}` : `M ${x1} ${y1} L ${x1+14} ${y1} L ${x1+14} ${y2-12} L ${x2-14} ${y2-12} L ${x2-14} ${y2} L ${x2} ${y2}`
       path.setAttribute("d",line)
       path.setAttribute("fill","none");path.setAttribute("stroke","#718097");path.setAttribute("stroke-width","1.5");path.setAttribute("marker-end","url(#gx-arrow)")
@@ -357,7 +375,7 @@ export function createGraph(host:HTMLElement):{update:(input:GraphInput)=>void, 
       }
     }
     const fullEdges=(data.dependencies ?? []).map(e=>({from:e.prerequisite,to:e.dependent,label:"depends on"}))
-    const changed=data.mode==="Changes" ? data.claims.filter(c=>c.status.toLowerCase()==="changed") : []
+    const changed=data.mode==="Changes" ? data.claims.filter(c=>c.comparison==="changed") : []
     const rechecks=new Set(changed.flatMap(c=>[...distances(c.id,fullEdges,false).keys()].filter(id=>id!==c.id)))
     for (const node of graph.nodes) {
       const pos=locations.get(node.id)!
@@ -370,8 +388,8 @@ export function createGraph(host:HTMLElement):{update:(input:GraphInput)=>void, 
       if (node.sourcePath) choose.setAttribute("aria-label",choose.title)
       else choose.removeAttribute("aria-label")
       choose.className="gx-node"
-      if (compact || linkedOverview || compactEvidence) choose.classList.add("gx-compact")
-      const state=node.status.toLowerCase()
+      if (compact || linkedOverview || compactEvidence || node.comparison) choose.classList.add("gx-compact")
+      const state=node.comparison ?? node.status.toLowerCase()
       if (data.mode==="Changes" && ["changed","repaired","incomplete","incomparable"].includes(state)) choose.classList.add(`gx-${state}`)
       if (mark) choose.classList.add("gx-recheck")
       choose.dataset.gxFocus=node.id
@@ -380,25 +398,36 @@ export function createGraph(host:HTMLElement):{update:(input:GraphInput)=>void, 
       const symbol=element("span",shortSubject,"gx-symbol")
       symbol.title=node.sourcePath ?? node.subject
       const title=element("strong",node.title,"gx-title")
-      const status=statusLabel(node.status,node.approval)
+      const status=statusLabel(node)
       choose.append(title,document.createTextNode(" "),symbol,document.createTextNode(" "),status)
       if (mark) choose.append(document.createTextNode(" "),element("span",mark,"gx-recheck-label"))
       items.push(choose)
     }
-    if (!evidence && graph.leftHidden) {
-      const expand=button(`+ ${graph.leftHidden}`,()=>{leftDepth++;render();fit(true)},`Show more prerequisites (${graph.leftHidden} hidden)`)
-      expand.className="gx-expand gx-left";items.push(expand)
+    function expansion(side:"left"|"right", count:number) {
+      if (!count) return
+      const label=side==="left"?"prerequisites":"dependents"
+      const expand=button(`+ ${count}`,()=>{
+        if (side==="left") leftDepth++
+        else rightDepth++
+        render()
+        fit(true)
+        const next=stage.querySelector<HTMLElement>(".gx-"+side) ??
+          Array.from(stage.querySelectorAll<HTMLElement>(".gx-node")).find(card=>!graph.levels.has(card.dataset.gxFocus!))
+        next?.focus()
+      },`Show more ${label} (${count} hidden)`)
+      expand.className="gx-expand gx-"+side
+      expand.dataset.side=side
+      items.push(expand)
     }
-    if (!evidence && graph.rightHidden) {
-      const expand=button(`+ ${graph.rightHidden}`,()=>{rightDepth++;render();fit(true)},`Show more dependents (${graph.rightHidden} hidden)`)
-      expand.className="gx-expand gx-right";items.push(expand)
-    }
+    expansion("left",graph.leftHidden)
+    expansion("right",graph.rightHidden)
     stage.replaceChildren(...items)
     setZoom(zoom)
+    if (expanding) stage.querySelector<HTMLElement>(".gx-"+expanding)?.focus()
     if(active) for(const item of Array.from(stage.querySelectorAll<HTMLElement>("[data-gx-focus]"))) if(item.dataset.gxFocus===active) {item.focus();break}
   }
   return {
-    update(next) {
+    update(next,reveal=false) {
       const previous=input
       const initial=!previous
       const changedView=!!previous && (previous.mode!==next.mode || previous.list!==next.list)
@@ -418,8 +447,9 @@ export function createGraph(host:HTMLElement):{update:(input:GraphInput)=>void, 
       const firstEvidence=next.mode==="Evidence" && next.records!==null && !evidenceFitted
       if (firstEvidence) evidenceFitted=true
       render()
-      if (!next.list && (initial || changedView || firstEvidence)) requestAnimationFrame(()=>{if(!destroyed){fit(true);revealSelected()}})
-      else if (!next.list && selectedChanged) requestAnimationFrame(()=>{if(!destroyed)revealSelected()})
+      if (next.list && (changedView || reveal)) stage.querySelector('[aria-current="true"]')?.scrollIntoView({block:"nearest"})
+      else if (!next.list && (initial || changedView || firstEvidence)) requestAnimationFrame(()=>{if(!destroyed && !input?.list){fit(true);revealSelected()}})
+      else if (!next.list && reveal) requestAnimationFrame(()=>{if(!destroyed)revealSelected()})
     },
     destroy() {destroyed=true;observer.disconnect();host.replaceChildren();host.classList.remove("gx-host")},
     back() {
@@ -429,7 +459,7 @@ export function createGraph(host:HTMLElement):{update:(input:GraphInput)=>void, 
       if (input?.selected!==previous.selected) input?.select(previous.selected,true)
       render()
       if (!input?.list && input?.mode!=="Evidence") fit(true)
-      for (const item of Array.from(stage.querySelectorAll<HTMLElement>("[data-gx-focus]"))) if (item.dataset.gxFocus===previous.selected) {item.focus({preventScroll:true});break}
+      for (const item of Array.from(stage.querySelectorAll<HTMLElement>("[data-gx-focus]"))) if (item.dataset.gxFocus===previous.selected) {item.focus();break}
       return true
     },
   }

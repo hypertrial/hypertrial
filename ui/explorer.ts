@@ -501,14 +501,14 @@ export function explore(host:HTMLElement, view:View, history:ObservationEntry[]|
     function entries() {
       return !example ? histories.get(selected)??[] : []
     }
-    function draw() {
+    function draw(revealSelection=false) {
       modeButtons.forEach((b,i)=>b.setAttribute("aria-pressed",String(mode===modes[i])))
       formatButtons.forEach((b,i)=>b.setAttribute("aria-pressed",String(list===(i===1))))
       const nodes:GraphClaim[] = claims.map(c=>{
         const o = !example ? histories.get(c.id)?.at(-1)?.observation : undefined
-        const status = example?"Not run":!o?"Unavailable":o.outcome==="incomplete"?"Incomplete":
-          o.comparison==="baseline" || o.comparison==="unchanged"?title(o.outcome):title(o.comparison)
-        return {...c,status,approval:example?"Unapproved":"Draft"}
+        const status = example?"Not run":o?title(o.outcome):"Unavailable"
+        const comparison = o && !["baseline","unchanged"].includes(o.comparison) ? o.comparison : undefined
+        return {...c,status,comparison,approval:example?"Unapproved":"Draft"}
       })
       graph.update({claims:nodes,dependencies:links,selected,focus,mode,list,
         selectedOutcome:entries().at(-1)?.observation.outcome,records:data?.records??null,select,
@@ -518,7 +518,7 @@ export function explore(host:HTMLElement, view:View, history:ObservationEntry[]|
           // Open the drawer before trying to focus its selected record.
           reveal(id)
           inspect(true,id)
-        }})
+        }},revealSelection)
     }
     function historyView() {
       const history = entries()
@@ -585,7 +585,7 @@ export function explore(host:HTMLElement, view:View, history:ObservationEntry[]|
       error=false
       data=undefined
       const ticket=++sequence
-      draw()
+      draw(true)
       historyView()
       inspect(false)
       if (!keepClosed) reveal(id)

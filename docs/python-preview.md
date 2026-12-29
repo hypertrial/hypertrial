@@ -87,6 +87,8 @@ For several behaviors use a JSON file with `format` set to `hypertrial-drafts/1`
 
 The native test suite runs once per revision. Each claim has its own trace, negative control, witness and entry in `data.observation_histories`. Graph opens with all claims, including those without dependencies. The totals describe the current revision even when you inspect older evidence. Select a claim to see its history. Choose **Focus** to isolate its immediate neighbors, **Show all** to restore the overview, or **List** to browse the same claims as rows. No claim dependency is inferred from shared tests. To open the private link automatically on macOS, use `HYPERTRIAL_OPEN_BROWSER=1 hypertrial open`.
 
+**Incomparable** means the two revisions cannot be compared reliably. Graph and List still show whether the current check passed, failed or was incomplete.
+
 In **Evidence**, select a citation to read the excerpt or choose **List** to compare full file paths. For more than 12 recorded tests, expand the test summary and search by part of a test ID. Enter `passed`, `failed` or `incomplete` to filter by the recorded outcome. The totals stay fixed. Press Esc in the field to clear the filter.
 
 Run `hypertrial review` on a baseline, then each successive commit in first-parent order. **Only committed source is tested.** Uncommitted edits are excluded. Repeating a review reopens the existing evidence. History is held if observations are missing or the projection exceeds 256 revisions, 65,536 displayed test rows or 16 MiB of test records. Each claim contributes its own displayed rows. Use `review --stored` or `open` to read without execution. A fresh checkout has its own state.

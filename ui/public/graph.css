@@ -43,9 +43,10 @@
 .gx-column{position:absolute;top:12px;text-align:center;font-size:12px;font-weight:650;color:#536578;white-space:nowrap}
 .gx-node.gx-changed{border-color:#a22b12;background:#fff6f3}
 .gx-node.gx-incomplete,.gx-node.gx-incomparable{border-color:#bc7a22;background:#fffbf3}
-.gx-status.gx-pass{color:#006856}
-.gx-status.gx-fail{color:#a22b12}
-.gx-status.gx-held,.gx-recheck-label{color:#865400}
+.gx-node .gx-comparison{display:block;font-size:11px}
+.gx-pass{color:#006856}
+.gx-fail{color:#a22b12}
+.gx-held,.gx-recheck-label{color:#865400}
 .gx-recheck-label{font-size:11px;font-weight:600}
 @media(max-width:580px){
 .gx-viewport{min-height:0}

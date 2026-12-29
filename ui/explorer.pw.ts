@@ -830,3 +830,132 @@ test("same-named sources are distinguishable by accessible name in graph and lis
   await page.getByRole("button",{name:"List",exact:true}).click()
   for (const path of paths) await expect(canvas.getByRole("button",{name:new RegExp(path.replaceAll(".","\\."))})).toBeVisible()
 })
+
+test("incomparable observations retain their individual execution outcomes",async({page})=>{
+  await serveIndependentClaims(page,false,false,(summary,details)=>{
+    for (const n of [1,2]) {
+      const observation=summary.observation_histories[`draft-${n}-claim`].at(-1).observation
+      observation.comparison="incomparable"
+      observation.outcome=n===1?"passed":"failed"
+      observation.difference=n===1?null:{expected:"1",observed:"2"}
+      details[`draft-${n}-claim`].data.records[`draft-${n}-result`].outcome=observation.outcome
+    }
+  })
+  const canvas=page.getByRole("region",{name:/Claim graph/})
+  for (const [number,outcome] of [[1,"Passed"],[2,"Failed"]] as const) {
+    const card=canvas.getByRole("button",{name:new RegExp(`Guarantee ${number}`)})
+    await expect(card).toContainText(outcome)
+    await expect(card).toContainText("Incomparable")
+  }
+  await page.getByRole("button",{name:"List",exact:true}).click()
+  for (const [number,outcome] of [[1,"Passed"],[2,"Failed"]] as const) {
+    const row=canvas.getByRole("listitem").filter({has:page.getByRole("button",{name:`Claim: Guarantee ${number}`})})
+    await expect(row).toContainText(outcome)
+    await expect(row).toContainText("Incomparable")
+  }
+})
+
+test("keyboard expansion moves focus to the newly revealed claim in both directions",async({page})=>{
+  await serve(page,responses=>{
+    const example=responses.get_guarantees.data.explorer.example
+    example.claims=subjects.slice(0,5)
+    example.focus="preserve"
+    example.dependencies=[
+      {prerequisite:"full",dependent:"reject"}, {prerequisite:"reject",dependent:"preserve"},
+      {prerequisite:"preserve",dependent:"size"}, {prerequisite:"size",dependent:"free"},
+    ]
+  })
+  await page.getByLabel("Example").selectOption({label:"Illustrative network"})
+  await page.getByRole("button",{name:"Focus on selected claim"}).click()
+  for (const [side,title] of [["prerequisites","At capacity means full"],["dependents","Free space stays at zero"]] as const) {
+    const expand=page.getByRole("button",{name:`Show more ${side} (1 hidden)`})
+    await expand.focus()
+    const before=await expand.elementHandle()
+    await page.setViewportSize({width:side==="prerequisites"?1100:1220,height:720})
+    await expect.poll(()=>before.evaluate(b=>b.isConnected)).toBe(false)
+    await expect(expand).toBeFocused()
+    await page.keyboard.press("Enter")
+    await expect(page.getByRole("region",{name:/Claim graph/}).getByRole("button",{name:new RegExp(title)})).toBeFocused()
+  }
+})
+
+test("a direct dependency remains visible when another claim lies on a longer path",async({page})=>{
+  await serve(page,responses=>{
+    const example=responses.get_guarantees.data.explorer.example
+    example.claims=subjects.slice(0,3)
+    example.focus="reject"
+    example.dependencies=[
+      {prerequisite:"full",dependent:"reject"}, {prerequisite:"reject",dependent:"preserve"},
+      {prerequisite:"full",dependent:"preserve"},
+    ]
+  })
+  await page.getByLabel("Example").selectOption({label:"Illustrative network"})
+  const canvas=page.getByRole("region",{name:/Claim graph/})
+  async function expectDirectLinkVisible() {
+    const visible=await canvas.evaluate(region=>{
+      const cards=[...region.querySelectorAll<HTMLElement>(".gx-node")]
+      const a=cards.find(card=>card.textContent?.includes("At capacity means full"))!.getBoundingClientRect()
+      const b=cards.find(card=>card.textContent?.includes("Full queues reject new items"))!.getBoundingClientRect()
+      const c=cards.find(card=>card.textContent?.includes("Rejection preserves size"))!.getBoundingClientRect()
+      const paths=[...region.querySelectorAll<SVGPathElement>("path[marker-end]")]
+      return paths.some(path=>{
+        const matrix=path.getScreenCTM()
+        if (!matrix) return false
+        const point=(i:number)=>{const p=path.getPointAtLength(path.getTotalLength()*i);return new DOMPoint(p.x,p.y).matrixTransform(matrix)}
+        const first=point(0),last=point(1)
+        const onCard=(p:DOMPoint,card:DOMRect)=>p.x>=card.left-3 && p.x<=card.right+3 && p.y>=card.top-3 && p.y<=card.bottom+3
+        const startsAtA=onCard(first,a)
+        const endsAtC=onCard(last,c)
+        const intersectsB=Array.from({length:101},(_,i)=>point(i/100)).some(p=>p.x>b.left+1 && p.x<b.right-1 && p.y>b.top+1 && p.y<b.bottom-1)
+        return startsAtA && endsAtC && !intersectsB
+      })
+    })
+    expect(visible).toBe(true)
+  }
+  await expectDirectLinkVisible()
+  await page.getByRole("button",{name:"Focus on selected claim"}).click()
+  await expectDirectLinkVisible()
+})
+
+test("direct links across two chains use separate vertical segments and arrowheads",async({page})=>{
+  await serve(page,responses=>{
+    responses.get_guarantees.data.explorer.example.dependencies=[
+      {prerequisite:"full",dependent:"reject"},{prerequisite:"reject",dependent:"preserve"},
+      {prerequisite:"size",dependent:"free"},{prerequisite:"free",dependent:"safe"},
+      {prerequisite:"full",dependent:"preserve"},{prerequisite:"size",dependent:"safe"},
+      {prerequisite:"full",dependent:"safe"},
+    ]
+  })
+  await page.getByLabel("Example").selectOption({label:"Illustrative network"})
+  const routes=await page.locator("path[marker-end]").evaluateAll(paths=>
+    (paths as SVGPathElement[]).filter(p=>p.getBBox().width>170).map(p=>{
+      const end=p.getTotalLength()
+      return [p.getPointAtLength(30).x,p.getPointAtLength(end-30).x,p.getPointAtLength(end).y]
+    }))
+  expect(routes).toHaveLength(3)
+  for (const i of [0,1,2]) expect(new Set(routes.map(route=>route[i])).size).toBe(3)
+})
+
+test("list search and focus restoration bring the selected row into view",async({page})=>{
+  await page.setViewportSize({width:1050,height:520})
+  await serveIndependentClaims(page,false,false,undefined,11)
+  const canvas=page.getByRole("region",{name:/Claim graph/})
+  await page.getByRole("button",{name:"Focus on selected claim"}).click()
+  await page.getByRole("button",{name:"List",exact:true}).click()
+  const search=page.getByRole("dialog",{name:"Claim search"})
+  const last=canvas.getByRole("button",{name:"Claim: Guarantee 11"})
+  for (let attempt=0;attempt<2;attempt++) {
+    await canvas.evaluate(view=>view.scrollTop=0)
+    await expect(last).not.toBeInViewport()
+    await page.getByRole("button",{name:"Find a claim"}).click()
+    await search.getByRole("textbox",{name:"Find a claim"}).fill("Guarantee 11")
+    await search.getByRole("button",{name:/Guarantee 11/}).click()
+    await expect(last).toHaveAttribute("aria-current","true")
+    await expect(last).toBeInViewport()
+  }
+  await page.keyboard.press("Escape")
+  const first=canvas.getByRole("button",{name:"Claim: Guarantee 1",exact:true})
+  await expect(first).toHaveAttribute("aria-current","true")
+  await expect(first).toBeFocused()
+  await expect(first).toBeInViewport()
+})

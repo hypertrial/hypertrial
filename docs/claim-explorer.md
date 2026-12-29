@@ -72,6 +72,8 @@ Start multi-claim projects in Graph with every claim present, including isolated
 
 Selection opens detail without filtering. Focus explicitly narrows the graph to the selected claim and immediate neighbors. Show all restores the overview and keeps the selection. Esc reverses focus. List contains all claims. Keep graph controls clear of cards and make nearby and offscreen claims reachable with keys and search. Check six and eleven independent cards, a branching network, missing edges, mixed outcomes, focus, history, refresh and narrow layouts on a real browser at 125% zoom.
 
+Graph and List show the current check outcome alongside any change, repair or incomparable comparison. A direct dependency stays visible even when another path connects the same two claims. Keyboard expansion keeps focus on the expansion control while more claims remain, then moves it to a newly revealed claim. Searching or restoring a selection in List brings the selected row into view.
+
 Separate draft behaviors when they have distinct failure conditions. Group representative inputs for the same rule. Re-execute each new claim, control and witness on each revision with original native test selection and pinned sources. Keep earlier bundles intact and never transfer observations to new identities.
 
 ## Reading the review
