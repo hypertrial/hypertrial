@@ -183,7 +183,8 @@ async function detail(panel, view, c) {
     panel.append(node("h2", "Sources and checks"));
     for (const r of Object.values(evidence.data.records)) {
         if (r.type === "source") {
-            panel.append(node("code", r.path + " · " + r.lines?.start + "–" + r.lines?.end), node("pre", evidence.data.cited_text[r.id] ?? "Citation unavailable"));
+            const range = r.lines ? " · " + r.lines.start + "–" + r.lines.end : "";
+            panel.append(node("code", r.path + range), node("pre", evidence.data.cited_text[r.id] ?? "Citation unavailable"));
         }
         else if (r.type === "result") {
             panel.append(row(r.id + " · " + r.outcome, "Control " + r.control_outcome + " · Witness " + (r.witness_reached ? "reached" : "missing")));
@@ -208,6 +209,8 @@ async function detail(panel, view, c) {
 function warn(message) {
     alertBox.hidden = false;
     alertBox.textContent = message;
+    alertBox.tabIndex = -1;
+    alertBox.focus();
 }
 function localFindings(panel, data) {
     const values = data.local_findings;

@@ -241,6 +241,48 @@ test("feedback reports incomplete history and a paused category",async({page})=>
   await expect(page.getByText(/reenable-feedback with a reviewed revision/)).toHaveCount(0)
 })
 
+test("a source without an optional line range shows its path and excerpt",async({page})=>{
+  await page.goto(origin+"/#"+key)
+  await page.getByRole("button",{name:"Decision inbox"}).click()
+  await page.getByRole("button",{name:/Queue.add/}).click()
+  await expect(page.getByText("doc",{exact:true})).toBeVisible()
+  await expect(page.getByText("undefined–undefined",{exact:false})).toHaveCount(0)
+  await expect(page.locator("pre").first()).toHaveText(attack)
+})
+
+for (const viewport of [{width:1210,height:650},{width:375,height:750}]) {
+  test(`a refused response remains visible at ${viewport.width}px`,async({page})=>{
+    await page.setViewportSize(viewport)
+    let writes=0
+    await page.route("**/review",async route=>{
+      const req=route.request().postDataJSON()
+      if(req.operation==="get_guarantees") return route.fulfill({json:{operation:req.operation,format:req.format,target:"queue",network:"n",revision:"abc",log:"before",owner_session:true,permitted_to_block:false,holds:[],ledger:[],data:{claims:{c:claim},findings:[],gaps:[],feedback:{tip:feedbackTip,weekly_limit:3,items:[feedbackItem]}}}})
+      if(req.operation==="not_useful") {writes++;return route.fulfill({status:409})}
+      return route.fallback()
+    })
+    await page.goto(origin+"/#"+key)
+    await page.getByRole("button",{name:"Decision inbox",exact:true}).click()
+    await page.getByLabel("Response for "+finding).selectOption("not_useful")
+    await page.getByLabel("Response reason for "+finding).fill("The check was irrelevant")
+    await page.getByLabel("Active review seconds for "+finding).fill("15")
+    await page.getByRole("button",{name:"Record response"}).click()
+    const alert=page.getByRole("alert")
+    await expect(alert).toContainText("Response unconfirmed")
+    await expect(alert).toBeInViewport()
+    await expect(page.getByRole("button",{name:"Record response"})).toBeDisabled()
+    expect(writes).toBe(1)
+  })
+}
+
+test("keyboard navigation visibly focuses the destination heading",async({page})=>{
+  await page.goto(origin+"/#"+key)
+  await page.getByRole("button",{name:"Settings",exact:true}).press("Enter")
+  const heading=page.getByRole("heading",{name:"Settings",exact:true})
+  await expect(heading).toBeFocused()
+  const outline=await heading.evaluate(node=>getComputedStyle(node).outlineStyle)
+  expect(outline).not.toBe("none")
+})
+
 test("owner updates settings with current pins and sees the refreshed policy",async({page})=>{
   let policy={tip:"a".repeat(64),week:55,weekly_limit:3,next_weekly_limit:3,fast_seconds:120,nightly:false,
     used:2,registered_projects:2,transfers:{anthropic:attack,openai:"No permitted requests"}}

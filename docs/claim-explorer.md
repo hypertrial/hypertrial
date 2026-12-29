@@ -73,3 +73,10 @@ Start multi-claim projects in Graph with every claim present, including isolated
 Selection opens detail without filtering. Focus explicitly narrows the graph to the selected claim and immediate neighbors. Show all restores the overview and keeps the selection. Esc reverses focus. List contains all claims. Keep graph controls clear of cards and make nearby and offscreen claims reachable with keys and search. Check six and eleven independent cards, a branching network, missing edges, mixed outcomes, focus, history, refresh and narrow layouts on a real browser at 125% zoom.
 
 Separate draft behaviors when they have distinct failure conditions. Group representative inputs for the same rule. Re-execute each new claim, control and witness on each revision with original native test selection and pinned sources. Keep earlier bundles intact and never transfer observations to new identities.
+
+## Reading the review
+
+- Open stored projects in Graph with all recorded claims discoverable. Keep totals and explicit lineage limits visible. Make card titles distinguishable, including when truncated, and keep execution distinct from draft status.
+- On a narrow screen, Esc closes the inspector first and then restores the previous graph focus without opening the drawer again. Retain keyboard focus when selected evidence arrives.
+- Lead with readable check steps and the cited source excerpt. Keep the exact raw records available. Let readers filter large test lists locally without changing totals or the recorded outcome. Preserve revision boundaries and unavailable states.
+- Check the graph, history and inspector together at MacBook 125% zoom. Exercise the same review in list view, with keyboard input, and at narrow widths.

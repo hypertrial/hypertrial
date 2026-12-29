@@ -15,6 +15,25 @@ function button(label, click, cls = "") {
     b.onclick = click;
     return b;
 }
+const icons = {
+    search: "M16 9.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 1 1 13 0M14.5 14.5 21 21",
+    refresh: "M20 10a8 8 0 1 0-1 6M20 4v6h-6",
+    lock: "M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3",
+    graph: "M2 3h7v6H2zM15 15h7v6h-7zM9 6h8v9",
+    list: "M3 5h1m4 0h13M3 12h1m4 0h13M3 19h1m4 0h13",
+    history: "M3 5v6h6M3 11a9 9 0 1 1 2 7M12 7v5l3 2"
+};
+function icon(name) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    svg.classList.add("ex-icon");
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", icons[name]);
+    svg.append(path);
+    return svg;
+}
 function fold(label, data) {
     const d = el("details");
     d.append(el("summary", label), el("pre", JSON.stringify(data, null, 2)));
@@ -114,6 +133,7 @@ function historyPanel(panel, rows, sizes, index, pick) {
         select.onchange = () => pick(Number(select.value));
         head.append(select);
     }
+    head.querySelector("h2")?.prepend(icon("history"));
     const table = el("table");
     const header = table.createTHead().insertRow();
     header.append(el("th", "Revision"));
@@ -136,6 +156,11 @@ function historyPanel(panel, rows, sizes, index, pick) {
             const value = read(o, i);
             const bad = value === "Fail" || (label === "Queue size" && o.outcome === "failed");
             const cell = el("td", value, bad ? "ex-fail" : value === "Pass" ? "ex-pass" : "");
+            if (value === "Pass" || value === "Fail") {
+                const mark = el("span", bad ? "×" : "✓", "ex-mark");
+                mark.setAttribute("aria-hidden", "true");
+                cell.prepend(mark);
+            }
             if (i === index)
                 cell.classList.add("ex-active");
             row.append(cell);
@@ -149,21 +174,84 @@ function historyPanel(panel, rows, sizes, index, pick) {
         line("Comparison", o => title(o.comparison));
     panel.replaceChildren(head, table);
 }
-function evidencePanel(container, entry, detail, current, error, collection, recordId) {
+function testList(tests) {
+    const group = el("details");
+    const passed = tests.filter(t => t.outcome === "passed").length;
+    const failed = tests.filter(t => t.outcome === "failed").length;
+    const incomplete = tests.length - passed - failed;
+    const filter = el("input");
+    filter.type = "search";
+    filter.placeholder = "Filter tests by name or outcome";
+    filter.setAttribute("aria-label", "Filter tests");
+    const count = el("p", "", "ex-muted");
+    count.setAttribute("role", "status");
+    const cases = el("div", "", "ex-cases");
+    const rows = tests.map(t => el("p", result(t.outcome) + " · " + t.id, "ex-test"));
+    cases.append(...rows);
+    filter.oninput = () => {
+        const q = filter.value.trim().toLowerCase();
+        let found = 0;
+        for (const row of rows) {
+            row.hidden = !row.textContent.toLowerCase().includes(q);
+            if (!row.hidden)
+                found++;
+        }
+        cases.scrollTop = 0;
+        count.textContent = !q ? "" : found ? found + " of " + tests.length + " tests" : "No matching tests";
+    };
+    filter.onkeydown = e => {
+        if (e.key !== "Escape" || !filter.value || e.isComposing)
+            return;
+        e.stopPropagation();
+        e.preventDefault();
+        filter.value = "";
+        filter.dispatchEvent(new Event("input"));
+    };
+    group.append(el("summary", `${tests.length} tests · ${passed} passed · ${failed} failed · ${incomplete} incomplete`), filter, count, cases);
+    return group;
+}
+// Describe expectations from the recorded draft, never as observed values.
+function traceSteps(record) {
+    const trace = record;
+    const steps = trace.body?.steps;
+    if (!Array.isArray(steps) || !steps.length)
+        return;
+    const list = el("ol", "", "ex-steps");
+    for (const step of steps) {
+        const item = el("li");
+        const call = step?.call;
+        const assign = step?.assign;
+        const expect = step?.expect;
+        if (typeof call?.operation === "string" && Array.isArray(call.args)) {
+            item.append(el("code", call.operation + "(" + call.args.map((arg) => JSON.stringify(arg)).join(", ") + ")"));
+        }
+        else if (typeof assign?.name === "string")
+            item.append(el("code", assign.name + " = " + JSON.stringify(assign.value)));
+        else
+            item.append(el("pre", JSON.stringify(step, null, 2)));
+        if (expect) {
+            const expected = typeof expect.raises === "string" ? "Raises " + expect.raises :
+                expect.completes === true ? "Completes" : Object.hasOwn(expect, "returns") ? "Returns " + JSON.stringify(expect.returns) : JSON.stringify(expect);
+            item.append(el("p", "Expected · " + expected));
+        }
+        if (typeof step?.save === "string")
+            item.append(el("p", "Save as " + step.save));
+        if (Array.isArray(step?.observations))
+            for (const obs of step.observations) {
+                const label = obs?.length ? "length of " + obs.length : obs?.name ?? obs?.saved;
+                item.append(el("p", typeof label === "string" ? "Expect " + label + " = " + JSON.stringify(obs.value) : JSON.stringify(obs)));
+            }
+        list.append(item);
+    }
+    return list;
+}
+function evidencePanel(container, entry, collection) {
     const o = entry.observation;
     container.append(el("h3", "Recorded tests"));
     if (typeof collection === "string" && collection.length > 0 && collection.length <= 4096)
         container.append(el("p", collection, "ex-hold"));
-    const passed = o.tests.filter(t => t.outcome === "passed").length;
-    const failed = o.tests.filter(t => t.outcome === "failed").length;
-    const incomplete = o.tests.length - passed - failed;
-    if (o.tests.length > 12) {
-        const group = el("details");
-        group.append(el("summary", `${o.tests.length} tests · ${passed} passed · ${failed} failed · ${incomplete} incomplete`));
-        for (const t of o.tests)
-            group.append(el("p", result(t.outcome) + " · " + t.id, "ex-test"));
-        container.append(group);
-    }
+    if (o.tests.length > 12)
+        container.append(testList(o.tests));
     else
         for (const t of o.tests)
             container.append(el("p", result(t.outcome) + " · " + t.id, "ex-test"));
@@ -173,6 +261,13 @@ function evidencePanel(container, entry, detail, current, error, collection, rec
     else {
         container.append(el("p", "Negative control failed as expected. The witness reached the target."));
     }
+    const links = el("div");
+    container.append(links, fold("Evidence identifiers", { revision: entry.revision, network: entry.network,
+        draft: o.draft_sha256, log: o.log_sha256, snapshot: o.snapshot_sha256 }));
+    return links;
+}
+function linkedEvidence(container, detail, current, error, recordId) {
+    container.replaceChildren();
     if (!current)
         container.append(el("p", "Only the observation and its identifiers are available for this earlier revision.", "ex-hold"));
     else if (error)
@@ -185,12 +280,17 @@ function evidencePanel(container, entry, detail, current, error, collection, rec
             const label = { check: "Check steps", result: "Execution result", obligation: "Obligation", assumption: "Assumption", source: "Source" }[r.type];
             if (!label)
                 continue;
-            const source = r;
-            const where = r.type === "source" && typeof source.path === "string" && Number.isInteger(source.lines?.start) && Number.isInteger(source.lines?.end)
-                ? source.path + ":" + source.lines.start + "–" + source.lines.end : r.id;
-            const d = fold(label + " · " + where, r);
-            if (r.type === "source")
-                d.append(el("pre", detail.cited_text[r.id] ?? "Cited text unavailable"));
+            const range = r.lines && Number.isInteger(r.lines.start) && Number.isInteger(r.lines.end)
+                ? ":" + r.lines.start + "–" + r.lines.end : "";
+            const where = r.type === "source" && r.path ? r.path + range : r.id;
+            const d = el("details");
+            d.append(el("summary", label + " · " + where));
+            const preview = r.type === "source" ? el("pre", detail.cited_text[r.id] ?? "Cited text unavailable", "ex-excerpt") :
+                r.type === "check" ? traceSteps(r) : r.sentence ? el("p", r.sentence) : undefined;
+            if (preview)
+                d.append(preview, fold("Raw record", r));
+            else
+                d.append(el("pre", JSON.stringify(r, null, 2)));
             if (r.id === recordId)
                 d.open = true;
             container.append(d);
@@ -199,8 +299,6 @@ function evidencePanel(container, entry, detail, current, error, collection, rec
         }
         container.append(fold("All linked records", detail.records));
     }
-    container.append(fold("Evidence identifiers", { revision: entry.revision, network: entry.network,
-        draft: o.draft_sha256, log: o.log_sha256, snapshot: o.snapshot_sha256 }));
 }
 function explain(panel, rows, index, recording) {
     const entry = rows[index];
@@ -254,13 +352,21 @@ function searchBox(claims, pick) {
             results.append(el("p", "No matching claims"));
     }
     input.oninput = filter;
-    input.onkeydown = e => {
-        const first = results.querySelector("button");
-        if (e.key === "Enter")
-            first?.click();
-        if (e.key === "ArrowDown")
-            first?.focus();
+    dialog.onkeydown = e => {
+        if (e.isComposing)
+            return;
+        if (e.target === input && e.key === "Enter")
+            results.querySelector("button")?.click();
+        if (e.key !== "ArrowDown" && e.key !== "ArrowUp")
+            return;
+        const items = [input, ...Array.from(results.querySelectorAll("button"))];
+        const i = items.indexOf(document.activeElement);
+        if (i < 0)
+            return;
+        e.preventDefault();
+        items[(i + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
     };
+    dialog.onclose = () => { input.value = ""; filter(); };
     dialog.append(input, results, button("Close", () => dialog.close()));
     filter();
     return dialog;
@@ -310,6 +416,7 @@ export function explore(host, view, history, read, refresh) {
     const name = el("strong", p.name, "ex-name");
     const scope = el("span", "", "ex-scope");
     const search = button("Find a claim", () => dialog.showModal(), "ex-find");
+    search.prepend(icon("search"));
     search.setAttribute("aria-keyshortcuts", "Meta+k Control+k");
     const picker = el("select");
     picker.setAttribute("aria-label", "Example");
@@ -320,7 +427,11 @@ export function explore(host, view, history, read, refresh) {
         picker.onchange = () => start(picker.value === "example");
         top.append(picker);
     }
-    top.append(scope, search, el("strong", "Read only", "ex-lock"), button("Refresh", refresh, "ex-refresh"));
+    const lock = el("strong", "Read only", "ex-lock");
+    lock.prepend(icon("lock"));
+    const reload = button("Refresh", refresh, "ex-refresh");
+    reload.prepend(icon("refresh"));
+    top.append(scope, search, lock, reload);
     root.append(top);
     const workspace = el("div", "", "ex-work");
     const actions = el("div", "", "ex-tools");
@@ -387,6 +498,8 @@ export function explore(host, view, history, read, refresh) {
         const modes = ["Claims", "Evidence", "Changes"];
         const modeButtons = modes.map(m => button(m, () => { mode = m; draw(); }));
         const formatButtons = ["Graph", "List"].map((m, i) => button(m, () => { list = i === 1; draw(); }));
+        formatButtons[0].prepend(icon("graph"));
+        formatButtons[1].prepend(icon("list"));
         const group = el("div", "", "ex-segments");
         group.append(...formatButtons);
         // Totals always describe the pinned revision, even while viewing a prior
@@ -446,7 +559,9 @@ export function explore(host, view, history, read, refresh) {
                 reveal();
             });
         }
+        let recordPanel;
         function inspect(showEvidence, recordId) {
+            recordPanel = undefined;
             evidence = showEvidence;
             const c = claims.find(item => item.id === selected);
             claimTab.setAttribute("aria-pressed", String(!evidence));
@@ -470,32 +585,37 @@ export function explore(host, view, history, read, refresh) {
                     explain(info, entries(), index, recording);
                 if (!example) {
                     info.append(el("p", "On hold · Intent and source support are unreviewed.", "ex-hold"));
-                    const limits = onboarding?.claims?.[c.id]?.limits;
-                    if (typeof limits === "string" && limits.length > 0 && limits.length <= 4096)
-                        info.append(el("p", limits, "ex-hold"));
+                    const limits = index === entries().length - 1 ? onboarding?.claims?.[c.id]?.limits : undefined;
+                    if (typeof limits === "string" && limits.length > 0 && limits.length <= 4096) {
+                        const scopeNote = el("p", limits, "ex-muted");
+                        scopeNote.prepend(el("strong", "Scope · "));
+                        info.append(scopeNote);
+                    }
                     for (const hold of view.holds)
                         if (hold !== "incomplete_update")
                             info.append(el("p", hold.replaceAll("_", " "), "ex-hold"));
                 }
                 if (links) {
                     const direct = new Set(links.filter(l => l.prerequisite === c.id).map(l => l.dependent));
-                    info.append(el("p", direct.size + " direct dependent" + (direct.size === 1 ? "" : "s"), "ex-muted"));
+                    const pin = entry && index !== entries().length - 1 ? " at graph " + short(view.revision) : "";
+                    info.append(el("p", direct.size + " direct dependent" + (direct.size === 1 ? "" : "s") + pin, "ex-muted"));
                 }
                 else
                     info.append(el("p", "Claim relationships unavailable. Refresh to check the graph.", "ex-hold"));
                 if (entry)
-                    info.append(button("Evidence details", () => inspect(true), "ex-link"));
+                    info.append(button("Evidence details", () => { inspect(true); evidenceTab.focus(); }, "ex-link"));
             }
             else if (entry) {
                 info.append(el("span", entry.observation.label, "ex-badge"));
-                evidencePanel(info, entry, data, index === entries().length - 1, error, onboarding?.collection, recordId);
+                recordPanel = evidencePanel(info, entry, index === entries().length - 1 ? onboarding?.collection : undefined);
+                linkedEvidence(recordPanel, data, index === entries().length - 1, error, recordId);
             }
             else
                 info.append(el("p", example ? "Illustrative claims have no execution evidence." : "Evidence unavailable. Refresh or reopen the review."));
             if (error && !evidence && index === entries().length - 1)
                 info.append(el("p", "Current evidence unavailable. Refresh or reopen the review.", "ex-hold"));
         }
-        function select(id, initial = false) {
+        function select(id, keepClosed = false) {
             selected = id;
             index = entries().length - 1;
             error = false;
@@ -504,7 +624,7 @@ export function explore(host, view, history, read, refresh) {
             draw();
             historyView();
             inspect(false);
-            if (!initial)
+            if (!keepClosed)
                 reveal(id);
             if (example || !entries().length)
                 return;
@@ -513,13 +633,18 @@ export function explore(host, view, history, read, refresh) {
                     return;
                 data = d;
                 draw();
-                if (evidence && index === entries().length - 1)
-                    inspect(true);
+                if (recordPanel && index === entries().length - 1)
+                    linkedEvidence(recordPanel, data, true, false);
             }).catch(() => {
                 if (ticket !== sequence)
                     return;
                 error = true;
-                inspect(evidence);
+                if (index !== entries().length - 1)
+                    return;
+                if (recordPanel)
+                    linkedEvidence(recordPanel, undefined, true, true);
+                else
+                    inspect(false);
             });
         }
         select(focus, true);

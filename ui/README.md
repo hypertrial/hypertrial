@@ -23,3 +23,7 @@ The change review lists findings, evidence gaps, unchecked cases, missing source
 The decision inbox presents confirmed findings supplied by the owner feedback journal. Only an unanswered finding at the current revision and network, linked to a current claim and a review with no holds, offers a response. An owner selects Fix or Not useful, supplies a reason and explicitly records active review time in seconds. The form sends the exact finding, feedback tip and decision log. The server performs fresh personal authentication and refuses stale or unauthorized actions. A failed request remains disabled until refresh so an uncertain response is not silently repeated.
 
 The ledger displays prior finding responses separately from stored review observations and claim decisions. Earlier feedback remains historical. A response does not approve a claim, apply a fix or authorize publication. Missing or malformed feedback cannot enable a form. All names, reasons and suggested fixes are rendered as text.
+
+## Reading and navigating records
+
+Keep keyboard focus visible after screen changes. When a citation has no recorded line range, show its path without inventing line numbers. Check populated and missing data on the owner screens with synthetic fixtures. The read-only [explorer](../docs/claim-explorer.md) keeps all authority and evidence checks in the engine.

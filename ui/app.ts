@@ -164,7 +164,8 @@ async function detail(panel:HTMLElement, view:ResponseBody<Summary>, c:Claim) {
   panel.append(node("h2","Sources and checks"))
   for (const r of Object.values(evidence.data.records)) {
     if (r.type === "source") {
-      panel.append(node("code",r.path+" · "+r.lines?.start+"–"+r.lines?.end),
+      const range = r.lines ? " · " + r.lines.start + "–" + r.lines.end : ""
+      panel.append(node("code",r.path+range),
         node("pre",evidence.data.cited_text[r.id] ?? "Citation unavailable"))
     } else if (r.type === "result") {
       panel.append(row(r.id+" · "+r.outcome,"Control "+r.control_outcome+" · Witness "+(r.witness_reached ? "reached" : "missing")))
@@ -186,6 +187,8 @@ async function detail(panel:HTMLElement, view:ResponseBody<Summary>, c:Claim) {
 function warn(message:string) {
   alertBox.hidden = false
   alertBox.textContent = message
+  alertBox.tabIndex = -1
+  alertBox.focus()
 }
 function localFindings(panel:HTMLElement, data:Summary) {
   const values = data.local_findings

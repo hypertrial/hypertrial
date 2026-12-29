@@ -9,11 +9,11 @@ export interface GraphInput {
   list:boolean
   records:Record<string, any> | null
   selectedOutcome?:string
-  select:(id:string)=>void
+  select:(id:string, restoring?:boolean)=>void
   inspect:(recordId:string)=>void
 }
 type Edge = {from:string,to:string,label:string}
-type GraphNode = {id:string,title:string,subject:string,status:string,approval:string,kind:string}
+type GraphNode = {id:string,title:string,subject:string,status:string,approval:string,kind:string,tooltip?:string,listSubject?:string}
 type Layered = {nodes:GraphNode[], edges:Edge[], levels:Map<string,number>, leftHidden:number, rightHidden:number}
 
 const ns = "http://www.w3.org/2000/svg"
@@ -40,6 +40,13 @@ function statusClass(status:string):string {
   return ["passed","repaired"].includes(value) ? "gx-pass" :
     ["failed","changed"].includes(value) ? "gx-fail" :
     ["incomplete","incomparable"].includes(value) ? "gx-held" : ""
+}
+function statusLabel(status:string,approval:string):HTMLElement {
+  const label=element("span","",`gx-status ${statusClass(status)}`)
+  if (status) label.append(element("span",status,"gx-outcome"))
+  if (status && approval) label.append(document.createTextNode(" · "))
+  if (approval) label.append(element("span",approval,"gx-approval"))
+  return label
 }
 
 /** Traverse only edges that are present. Keep shared descendants unique. */
@@ -110,15 +117,18 @@ function evidenceGraph(input:GraphInput):Layered {
       continue
     }
     const kind = String(record.type)
-    const title = kind === "result" ? "Check result" : kind === "check" ? "Behavior check" : kind === "obligation" ? "Obligation" : kind === "source" ? "Source" : "Assumption"
+    const path=typeof record.path === "string" ? record.path : ""
+    const sourceTitle:Record<string,string>={test:"Test source",doc:"Documentation",code:"Code source"}
+    const title = kind === "result" ? "Check result" : kind === "check" ? "Behavior check" : kind === "obligation" ? "Obligation" : kind === "source" ? sourceTitle[record.role] ?? "Source" : "Assumption"
     const status = kind === "result" && input.selectedOutcome === "incomplete" ? "Incomplete" :
       kind === "result" && typeof record.outcome === "string" ? record.outcome : ""
     const steps=Array.isArray(record.body?.steps) ? record.body.steps.length : undefined
-    const subject = kind === "source" && typeof record.path === "string" ? record.path :
+    const range=record.lines && Number.isInteger(record.lines.start) && Number.isInteger(record.lines.end) ? `:${record.lines.start}–${record.lines.end}` : ""
+    const subject = kind === "source" && path ? `${path.split("/").at(-1)}${range}` :
       kind === "obligation" && typeof record.statement?.guarantee === "string" ? record.statement.guarantee :
       kind === "check" && steps !== undefined ? `${steps} trace steps` :
       kind === "result" && record.method === "trace" ? "Executed trace" : id
-    nodes.push({id,title,subject,status,approval:"",kind})
+    nodes.push({id,title,subject,status,approval:"",kind,tooltip:kind==="source" && path ? `${title} · ${path}${range}` : undefined,listSubject:kind==="source" && path ? `${path}${range}` : undefined})
   }
   return {nodes,levels,edges:links.filter(e=>levels.has(e.from)&&levels.has(e.to)),leftHidden:0,rightHidden:0}
 }
@@ -228,7 +238,7 @@ export function createGraph(host:HTMLElement):{update:(input:GraphInput)=>void, 
       choose.dataset.gxFocus=node.id
       if (node.id===data.selected) choose.setAttribute("aria-current","true")
       const heading=element("div","","gx-list-heading")
-      heading.append(choose,element("span",node.subject,"gx-symbol"),element("span",[node.status,node.approval].filter(Boolean).join(" · "),`gx-status ${statusClass(node.status)}`))
+      heading.append(choose,element("span",node.listSubject ?? node.subject,"gx-symbol"),statusLabel(node.status,node.approval))
       if (data.mode==="Changes" && data.dependencies && node.status.toLowerCase()!=="not run") {
         const edges=data.dependencies.map(edge=>({from:edge.prerequisite,to:edge.dependent,label:"depends on"}))
         if (data.claims.some(claim=>claim.status.toLowerCase()==="changed" && claim.id!==node.id && distances(claim.id,edges,false).has(node.id))) {
@@ -288,18 +298,21 @@ export function createGraph(host:HTMLElement):{update:(input:GraphInput)=>void, 
     const rows=independent ? Math.ceil(graph.nodes.length/columns) : Math.max(1,...[...groups.values()].map(nodes=>nodes.length))
     // The recording has four sequential evidence cards. Keep them readable at laptop widths.
     const width=evidence ? 156 : independent ? independentWidth : linkedOverview ? 170 : cardWidth, gap=evidence ? 64 : linkedOverview ? 30 : columnGap, inset=evidence ? 16 : linkedOverview ? 10 : margin
-    const height=compact ? 90 : cardHeight
-    const verticalGap=linkedOverview ? 10 : rowGap
+    const compactEvidence=evidence && rows>=4 && viewport.clientWidth>=580
+    const denseEvidence=compactEvidence && rows>=5 && [...groups.values()].every(nodes=>nodes.length===1 || nodes.every(node=>node.kind==="source" || node.kind==="obligation"))
+    const height=compactEvidence ? denseEvidence ? 52 : 76 : compact ? 90 : cardHeight
+    const verticalGap=compactEvidence ? 6 : linkedOverview ? 10 : rowGap
     const vertical=evidence && viewport.clientWidth<580
     stageWidth=independent ? columns*(width+independentGap)-independentGap+independentInset*2 : vertical ? rows*(width+gap)-gap+inset*2 : (maxLevel-minLevel+1)*(width+gap)-gap+inset*2
-    stageHeight=independent ? rows*(height+independentGap)-independentGap+independentInset*2 : vertical ? (maxLevel-minLevel+1)*(height+48)-48+inset*2 : linkedOverview ? rows*(height+verticalGap)-verticalGap+20 : Math.max(245,rows*(height+rowGap)-rowGap+margin*2+52)
+    stageHeight=independent ? rows*(height+independentGap)-independentGap+independentInset*2 : vertical ? (maxLevel-minLevel+1)*(height+48)-48+inset*2 : linkedOverview || compactEvidence ? rows*(height+verticalGap)-verticalGap+20 : Math.max(245,rows*(height+rowGap)-rowGap+margin*2+52)
     stage.style.width=`${stageWidth}px`; stage.style.height=`${stageHeight}px`
-    const locations = new Map<string,{x:number,y:number}>()
+    const locations = new Map<string,{x:number,y:number,height:number}>()
     for (const [level,nodes] of groups) nodes.forEach((node,index)=>{
-      const space=nodes.length*(height+verticalGap)-verticalGap
+      const nodeHeight=denseEvidence && nodes.length===1 ? 88 : height
+      const space=nodes.length*(nodeHeight+verticalGap)-verticalGap
       const x=independent ? independentInset+(index%columns)*(width+independentGap) : vertical ? inset+index*(width+gap) : inset+(level-minLevel)*(width+gap)
-      const y=independent ? independentInset+Math.floor(index/columns)*(height+independentGap) : vertical ? inset+(level-minLevel)*(height+48) : linkedOverview ? 10+(stageHeight-20-space)/2+index*(height+verticalGap) : 44+(stageHeight-60-space)/2+index*(height+verticalGap)
-      locations.set(node.id,{x,y})
+      const y=independent ? independentInset+Math.floor(index/columns)*(height+independentGap) : vertical ? inset+(level-minLevel)*(height+48) : linkedOverview || compactEvidence ? 10+(stageHeight-20-space)/2+index*(nodeHeight+verticalGap) : 44+(stageHeight-60-space)/2+index*(height+verticalGap)
+      locations.set(node.id,{x,y,height:nodeHeight})
     })
     const drawing=svg("svg")
     drawing.setAttribute("class","gx-edges")
@@ -313,7 +326,7 @@ export function createGraph(host:HTMLElement):{update:(input:GraphInput)=>void, 
       const a=locations.get(edge.from), b=locations.get(edge.to)
       if (!a || !b) continue
       const x1=vertical ? a.x+width/2 : a.x+width, x2=vertical ? b.x+width/2 : b.x
-      const y1=vertical ? a.y+height : a.y+height/2, y2=vertical ? b.y : b.y+height/2
+      const y1=vertical ? a.y+a.height : a.y+a.height/2, y2=vertical ? b.y : b.y+b.height/2
       // Same-layer and back edges use an orthogonal connector rather than implying an extra node.
       const path=svg("path")
       const line=vertical ? `M ${x1} ${y1} C ${x1} ${(y1+y2)/2}, ${x2} ${(y1+y2)/2}, ${x2} ${y2}` :
@@ -343,25 +356,25 @@ export function createGraph(host:HTMLElement):{update:(input:GraphInput)=>void, 
     for (const node of graph.nodes) {
       const pos=locations.get(node.id)!
       const mark = rechecks.has(node.id) && node.status.toLowerCase()!=="not run" ? "May need recheck" : ""
-      const statusText=[node.status,node.approval].filter(Boolean).join(" · ")
       const parts=node.subject.split(".")
-      const shortSubject=parts.length>2 ? parts.slice(-2).join(".") : node.subject
+      const shortSubject=node.kind==="claim" && parts.length>2 ? parts.slice(-2).join(".") : node.subject
       const choose=button("",()=>node.kind==="claim"?data.select(node.id):data.inspect(node.id))
       // Let the name come from the visible text so screen readers hear the
       // same symbol, title and status that appear on the card.
       choose.removeAttribute("aria-label")
       choose.className="gx-node"
-      if (compact || linkedOverview) choose.classList.add("gx-compact")
+      choose.title=node.tooltip ?? node.title
+      if (compact || linkedOverview || compactEvidence) choose.classList.add("gx-compact")
       const state=node.status.toLowerCase()
       if (data.mode==="Changes" && ["changed","repaired","incomplete","incomparable"].includes(state)) choose.classList.add(`gx-${state}`)
       if (mark) choose.classList.add("gx-recheck")
       choose.dataset.gxFocus=node.id
-      choose.style.left=`${pos.x}px`;choose.style.top=`${pos.y}px`;choose.style.width=`${width}px`;choose.style.height=`${height}px`
+      choose.style.left=`${pos.x}px`;choose.style.top=`${pos.y}px`;choose.style.width=`${width}px`;choose.style.height=`${pos.height}px`
       if (node.id===data.selected) {choose.classList.add("gx-selected");choose.setAttribute("aria-current","true")}
       const symbol=element("span",shortSubject,"gx-symbol")
       symbol.title=node.subject
       const title=element("strong",node.title,"gx-title")
-      const status=element("span",statusText,`gx-status ${statusClass(node.status)}`)
+      const status=statusLabel(node.status,node.approval)
       choose.append(title,document.createTextNode(" "),symbol,document.createTextNode(" "),status)
       if (mark) choose.append(document.createTextNode(" "),element("span",mark,"gx-recheck-label"))
       items.push(choose)
@@ -407,9 +420,10 @@ export function createGraph(host:HTMLElement):{update:(input:GraphInput)=>void, 
       const previous=focusHistory.pop()
       if (!previous) return false
       focus=previous.focus;overview=previous.overview;leftDepth=previous.leftDepth;rightDepth=previous.rightDepth
-      if (input?.selected!==previous.selected) input?.select(previous.selected)
+      if (input?.selected!==previous.selected) input?.select(previous.selected,true)
       render()
       if (!input?.list && input?.mode!=="Evidence") fit(true)
+      for (const item of Array.from(stage.querySelectorAll<HTMLElement>("[data-gx-focus]"))) if (item.dataset.gxFocus===previous.selected) {item.focus({preventScroll:true});break}
       return true
     },
   }

@@ -612,3 +612,136 @@ test("unknown dependencies keep every claim visible below the warning", async({p
   await expect(page.locator(".gx-edges path[marker-end]")).toHaveCount(0)
   await expect.poll(()=>notice.evaluate(n=>n.getBoundingClientRect().bottom<=document.querySelector(".gx-node")!.getBoundingClientRect().top)).toBe(true)
 })
+
+test("restoring focused graph after closing the narrow inspector keeps it closed",async({page})=>{
+  await page.setViewportSize({width:390,height:750})
+  await serveIndependentClaims(page,false,false,undefined,6)
+  const canvas=page.getByRole("region",{name:/Claim graph/})
+  await page.getByRole("button",{name:"Focus on selected claim"}).click()
+  await expect(canvas.getByRole("button",{name:/Guarantee \d+/})).toHaveCount(1)
+  await page.getByRole("button",{name:"Find a claim"}).click()
+  const search=page.getByRole("dialog",{name:"Claim search"})
+  await search.getByRole("textbox",{name:"Find a claim"}).fill("Guarantee 6")
+  await search.getByRole("button",{name:/Guarantee 6/}).click()
+  const drawer=page.getByRole("dialog",{name:"Claim inspector"})
+  await expect(drawer.getByRole("heading",{name:"Guarantee 6"})).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(drawer).not.toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(canvas.getByRole("button",{name:/Guarantee \d+/})).toHaveCount(1)
+  const restored=canvas.getByRole("button",{name:/Guarantee 1/})
+  await expect(restored).toHaveAttribute("aria-current","true")
+  await expect(restored).toBeFocused()
+  await expect(drawer).not.toBeVisible()
+})
+
+test("filtering a large test suite preserves recorded totals and can be cleared",async({page})=>{
+  await serveIndependentClaims(page,false,true)
+  const inspector=page.getByRole("region",{name:"Inspector"})
+  await inspector.getByRole("button",{name:"Evidence",exact:true}).click()
+  const summary=inspector.getByText("145 tests · 145 passed · 0 failed · 0 incomplete")
+  await summary.click()
+  const filter=inspector.getByRole("searchbox",{name:"Filter tests"})
+  await filter.fill("test_value[144]")
+  await expect(inspector.getByText("Pass · tests/test_case.py::test_value[144]")).toBeVisible()
+  await expect(inspector.getByText("Pass · tests/test_case.py::test_value[143]")).not.toBeVisible()
+  await expect(summary).toHaveText("145 tests · 145 passed · 0 failed · 0 incomplete")
+  await filter.fill("no such case")
+  await expect(inspector.getByText("No matching tests")).toBeVisible()
+  await expect(summary).toHaveText("145 tests · 145 passed · 0 failed · 0 incomplete")
+  await filter.fill("")
+  await expect(inspector.getByText("Pass · tests/test_case.py::test_value[143]")).toBeVisible()
+  await expect(inspector.getByText("Pass · tests/test_case.py::test_value[144]")).toBeVisible()
+})
+
+test("source excerpts open before their optional raw records",async({page})=>{
+  await serveIndependentClaims(page)
+  const inspector=page.getByRole("region",{name:"Inspector"})
+  await inspector.getByRole("button",{name:"Evidence",exact:true}).click()
+  const source=inspector.locator("details").filter({has:page.getByText("Source · tests/test_1.py:3–9")})
+  await source.getByText("Source · tests/test_1.py:3–9").click()
+  await expect(source.getByText("Test source",{exact:true})).toBeVisible()
+  const raw=source.getByText("Raw record",{exact:true})
+  await expect(raw).toBeVisible()
+  await expect(source.getByText('"path": "tests/test_1.py"',{exact:false})).not.toBeVisible()
+  await raw.click()
+  await expect(source.getByText('"path": "tests/test_1.py"',{exact:false})).toBeVisible()
+})
+
+test("Escape clears the test filter before restoring graph focus",async({page})=>{
+  await serveIndependentClaims(page,false,true,undefined,6)
+  const canvas=page.getByRole("region",{name:/Claim graph/})
+  await page.getByRole("button",{name:"Focus on selected claim"}).click()
+  await page.getByRole("button",{name:"Find a claim"}).click()
+  const search=page.getByRole("dialog",{name:"Claim search"})
+  await search.getByRole("textbox",{name:"Find a claim"}).fill("Guarantee 6")
+  await search.getByRole("button",{name:/Guarantee 6/}).click()
+  const inspector=page.getByRole("region",{name:"Inspector"})
+  await inspector.getByRole("button",{name:"Evidence",exact:true}).click()
+  await inspector.getByText("145 tests · 145 passed · 0 failed · 0 incomplete").click()
+  const filter=inspector.getByRole("searchbox",{name:"Filter tests"})
+  await filter.fill("test_value[144]")
+  await page.keyboard.press("Escape")
+  await expect(filter).toHaveValue("")
+  await expect(inspector.getByText("Pass · tests/test_case.py::test_value[143]")).toBeVisible()
+  await expect(canvas.getByRole("button",{name:/Guarantee 6/})).toHaveAttribute("aria-current","true")
+  await page.keyboard.press("Escape")
+  await expect(canvas.getByRole("button",{name:/Guarantee 1/})).toHaveAttribute("aria-current","true")
+})
+
+test("earlier observations do not inherit the current draft limits or test collection",async({page})=>{
+  await serveIndependentClaims(page)
+  const inspector=page.getByRole("region",{name:"Inspector"})
+  await expect(inspector.getByText("Sampled condition 1")).toBeVisible()
+  await inspector.getByRole("button",{name:"Evidence",exact:true}).click()
+  await expect(inspector.getByText("Default test discovery may exclude configured paths.")).toBeVisible()
+  await page.getByRole("button",{name:/Change.*ba1d610/}).click()
+  await expect(inspector.getByText("Sampled condition 1")).toHaveCount(0)
+  await inspector.getByRole("button",{name:"Evidence",exact:true}).click()
+  await expect(inspector.getByText("Default test discovery may exclude configured paths.")).toHaveCount(0)
+  await expect(inspector.getByText(/Only the observation and its identifiers are available for this earlier revision/)).toBeVisible()
+})
+
+test("evidence graph fits multiple recorded sources and lists their full paths",async({page})=>{
+  await page.setViewportSize({width:1210,height:650})
+  const sources=[
+    {path:"tests/behavior_spec.py",role:"doc",label:"Documentation"},
+    {path:"docs/queue_implementation.md",role:"code",label:"Code source"},
+    {path:"lib/queue_checks.py",role:"test",label:"Test source"},
+    {path:"tests/unclassified.py",label:"Source"},
+    {path:"docs/unclassified.api.md",label:"Source"},
+  ]
+  await serveIndependentClaims(page,false,false,(summary,details)=>{
+    const evidence=details["draft-1-claim"].data
+    for (const [index,source] of sources.entries()) {
+      const id=`extra-source-${index}`
+      const link=`extra-citation-${index}`
+      evidence.records[id]={id,type:"source",revision:summary.onboarding.claims["draft-1-claim"].receipt.pins.revision,
+        path:source.path,lines:{start:3,end:9},...(source.role ? {role:source.role} : {})}
+      evidence.cited_text[id]=`Recorded excerpt ${index}`
+      evidence.records[link]={id:link,type:"cites",revision:summary.onboarding.claims["draft-1-claim"].receipt.pins.revision,
+        from:"draft-1-claim",to:id}
+    }
+  })
+  await page.getByRole("button",{name:"Evidence",exact:true}).first().click()
+  const canvas=page.getByRole("region",{name:/Claim graph/})
+  await expect(canvas.locator(".gx-node")).toHaveCount(9)
+  await expect(canvas.locator("path[marker-end]")).toHaveCount(8)
+  await expect.poll(()=>canvas.evaluate(view=>{
+    const bounds=view.getBoundingClientRect()
+    return [...view.querySelectorAll(".gx-node")].every(node=>{
+      const rect=node.getBoundingClientRect()
+      return rect.left>=bounds.left-1 && rect.right<=bounds.right+1 && rect.top>=bounds.top-1 && rect.bottom<=bounds.bottom+1
+    })
+  })).toBe(true)
+  for (const source of sources) {
+    const basename=source.path.split("/").at(-1)!
+    await expect(canvas.getByRole("button",{name:new RegExp(`^${source.label}.*${basename.replaceAll(".","\\.")}`)})).toBeVisible()
+  }
+  await page.getByRole("button",{name:"List",exact:true}).click()
+  for (const source of sources) {
+    const row=page.getByRole("listitem").filter({hasText:source.path+":3–9"})
+    await expect(row.getByRole("button",{name:`source: ${source.label}`})).toBeVisible()
+    await expect(row.getByText(source.path+":3–9",{exact:true})).toBeVisible()
+  }
+})

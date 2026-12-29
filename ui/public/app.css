@@ -20,7 +20,9 @@ nav [aria-current] span{color:inherit}
 .local:before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:8px;background:#116456}
 main{max-width:1100px;margin:0 auto;padding:49px 5% 80px;overflow-wrap:anywhere}
 h1,h2,p{margin:0 0 14px}
-h1{font-size:clamp(29px,3vw,38px);letter-spacing:-.04em;line-height:1.25;margin:3px 0 26px;outline:none!important}
+h1{font-size:clamp(29px,3vw,38px);letter-spacing:-.04em;line-height:1.25;margin:3px 0 26px}
+body:not(.exploring) h1{width:fit-content;max-width:100%}
+body:not(.exploring) h1:focus,body:not(.exploring) [role=alert]:focus{outline:3px solid #5875e0;outline-offset:4px}
 h2{font-size:19px;letter-spacing:-.02em;margin-top:32px}
 .eyebrow,.head{text-transform:uppercase}
 .eyebrow,.link,.arrow{color:var(--accent)}
@@ -63,6 +65,14 @@ form input[type=checkbox]{width:20px;height:20px;min-height:20px;margin:8px 0 14
 form button{margin:4px 0 4px 10px}
 .primary,.primary:hover{background:var(--accent);color:white;border-color:transparent}
 .primary:disabled{opacity:.65}
+body:not(.exploring) nav button{border-radius:7px}
+body:not(.exploring) .claim:hover{background:#f5f7ff}
+body:not(.exploring) .feedback-card{margin:20px 0 30px;padding:18px 20px;border:1px solid var(--line);border-radius:9px}
+body:not(.exploring) .feedback-card h3{margin:0 0 12px}
+body:not(.exploring) .feedback-card form{margin-top:20px}
+body:not(.exploring) .warning.note,body:not(.exploring) [role=alert]{background:#fff6ee}
+body:not(.exploring) [role=alert]:not([hidden]){margin-bottom:20px}
+body:not(.exploring) form button{margin-left:0}
 @media(max-width:950px){
 body{display:block}
 aside{padding:0 4% 8px;border:0}
@@ -73,6 +83,7 @@ nav span,.local{display:none}
 main{padding-top:28px}
 }
 @media(max-width:650px){
+body:not(.exploring) .feedback-card{padding:14px}
 .claim{grid-template-columns:1fr 1fr 16px;gap:7px}
 .claim>span:first-child{grid-column:1/-1}
 .head{display:none}
