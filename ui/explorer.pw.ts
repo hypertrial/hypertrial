@@ -81,6 +81,9 @@ test("the illustrative graph preserves direct relationships and contains no exec
   await expect(page.getByText(/not run/i).first()).toBeVisible()
   await expect(page.getByText(/unapproved/i).first()).toBeVisible()
   await expect(page.getByText(/expected 1/i)).toHaveCount(0)
+  const canvas=page.getByRole("region",{name:/Claim graph/})
+  await expect(canvas.getByRole("button",{name:/At capacity means full|Full queues reject new items|Rejection preserves size|Size stays within capacity|Free space stays at zero|Capacity invariant/})).toHaveCount(6)
+  await expect(canvas.locator("path[marker-end]")).toHaveCount(6)
   await page.getByRole("button",{name:"List",exact:true}).click()
   await expect(page.getByText("At capacity means full").first()).toBeVisible()
   await expect(page.getByText("Size stays within capacity").first()).toBeVisible()
@@ -91,6 +94,8 @@ test("the illustrative graph preserves direct relationships and contains no exec
   await expect(selectedRow).toContainText("Free space stays at zero")
   await expect(selectedRow).not.toContainText("Capacity invariant")
   await page.getByRole("button",{name:"Graph",exact:true}).click()
+  await expect(page.getByRole("button",{name:/Capacity invariant/})).toBeVisible()
+  await page.getByRole("button",{name:"Focus on selected claim"}).click()
   await page.getByRole("button",{name:"Show more dependents (1 hidden)"}).click()
   await expect(page.getByRole("button",{name:/Capacity invariant/})).toHaveCount(1)
   await page.getByRole("button",{name:/Size stays within capacity/}).press("Enter")
@@ -307,7 +312,7 @@ test("the laptop header and comparison fit together at compact desktop widths",a
 
 // Multiple independent drafts share the revision and test run, but retain
 // their own observation history and evidence. No dependency edges are added.
-async function serveIndependentClaims(page:Page, corrupt = false, manyTests = false, edit?:(summary:any,details:any)=>void) {
+async function serveIndependentClaims(page:Page, corrupt = false, manyTests = false, edit?:(summary:any,details:any)=>void, count = 2) {
   const responses:Recording = structuredClone(recorded)
   const summary = responses.get_guarantees.data
   const originalClaim = summary.claims["draft-claim"]
@@ -318,7 +323,7 @@ async function serveIndependentClaims(page:Page, corrupt = false, manyTests = fa
   const claims:Record<string,any> = {}
   const histories:Record<string,any> = {}
   const onboarding:Record<string,any> = {}
-  for (const n of [1,2]) {
+  for (const n of Array.from({length:count},(_,i)=>i+1)) {
     const id=`draft-${n}-claim`
     const subject=`example.Queue.behavior${n}`
     const condition=`condition ${n}`
@@ -327,12 +332,12 @@ async function serveIndependentClaims(page:Page, corrupt = false, manyTests = fa
     const claim=rename(originalClaim)
     Object.assign(claim,{id,subject,statement:{subject,condition,guarantee}})
     const rows=structuredClone(originalHistory)
-    for (const row of rows) Object.assign(row.observation,{subject,condition,guarantee,draft_sha256:String(n).repeat(64)})
-    if (n===2) for (const [i,row] of rows.entries()) {
+    for (const row of rows) Object.assign(row.observation,{subject,condition,guarantee,draft_sha256:n.toString(16).repeat(64)})
+    if (n>=2) for (const [i,row] of rows.entries()) {
       row.observation.outcome="passed"
       row.observation.difference=null
       row.observation.comparison=i===0?"baseline":"unchanged"
-      row.observation.log_sha256=String(n+2).repeat(64)
+      row.observation.log_sha256=((n+2)%16).toString(16).repeat(64)
     }
     if (manyTests) for (const row of rows) row.observation.tests=Array.from({length:145},(_,i)=>({id:`tests/test_case.py::test_value[${i}]`,outcome:"passed"}))
     const receipt=structuredClone(originalOnboarding.receipt)
@@ -345,7 +350,7 @@ async function serveIndependentClaims(page:Page, corrupt = false, manyTests = fa
     evidence.data.records[`draft-${n}-result`].log_digest=corrupt && n===2 ? "f".repeat(64) : receipt.evidence_sha256
     claims[id]=claim
     histories[id]=rows
-    onboarding[id]={draft_sha256:String(n).repeat(64),receipt,title:`Guarantee ${n}`,limits:`Sampled condition ${n}`}
+    onboarding[id]={draft_sha256:n.toString(16).repeat(64),receipt,title:`Guarantee ${n}`,limits:`Sampled condition ${n}`}
     details[id]=evidence
   }
   summary.claims=claims
@@ -372,7 +377,8 @@ async function serveIndependentClaims(page:Page, corrupt = false, manyTests = fa
 test("independent stored claims are discoverable with their own histories and evidence",async({page})=>{
   await page.setViewportSize({width:1210,height:650})
   const {operations}=await serveIndependentClaims(page)
-  await expect(page.getByRole("button",{name:"List",exact:true})).toHaveAttribute("aria-pressed","true")
+  await expect(page.getByRole("button",{name:"Graph",exact:true})).toHaveAttribute("aria-pressed","true")
+  await page.getByRole("button",{name:"List",exact:true}).click()
   await expect(page.getByRole("button",{name:"Claim: Guarantee 1"})).toBeVisible()
   await page.getByRole("button",{name:"Claim: Guarantee 2"}).click()
   const inspector=page.getByRole("region",{name:"Inspector"})
@@ -395,6 +401,7 @@ test("independent stored claims are discoverable with their own histories and ev
 
 test("a different claim's evidence cannot be accepted as the selected result",async({page})=>{
   await serveIndependentClaims(page,true)
+  await page.getByRole("button",{name:"List",exact:true}).click()
   await page.getByRole("button",{name:"Claim: Guarantee 2"}).click()
   const inspector=page.getByRole("region",{name:"Inspector"})
   await inspector.getByRole("button",{name:"Evidence",exact:true}).click()
@@ -417,6 +424,7 @@ test("the independent claim list remains usable with a keyboard in the narrow dr
   await page.setViewportSize({width:375,height:700})
   await page.emulateMedia({reducedMotion:"reduce"})
   await serveIndependentClaims(page)
+  await page.getByRole("button",{name:"List",exact:true}).click()
   await page.getByRole("button",{name:"Claim: Guarantee 2"}).press("Enter")
   const drawer=page.getByRole("dialog",{name:"Claim inspector"})
   await expect(drawer.getByRole("heading",{name:"Guarantee 2"})).toBeVisible()
@@ -429,6 +437,7 @@ test("the independent claim list remains usable with a keyboard in the narrow dr
 test("resizing the independent claim list keeps content within the narrow viewport",async({page})=>{
   await page.setViewportSize({width:1210,height:650})
   await serveIndependentClaims(page)
+  await page.getByRole("button",{name:"List",exact:true}).click()
   await page.setViewportSize({width:390,height:700})
   await expect.poll(()=>page.locator(".gx-viewport").evaluate(e=>e.scrollWidth-e.clientWidth)).toBeLessThanOrEqual(1)
   const buttons=await page.locator(".ex-find,.ex-refresh").evaluateAll(nodes=>nodes.map(n=>n.getBoundingClientRect().top))
@@ -467,6 +476,7 @@ test("long valid draft text remains visible",async({page})=>{
 test("narrow drawer restores focus to the selected claim after evidence loads",async({page})=>{
   await page.setViewportSize({width:390,height:700})
   const {operations}=await serveIndependentClaims(page)
+  await page.getByRole("button",{name:"List",exact:true}).click()
   const claim=page.getByRole("button",{name:"Claim: Guarantee 2"})
   await claim.focus()
   await claim.press("Enter")
@@ -478,4 +488,118 @@ test("narrow drawer restores focus to the selected claim after evidence loads",a
   await page.keyboard.press("Tab")
   await expect(claim).not.toBeFocused()
   expect(await page.evaluate(()=>document.activeElement?.tagName)).not.toBe("BODY")
+})
+
+for (const count of [6,11]) {
+  test(`the default graph shows all ${count} independent claims and their current status`,async({page})=>{
+    await page.setViewportSize({width:1210,height:650})
+    const {operations}=await serveIndependentClaims(page,false,false,undefined,count)
+    const canvas=page.getByRole("region",{name:/Claim graph/})
+    await expect(page.getByRole("button",{name:"Graph",exact:true})).toHaveAttribute("aria-pressed","true")
+    await expect(canvas.getByRole("button",{name:/Guarantee \d+/})).toHaveCount(count)
+    await expect.poll(()=>canvas.evaluate((viewport,expected)=>{
+      const box=viewport.getBoundingClientRect()
+      const cards=[...viewport.querySelectorAll<HTMLElement>(".gx-node")]
+      return cards.length===expected && cards.every(card=>{
+        const r=card.getBoundingClientRect()
+        return r.left>=box.left-1 && r.right<=box.right+1 && r.top>=box.top-1 && r.bottom<=box.bottom+1
+      })
+    },count)).toBe(true)
+    await expect(page.locator(".ex-counts")).toContainText(`${count} claims`)
+    await expect(page.locator(".ex-counts")).toContainText(`${count} passed`)
+    await expect(page.locator(".ex-counts")).toContainText(`${count} drafts`)
+    await expect(canvas.locator("path[marker-end]")).toHaveCount(0)
+
+    // Selecting another card updates the inspector without hiding its peers.
+    await canvas.getByRole("button",{name:/Guarantee 2/}).click()
+    await expect(page.getByRole("region",{name:"Inspector"}).getByRole("heading",{name:"Guarantee 2"})).toBeVisible()
+    await expect(canvas.getByRole("button",{name:/Guarantee \d+/})).toHaveCount(count)
+    await page.getByRole("button",{name:/Baseline.*19d57be/}).click()
+    await expect(page.locator(".ex-counts")).toContainText(`${count} passed`)
+    await page.getByRole("button",{name:/Current.*269f0b2/}).click()
+    await page.getByRole("button",{name:"Focus on selected claim"}).click()
+    await expect(canvas.getByRole("button",{name:/Guarantee \d+/})).toHaveCount(1)
+    await expect(page.locator(".ex-counts")).toContainText(`${count} claims`)
+    await page.getByRole("button",{name:"Show all"}).click()
+    await expect(canvas.getByRole("button",{name:/Guarantee \d+/})).toHaveCount(count)
+    await expect(canvas.getByRole("button",{name:/Guarantee 2/})).toHaveAttribute("aria-current","true")
+
+    await page.getByRole("button",{name:"Focus on selected claim"}).click()
+    await page.keyboard.press("Escape")
+    await expect(canvas.getByRole("button",{name:/Guarantee \d+/})).toHaveCount(count)
+    await page.getByRole("button",{name:"List",exact:true}).click()
+    await expect(page.getByRole("button",{name:/Claim: Guarantee \d+/})).toHaveCount(count)
+    await expect(page.locator(".ex-counts")).toContainText(`${count} claims`)
+    expect(operations.filter(o=>o==="get_guarantees")).toHaveLength(1)
+  })
+}
+
+test("overview totals count current execution outcomes, including unavailable evidence",async({page})=>{
+  await serveIndependentClaims(page,false,false,(summary,details)=>{
+    const fail=summary.observation_histories["draft-2-claim"].at(-1).observation
+    fail.outcome="failed";fail.comparison="changed";fail.difference={expected:"1",observed:"2"}
+    details["draft-2-claim"].data.records["draft-2-result"].outcome="failed"
+    const incomplete=summary.observation_histories["draft-3-claim"].at(-1).observation
+    incomplete.outcome="incomplete";incomplete.comparison="incomparable";incomplete.difference=null
+    delete summary.observation_histories["draft-4-claim"]
+  },6)
+  const counts=page.locator(".ex-counts")
+  await expect(counts).toContainText("6 claims")
+  await expect(counts).toContainText("3 passed")
+  await expect(counts).toContainText("1 failed")
+  await expect(counts).toContainText("1 incomplete")
+  await expect(counts).toContainText("1 unavailable")
+  await expect(counts).toContainText("6 drafts")
+  await page.getByRole("button",{name:"Evidence",exact:true}).first().click()
+  await expect(counts).toContainText("3 passed")
+  await page.getByRole("button",{name:"List",exact:true}).click()
+  await expect(counts).toContainText("1 unavailable")
+})
+
+test("eleven independent claims remain reachable by keyboard in the narrow graph",async({page})=>{
+  await page.setViewportSize({width:390,height:700})
+  await page.emulateMedia({reducedMotion:"reduce"})
+  await serveIndependentClaims(page,false,false,undefined,11)
+  await expect(page.getByRole("button",{name:"Graph",exact:true})).toHaveAttribute("aria-pressed","true")
+  await page.getByRole("button",{name:"Find a claim"}).press("Enter")
+  await page.getByRole("textbox",{name:/search|find/i}).fill("Guarantee 11")
+  await page.getByRole("dialog").getByRole("button",{name:/Guarantee 11/}).press("Enter")
+  const drawer=page.getByRole("dialog",{name:"Claim inspector"})
+  await expect(drawer.getByRole("heading",{name:"Guarantee 11"})).toBeVisible()
+  await drawer.getByRole("button",{name:"Close"}).press("Enter")
+  await expect(drawer).not.toBeVisible()
+  const selected=page.getByRole("region",{name:/Claim graph/}).getByRole("button",{name:/Guarantee 11/})
+  await expect(selected).toBeFocused()
+  await page.keyboard.press("Tab")
+  await expect(selected).not.toBeFocused()
+  expect(await page.evaluate(()=>document.activeElement?.tagName)).toBe("BUTTON")
+  await expect(page.locator(".ex-counts")).toContainText("11 claims")
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+})
+
+test("searching outside a focused neighborhood reveals the selection and Escape restores focus",async({page})=>{
+  await serveIndependentClaims(page,false,false,undefined,6)
+  const canvas=page.getByRole("region",{name:/Claim graph/})
+  await page.getByRole("button",{name:"Focus on selected claim"}).click()
+  await expect(canvas.getByRole("button",{name:/Guarantee \d+/})).toHaveCount(1)
+  await page.getByRole("button",{name:"Find a claim"}).click()
+  const search=page.getByRole("dialog",{name:"Claim search"})
+  await search.getByRole("textbox",{name:"Find a claim"}).fill("Guarantee 6")
+  await search.getByRole("button",{name:/Guarantee 6/}).click()
+  await expect(canvas.getByRole("button",{name:/Guarantee \d+/})).toHaveCount(6)
+  await expect(canvas.getByRole("button",{name:/Guarantee 6/})).toHaveAttribute("aria-current","true")
+  await page.keyboard.press("Escape")
+  await expect(canvas.getByRole("button",{name:/Guarantee \d+/})).toHaveCount(1)
+  await expect(canvas.getByRole("button",{name:/Guarantee 1/})).toHaveAttribute("aria-current","true")
+})
+
+test("unknown dependencies keep every claim visible below the warning", async({page})=>{
+  await page.setViewportSize({width:390,height:750})
+  await serveIndependentClaims(page,false,false,summary=>{summary.explorer.dependencies=null},11)
+  const notice=page.locator(".gx-host").getByText(/relationships are unavailable/)
+  await expect(notice).toBeVisible()
+  await expect(page.locator(".gx-node")).toHaveCount(11)
+  await expect(page.getByRole("button",{name:"Focus on selected claim"})).toBeDisabled()
+  await expect(page.locator(".gx-edges path[marker-end]")).toHaveCount(0)
+  await expect.poll(()=>notice.evaluate(n=>n.getBoundingClientRect().bottom<=document.querySelector(".gx-node")!.getBoundingClientRect().top)).toBe(true)
 })

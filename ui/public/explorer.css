@@ -14,15 +14,19 @@ body.exploring{display:block;--accent:#3936ce;--line:#d6dce7;--ink:#11182c;color
 .ex-find::after{content:"⌘ K" / "";font:12px ui-monospace,monospace;color:var(--muted)}
 .ex-lock{font-size:13px;white-space:nowrap}
 .ex-lock:before{content:"";display:inline-block;width:9px;height:8px;border:1.5px solid;border-radius:2px;margin:0 7px 0 2px;box-shadow:0 -5px 0 -2px white,0 -5px 0 -1px}
-.ex-work{display:grid;grid-template-columns:minmax(0,1fr) clamp(310px,29vw,440px);grid-template-rows:52px minmax(220px,1fr) auto;min-height:0}
+.ex-work{display:grid;grid-template-columns:minmax(0,1fr) clamp(310px,29vw,440px);grid-template-rows:minmax(58px,auto) minmax(220px,1fr) auto;min-height:0}
 .ex-tools,.ex-tabs{padding:0 18px;border-bottom:1px solid var(--line);gap:5px}
-.ex-tools h1{font-size:19px;font-weight:720;margin:0 auto 0 0;letter-spacing:-.6px}
+.ex-overview{margin-right:auto;padding:5px 6px 5px 0;line-height:1.25}
+.ex-counts{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.ex-counts strong{color:var(--ink)}
+.ex-counts span{display:inline-block;white-space:nowrap;font-size:inherit}
+.ex-tools h1{font-size:18px;font-weight:720;margin:0 auto 0 0;letter-spacing:-.6px}
 .ex-tools button,.ex-tabs button{border:0;font-weight:590}
 .ex-tools button[aria-pressed=true]{color:var(--accent);background:#eeeffd}
 .ex-segments{border:1px solid #b6c2d1;border-radius:7px;margin-left:12px}
 .ex-segments button{width:62px;min-height:29px}
 .ex-segments button[aria-pressed=true]{color:white;background:var(--accent)}
-.ex-inspector{grid-area:1/2/4/3;border-left:1px solid #c5cddd;display:grid;grid-template-rows:52px minmax(0,1fr);min-width:0}
+.ex-inspector{grid-area:1/2/4/3;border-left:1px solid #c5cddd;display:grid;grid-template-rows:58px minmax(0,1fr);min-width:0}
 .ex-tabs{gap:18px}
 .ex-tabs button{height:100%;border-radius:0;padding:0 3px;color:var(--muted);font-size:15px;border-bottom:3px solid transparent}
 .ex-tabs button[aria-pressed=true]{color:var(--accent);border-color:currentColor}
@@ -78,14 +82,15 @@ body.exploring{display:block;--accent:#3936ce;--line:#d6dce7;--ink:#11182c;color
 .ex-history{padding:10px 12px 12px}.ex-history code{display:block;margin:0}
 }
 @media(max-height:730px){
-.ex-work{grid-template-rows:44px minmax(210px,1fr) auto}
-.ex-inspector{grid-template-rows:44px minmax(0,1fr)}
+.ex-work{grid-template-rows:minmax(50px,auto) minmax(210px,1fr) auto}
+.ex-inspector{grid-template-rows:50px minmax(0,1fr)}
 .ex-history{padding:9px 12px 10px}.ex-history th,.ex-history td{padding:4px;font-size:13px}
 .ex-line{margin-bottom:6px}.ex-detail{padding:13px 16px}.ex-detail p{margin:5px 0 8px}
 .ex-detail h3{margin-top:10px;padding-top:9px}.ex-statement{font-size:14px}
 }
 @media(max-width:850px){
 .ex-work{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(250px,1fr) auto}
+.ex-overview{flex:1 0 100%;padding:0 0 4px}
 .ex-show{display:inline-block}.ex-tabs .ex-show{margin-left:auto}
 .ex .ex-drawer{margin:0 0 0 auto;padding:0;width:min(94vw,420px);height:100dvh;max-height:none;border:0;border-radius:0}
 .ex-inspector{height:100%}
@@ -94,10 +99,15 @@ body.exploring{display:block;--accent:#3936ce;--line:#d6dce7;--ink:#11182c;color
 .ex-history{max-height:none}.ex-history th:first-child{padding:4px}
 }
 @media(max-width:580px){
-.ex-top{gap:6px;padding:6px 9px}.ex-find{order:5;margin-left:0}.ex-refresh{order:6}.ex-lock{order:7;margin-left:auto}.ex-scope{order:8;flex-basis:100%}.ex-top .brand{font-size:15px;border:none;padding:0;gap:5px}.ex .brand svg{width:21px}
+.ex-top{gap:6px;padding:6px 9px}.ex-top:not(:has(select)) .ex-name{flex:1;text-align:right;max-width:none}
+.ex-top:not(:has(select)) .ex-find{flex-basis:40%}
+.ex-find{order:5;margin-left:0}.ex-refresh{order:6}.ex-lock{order:7;margin-left:auto}.ex-scope{order:8;flex-basis:100%}.ex-top .brand{font-size:15px;border:none;padding:0;gap:5px}.ex .brand svg{width:21px}
 .ex-name{max-width:60vw;margin-left:auto;font-size:12px}.ex-top select{max-width:43vw}.ex-lock,.ex-scope{font-size:11px}
 .ex-tools button,.ex-top button,.ex-top select{padding:4px 6px;font-size:12px}
-.ex-segments{margin-left:0}.ex-segments button{width:auto}
+.ex-tools{display:grid;grid-template-columns:auto auto auto 1fr;gap:2px}
+.ex-overview{grid-column:1/4;margin-right:0;padding:0}
+.ex-tools .ex-show{grid-column:4;grid-row:1;justify-self:end;color:var(--accent)}
+.ex-segments{justify-self:end;margin-left:0}.ex-segments button{width:auto}
 .ex-history{padding:8px}.ex-history th,.ex-history td,.ex-history button{font-size:12px;padding:4px 2px}
 .ex-history code{font-size:10px}.ex-history h2{font-size:16px}
 }

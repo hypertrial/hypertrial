@@ -65,3 +65,11 @@ Prerecorded queue · Graph C       Find a claim ⌘K       Read only
 ```
 
 These are evidence relationships. The mockup’s surrounding claims belong only in the illustrative network.
+
+## Project overview
+
+Start multi-claim projects in Graph with every claim present, including isolated nodes. Lay independent cards out in a responsive grid. Use only validated direct links when drawing a network. Keep the single recording on its evidence chain. Always show current project totals for claims, outcomes and draft status across views, even when inspecting one claim or a historical observation. Keep illustrative claims unrun and unapproved.
+
+Selection opens detail without filtering. Focus explicitly narrows the graph to the selected claim and immediate neighbors. Show all restores the overview and keeps the selection. Esc reverses focus. List contains all claims. Keep graph controls clear of cards and make nearby and offscreen claims reachable with keys and search. Check six and eleven independent cards, a branching network, missing edges, mixed outcomes, focus, history, refresh and narrow layouts on a real browser at 125% zoom.
+
+Separate draft behaviors when they have distinct failure conditions. Group representative inputs for the same rule. Re-execute each new claim, control and witness on each revision with original native test selection and pinned sources. Keep earlier bundles intact and never transfer observations to new identities.

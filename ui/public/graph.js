@@ -1,5 +1,5 @@
 const ns = "http://www.w3.org/2000/svg";
-const cardWidth = 186, cardHeight = 112, columnGap = 66, rowGap = 20, margin = 32;
+const cardWidth = 186, cardHeight = 100, columnGap = 66, rowGap = 20, margin = 32;
 function element(tag, text = "", cls = "") {
     const result = document.createElement(tag);
     result.textContent = text;
@@ -16,7 +16,7 @@ function button(text, action, name = text) {
 function svg(tag) {
     return document.createElementNS(ns, tag);
 }
-function sortIds(items) { return items.sort((a, b) => a.id.localeCompare(b.id)); }
+function sortIds(items) { return items.sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true })); }
 function statusClass(status) {
     const value = status.toLowerCase();
     return ["passed", "repaired"].includes(value) ? "gx-pass" :
@@ -59,6 +59,21 @@ function claimsGraph(input, focus, leftDepth, rightDepth) {
         rightHidden: [...after.values()].filter(d => d > rightDepth).length,
     };
 }
+/** Lay out the complete validated network. Disconnected claims remain visible. */
+function overviewGraph(input) {
+    const nodes = sortIds([...input.claims]).map(c => ({ ...c, kind: "claim" }));
+    const ids = new Set(nodes.map(c => c.id));
+    const edges = (input.dependencies ?? []).filter(e => ids.has(e.prerequisite) && ids.has(e.dependent) && e.prerequisite !== e.dependent)
+        .map(e => ({ from: e.prerequisite, to: e.dependent, label: "depends on" }));
+    const levels = new Map(nodes.map(c => [c.id, 0]));
+    // The caller validates that the direct relationships form a DAG. Repeated
+    // relaxation assigns a dependent after each of its prerequisites.
+    for (let i = 0; i < nodes.length; i++)
+        for (const edge of edges) {
+            levels.set(edge.to, Math.max(levels.get(edge.to), levels.get(edge.from) + 1));
+        }
+    return { nodes, edges, levels, leftHidden: 0, rightHidden: 0 };
+}
 function evidenceGraph(input) {
     const selected = input.claims.find(c => c.id === input.selected);
     const root = selected ? { ...selected, kind: "claim" } : { id: input.selected, title: "Claim unavailable", subject: "", status: "Unavailable", approval: "", kind: "claim" };
@@ -100,12 +115,13 @@ function evidenceGraph(input) {
 }
 export function createGraph(host) {
     let input;
-    let focus = "", leftDepth = 1, rightDepth = 1, zoom = 1;
+    let focus = "", leftDepth = 1, rightDepth = 1, zoom = 1, overview = true;
     let stageWidth = 0, stageHeight = 0;
     let evidenceFitted = false, destroyed = false;
     let observedWidth = 0, observedHeight = 0;
     const focusHistory = [];
     host.classList.add("gx-host");
+    const notice = element("p", "", "gx-notice");
     const viewport = element("div", "", "gx-viewport");
     viewport.tabIndex = 0;
     viewport.setAttribute("role", "region");
@@ -116,19 +132,29 @@ export function createGraph(host) {
     viewport.append(frame);
     const overlay = element("div", "", "gx-controls");
     const focusButton = button("Focus", () => {
-        if (!input || !input.claims.some(c => c.id === input.selected) || focus === input.selected)
+        if (!input || !input.claims.some(c => c.id === input.selected) || (!overview && focus === input.selected))
             return;
-        focusHistory.push(focus);
+        focusHistory.push({ focus, selected: input.selected, overview, leftDepth, rightDepth });
         focus = input.selected;
+        overview = false;
         leftDepth = rightDepth = 1;
         render();
         fit(true);
     }, "Focus on selected claim");
+    const allButton = button("Show all", () => {
+        if (overview)
+            return;
+        overview = true;
+        focusHistory.length = 0;
+        render();
+        fit(true);
+        focusButton.focus();
+    });
     const minus = button("−", () => setZoom(zoom / 1.2), "Zoom out");
     const plus = button("+", () => setZoom(zoom * 1.2), "Zoom in");
     const fitButton = button("Fit", () => fit(), "Fit graph");
-    overlay.append(focusButton, minus, plus, fitButton);
-    host.replaceChildren(viewport, overlay);
+    overlay.append(focusButton, allButton, minus, plus, fitButton);
+    host.replaceChildren(notice, viewport, overlay);
     function setZoom(value) {
         zoom = Math.max(.35, Math.min(2, value));
         const width = Math.max(viewport.clientWidth, stageWidth * zoom);
@@ -143,10 +169,27 @@ export function createGraph(host) {
         if (!stageWidth || !stageHeight)
             return;
         const fitScale = Math.min(1, (viewport.clientWidth - 24) / stageWidth, (viewport.clientHeight - 24) / stageHeight);
-        setZoom(readable ? Math.max(.85, fitScale) : fitScale);
+        // Keep cards readable when a large overview needs scrolling, especially
+        // on a narrow screen.
+        const minimum = overview && input?.mode !== "Evidence" && viewport.clientWidth < 580 ? .9 : .85;
+        setZoom(readable ? Math.max(minimum, fitScale) : fitScale);
         const selected = stage.querySelector(".gx-selected");
-        viewport.scrollLeft = selected ? Math.max(0, (selected.offsetLeft + selected.offsetWidth / 2) * zoom - viewport.clientWidth / 2) : 0;
-        viewport.scrollTop = selected ? Math.max(0, (selected.offsetTop + selected.offsetHeight / 2) * zoom - viewport.clientHeight / 2) : 0;
+        viewport.scrollLeft = selected ? Math.max(0, stage.offsetLeft + (selected.offsetLeft + selected.offsetWidth / 2) * zoom - viewport.clientWidth / 2) : 0;
+        viewport.scrollTop = selected ? Math.max(0, stage.offsetTop + (selected.offsetTop + selected.offsetHeight / 2) * zoom - viewport.clientHeight / 2) : 0;
+    }
+    function revealSelected() {
+        const selected = stage.querySelector(".gx-selected");
+        if (!selected)
+            return;
+        const card = selected.getBoundingClientRect(), view = viewport.getBoundingClientRect();
+        if (card.left < view.left)
+            viewport.scrollLeft -= view.left - card.left;
+        else if (card.right > view.right)
+            viewport.scrollLeft += card.right - view.right;
+        if (card.top < view.top)
+            viewport.scrollTop -= view.top - card.top;
+        else if (card.bottom > view.bottom)
+            viewport.scrollTop += card.bottom - view.bottom;
     }
     const observer = new ResizeObserver(entries => {
         const box = entries[0]?.contentRect;
@@ -236,33 +279,26 @@ export function createGraph(host) {
         if (!input)
             return;
         const data = input;
-        focusButton.hidden = data.claims.length === 1;
+        focusButton.hidden = data.claims.length === 1 || data.mode === "Evidence";
+        focusButton.disabled = data.dependencies === null;
+        focusButton.title = data.dependencies === null ? "Claim relationships are unavailable" : "";
+        allButton.hidden = overview || data.mode === "Evidence";
         overlay.hidden = data.list;
         const evidence = data.mode === "Evidence";
-        const graph = evidence ? evidenceGraph(data) : claimsGraph(data, focus, leftDepth, rightDepth);
+        notice.hidden = data.list || evidence || (data.dependencies !== null && data.dependencies.length > 0);
+        notice.textContent = notice.hidden ? "" : data.dependencies === null ? "Claim relationships are unavailable. Refresh the review to retry." : "No recorded claim dependencies.";
+        notice.classList.toggle("gx-notice-unavailable", data.dependencies === null);
+        const graph = evidence ? evidenceGraph(data) : data.list || overview ? overviewGraph(data) : claimsGraph(data, focus, leftDepth, rightDepth);
         const active = document.activeElement instanceof HTMLElement ? document.activeElement.getAttribute("data-gx-focus") : null;
         viewport.classList.toggle("gx-list-view", data.list);
         if (data.list) {
-            const allClaims = new Set(data.claims.map(claim => claim.id));
-            const allEdges = (data.dependencies ?? []).filter(edge => allClaims.has(edge.prerequisite) && allClaims.has(edge.dependent) && edge.prerequisite !== edge.dependent)
-                .map(edge => ({ from: edge.prerequisite, to: edge.dependent, label: "depends on" }));
-            const listed = evidence ? graph : { nodes: sortIds([...data.claims]).map(claim => ({ ...claim, kind: "claim" })), edges: allEdges, levels: new Map(), leftHidden: 0, rightHidden: 0 };
-            renderList(listed, evidence);
+            renderList(graph, evidence);
             if (active)
                 for (const item of Array.from(stage.querySelectorAll("[data-gx-focus]")))
                     if (item.dataset.gxFocus === active) {
                         item.focus();
                         break;
                     }
-            return;
-        }
-        if (!evidence && data.dependencies === null) {
-            stage.replaceChildren(element("p", "Claim relationships are unavailable. Refresh the review to retry.", "gx-unavailable"));
-            stageWidth = 550;
-            stageHeight = 180;
-            stage.style.width = `${stageWidth}px`;
-            stage.style.height = `${stageHeight}px`;
-            setZoom(1);
             return;
         }
         const groups = new Map();
@@ -275,20 +311,27 @@ export function createGraph(host) {
         for (const nodes of groups.values())
             sortIds(nodes);
         const minLevel = Math.min(0, ...groups.keys()), maxLevel = Math.max(0, ...groups.keys());
-        const rows = Math.max(1, ...[...groups.values()].map(nodes => nodes.length));
+        const independent = overview && !evidence && graph.edges.length === 0;
+        const compact = independent && graph.nodes.length > 6;
+        const linkedOverview = overview && !evidence && !independent;
+        const independentWidth = compact ? 192 : 230, independentGap = compact ? 8 : 16, independentInset = compact ? 8 : 16;
+        const columns = independent ? Math.max(1, Math.min(graph.nodes.length, Math.ceil(Math.sqrt(graph.nodes.length * 1.5)), Math.floor((viewport.clientWidth - independentInset * 2 + independentGap) / (independentWidth + independentGap)))) : 0;
+        const rows = independent ? Math.ceil(graph.nodes.length / columns) : Math.max(1, ...[...groups.values()].map(nodes => nodes.length));
         // The recording has four sequential evidence cards. Keep them readable at laptop widths.
-        const width = evidence ? 156 : cardWidth, gap = evidence ? 64 : columnGap, inset = evidence ? 16 : margin;
+        const width = evidence ? 156 : independent ? independentWidth : linkedOverview ? 170 : cardWidth, gap = evidence ? 64 : linkedOverview ? 30 : columnGap, inset = evidence ? 16 : linkedOverview ? 10 : margin;
+        const height = compact ? 90 : cardHeight;
+        const verticalGap = linkedOverview ? 10 : rowGap;
         const vertical = evidence && viewport.clientWidth < 580;
-        stageWidth = vertical ? rows * (width + gap) - gap + inset * 2 : (maxLevel - minLevel + 1) * (width + gap) - gap + inset * 2;
-        stageHeight = vertical ? (maxLevel - minLevel + 1) * (cardHeight + 48) - 48 + inset * 2 : Math.max(245, rows * (cardHeight + rowGap) - rowGap + margin * 2 + 52);
+        stageWidth = independent ? columns * (width + independentGap) - independentGap + independentInset * 2 : vertical ? rows * (width + gap) - gap + inset * 2 : (maxLevel - minLevel + 1) * (width + gap) - gap + inset * 2;
+        stageHeight = independent ? rows * (height + independentGap) - independentGap + independentInset * 2 : vertical ? (maxLevel - minLevel + 1) * (height + 48) - 48 + inset * 2 : linkedOverview ? rows * (height + verticalGap) - verticalGap + 20 : Math.max(245, rows * (height + rowGap) - rowGap + margin * 2 + 52);
         stage.style.width = `${stageWidth}px`;
         stage.style.height = `${stageHeight}px`;
         const locations = new Map();
         for (const [level, nodes] of groups)
             nodes.forEach((node, index) => {
-                const space = nodes.length * (cardHeight + rowGap) - rowGap;
-                const x = vertical ? inset + index * (width + gap) : inset + (level - minLevel) * (width + gap);
-                const y = vertical ? inset + (level - minLevel) * (cardHeight + 48) : 44 + (stageHeight - 60 - space) / 2 + index * (cardHeight + rowGap);
+                const space = nodes.length * (height + verticalGap) - verticalGap;
+                const x = independent ? independentInset + (index % columns) * (width + independentGap) : vertical ? inset + index * (width + gap) : inset + (level - minLevel) * (width + gap);
+                const y = independent ? independentInset + Math.floor(index / columns) * (height + independentGap) : vertical ? inset + (level - minLevel) * (height + 48) : linkedOverview ? 10 + (stageHeight - 20 - space) / 2 + index * (height + verticalGap) : 44 + (stageHeight - 60 - space) / 2 + index * (height + verticalGap);
                 locations.set(node.id, { x, y });
             });
         const drawing = svg("svg");
@@ -313,7 +356,7 @@ export function createGraph(host) {
             if (!a || !b)
                 continue;
             const x1 = vertical ? a.x + width / 2 : a.x + width, x2 = vertical ? b.x + width / 2 : b.x;
-            const y1 = vertical ? a.y + cardHeight : a.y + cardHeight / 2, y2 = vertical ? b.y : b.y + cardHeight / 2;
+            const y1 = vertical ? a.y + height : a.y + height / 2, y2 = vertical ? b.y : b.y + height / 2;
             // Same-layer and back edges use an orthogonal connector rather than implying an extra node.
             const path = svg("path");
             const line = vertical ? `M ${x1} ${y1} C ${x1} ${(y1 + y2) / 2}, ${x2} ${(y1 + y2) / 2}, ${x2} ${y2}` :
@@ -335,7 +378,7 @@ export function createGraph(host) {
             }
         }
         const items = [drawing];
-        if (!evidence) {
+        if (!evidence && !overview) {
             const headings = [[minLevel, "Prerequisites"], [0, "Focus"], [maxLevel, "Dependents"]];
             for (const [level, label] of headings) {
                 if ((label === "Prerequisites" && minLevel === 0) || (label === "Dependents" && maxLevel === 0))
@@ -360,6 +403,8 @@ export function createGraph(host) {
             // same symbol, title and status that appear on the card.
             choose.removeAttribute("aria-label");
             choose.className = "gx-node";
+            if (compact || linkedOverview)
+                choose.classList.add("gx-compact");
             const state = node.status.toLowerCase();
             if (data.mode === "Changes" && ["changed", "repaired", "incomplete", "incomparable"].includes(state))
                 choose.classList.add(`gx-${state}`);
@@ -369,6 +414,7 @@ export function createGraph(host) {
             choose.style.left = `${pos.x}px`;
             choose.style.top = `${pos.y}px`;
             choose.style.width = `${width}px`;
+            choose.style.height = `${height}px`;
             if (node.id === data.selected) {
                 choose.classList.add("gx-selected");
                 choose.setAttribute("aria-current", "true");
@@ -411,33 +457,46 @@ export function createGraph(host) {
             input = next;
             if (!focus || !next.claims.some(c => c.id === focus))
                 focus = next.focus;
-            // Search can select a claim outside the expanded neighborhood. Reveal it by
-            // focusing that claim, while ordinary selections keep their current layout.
-            const revealed = !next.list && next.mode !== "Evidence" &&
-                !claimsGraph(next, focus, leftDepth, rightDepth).levels.has(next.selected) && next.claims.some(c => c.id === next.selected);
-            if (revealed) {
-                focusHistory.push(focus);
-                focus = next.selected;
-                leftDepth = rightDepth = 1;
+            // Searching or selecting in List can leave the current neighborhood.
+            // Return to the overview so the selected claim remains visible.
+            const selectedChanged = !!previous && previous.selected !== next.selected;
+            const outside = !overview &&
+                !claimsGraph(next, focus, leftDepth, rightDepth).levels.has(next.selected);
+            if (next.dependencies === null) {
+                overview = true;
+                focusHistory.length = 0;
+            }
+            else if (selectedChanged && outside) {
+                focusHistory.push({ focus, selected: previous.selected, overview, leftDepth, rightDepth });
+                overview = true;
             }
             const firstEvidence = next.mode === "Evidence" && next.records !== null && !evidenceFitted;
             if (firstEvidence)
                 evidenceFitted = true;
             render();
-            if (!next.list && (initial || changedView || firstEvidence || revealed))
+            if (!next.list && (initial || changedView || firstEvidence))
+                requestAnimationFrame(() => { if (!destroyed) {
+                    fit(true);
+                    revealSelected();
+                } });
+            else if (!next.list && selectedChanged)
                 requestAnimationFrame(() => { if (!destroyed)
-                    fit(true); });
+                    revealSelected(); });
         },
         destroy() { destroyed = true; observer.disconnect(); host.replaceChildren(); host.classList.remove("gx-host"); },
         back() {
             const previous = focusHistory.pop();
             if (!previous)
                 return false;
-            focus = previous;
-            leftDepth = rightDepth = 1;
-            input?.select(previous);
+            focus = previous.focus;
+            overview = previous.overview;
+            leftDepth = previous.leftDepth;
+            rightDepth = previous.rightDepth;
+            if (input?.selected !== previous.selected)
+                input?.select(previous.selected);
             render();
-            fit(true);
+            if (!input?.list && input?.mode !== "Evidence")
+                fit(true);
             return true;
         },
     };

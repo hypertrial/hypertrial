@@ -255,7 +255,7 @@ export function explore(host:HTMLElement, view:View, history:ObservationEntry[]|
     histories.set(id,pinnedHistory(view,id,rows))
   }
   const onboarding = view.data.onboarding as {collection?:unknown,claims?:Record<string,{title?:unknown,limits?:unknown}>}|undefined
-  const real = Object.values(view.data.claims).map(c=>{
+  const real = Object.values(view.data.claims).sort((a,b)=>a.id.localeCompare(b.id,"en",{numeric:true})).map(c=>{
     const label=onboarding?.claims?.[c.id]?.title
     return {id:c.id, subject:c.subject, condition:c.statement.condition, guarantee:c.statement.guarantee,
       title:recording?"Rejection preserves size":typeof label==="string" && label.length>0 && label.length<=200?label:c.statement.guarantee}
@@ -350,7 +350,7 @@ export function explore(host:HTMLElement, view:View, history:ObservationEntry[]|
     const focus = example?.focus??p.observation_claim??mismatch?.id??changed?.id??claims[0]!.id
     let selected = focus
     let mode:GraphInput["mode"] = !example && claims.length===1?"Evidence":"Claims"
-    let list = !example && claims.length>1
+    let list = false
     let index = (histories.get(focus)?.length ?? 0)-1
     let evidence = false
     let data:Evidence|undefined, error=false, sequence=0
@@ -363,7 +363,25 @@ export function explore(host:HTMLElement, view:View, history:ObservationEntry[]|
     const formatButtons = ["Graph","List"].map((m,i)=>button(m,()=>{list=i===1;draw()}))
     const group = el("div","","ex-segments")
     group.append(...formatButtons)
-    actions.replaceChildren(el("h1","Claim lineage"),...modeButtons,group,button("Inspect",()=>reveal(),"ex-show"))
+    // Totals always describe the pinned revision, even while viewing a prior
+    // observation or one focused neighborhood. Comparisons are not outcomes.
+    const counts = el("div","","ex-counts")
+    const n = claims.length
+    const plural = n===1 ? "" : "s"
+    const outcomes = claims.map(c=>histories.get(c.id)?.at(-1)?.observation.outcome??"unavailable")
+    counts.append(el("strong",n+" claim"+plural))
+    if (example) {
+      counts.append(" · "+n+" not run · "+n+" unapproved")
+    } else {
+      for (const outcome of ["passed","failed","incomplete","unavailable"]) {
+        const total = outcomes.filter(value=>value===outcome).length
+        if (total) counts.append(" · ",el("span",total+" "+outcome,outcome==="passed"?"ex-pass":outcome==="failed"?"ex-fail":"ex-hold"))
+      }
+      counts.append(" · "+n+" draft"+plural)
+    }
+    const heading = el("div","","ex-overview")
+    heading.append(el("h1","Claim lineage"),counts)
+    actions.replaceChildren(heading,...modeButtons,group,button("Inspect",()=>reveal(),"ex-show"))
     const claimTab = button("Claim",()=>inspect(false))
     const evidenceTab = button("Evidence",()=>inspect(true))
     tabs.replaceChildren(claimTab,evidenceTab,button("Close",()=>drawer.close(),"ex-show"))
